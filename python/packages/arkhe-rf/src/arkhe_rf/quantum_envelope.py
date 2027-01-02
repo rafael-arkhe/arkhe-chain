@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -425,6 +426,70 @@ def compute_payload_canonical_sha256(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _require_finite_non_negative_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: {field_name} deve ser numérico finito >= 0.0, obtido {value!r}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: {field_name} deve ser numérico finito >= 0.0, obtido {value!r}"
+        )
+    return fval
+
+
+def build_timing_breakdown(
+    *,
+    t_preparation_s: float = 0.0,
+    t_encoding_s: float = 0.0,
+    t_execution_s: float = 0.0,
+    t_mitigation_s: float = 0.0,
+    t_postprocessing_s: float = 0.0,
+) -> dict[str, float]:
+    """Constrói e valida fail-closed o bloco `payload.timing_breakdown` (QG-2 / QNT-08, em segundos)."""
+    prep = _require_finite_non_negative_float(t_preparation_s, "T_preparação")
+    enc = _require_finite_non_negative_float(t_encoding_s, "T_codificação")
+    exe = _require_finite_non_negative_float(t_execution_s, "T_execução")
+    mit = _require_finite_non_negative_float(t_mitigation_s, "T_mitigação")
+    post = _require_finite_non_negative_float(t_postprocessing_s, "T_pós-processamento")
+    timing: dict[str, float] = {
+        "T_preparação": prep,
+        "T_codificação": enc,
+        "T_execução": exe,
+        "T_mitigação": mit,
+        "T_pós-processamento": post,
+        "T_total": prep + enc + exe + mit + post,
+    }
+    _validate_timing_breakdown(timing)
+    return timing
+
+
+def build_codesign_budget(
+    *,
+    physical_qubits: int,
+    logical_qubits: int | None = None,
+    code_distance: int = 1,
+    logical_cycle_budget_us: float = 10.0,
+    decoder_latency_budget_us: float = 2.0,
+    erasure_model: str = "none",
+    erasure_conversion_fraction: float = 0.0,
+) -> dict[str, Any]:
+    """Constrói e valida fail-closed o bloco `payload.codesign_budget` (QG-2 / QNT-08)."""
+    resolved_logical = physical_qubits if logical_qubits is None else logical_qubits
+    budget: dict[str, Any] = {
+        "physical_qubits": physical_qubits,
+        "logical_qubits": resolved_logical,
+        "code_distance": code_distance,
+        "logical_cycle_budget_us": float(logical_cycle_budget_us),
+        "decoder_latency_budget_us": float(decoder_latency_budget_us),
+        "erasure_model": erasure_model,
+        "erasure_conversion_fraction": float(erasure_conversion_fraction),
+    }
+    _validate_codesign_budget(budget)
+    return budget
+
+
 def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
     """Calcula SHA-256 canônico dos metadados de proveniência + hash canônico de `payload` (v1.1.0)."""
     payload_canonical_sha256 = compute_payload_canonical_sha256(envelope["payload"])
@@ -811,16 +876,39 @@ class StatevectorSamplerAdapter:
                 "FAIL_CLOSED: qiskit não instalado para StatevectorSamplerAdapter."
             ) from exc
 
+        t_prep0 = time.perf_counter()
         sampler = StatevectorSampler(seed=int(seed))
+        t_exec0 = time.perf_counter()
         job = sampler.run([circuit], shots=int(shots))
         pub_result = job.result()[0]
+        t_post0 = time.perf_counter()
         reg_data = getattr(pub_result.data, classical_register)
         counts = dict(reg_data.get_counts())
 
         qasm3_src = export_circuit_openqasm3(circuit)
         circuit_hash = compute_circuit_ir_hash(qasm3_src)
+        t_post1 = time.perf_counter()
         merged_payload = dict(payload) if payload is not None else {}
         merged_payload.setdefault("counts_total", len(counts))
+        merged_payload.setdefault(
+            "timing_breakdown",
+            build_timing_breakdown(
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
+            ),
+        )
+        num_qubits = max(1, int(getattr(circuit, "num_qubits", 1)))
+        merged_payload.setdefault(
+            "codesign_budget",
+            build_codesign_budget(
+                physical_qubits=num_qubits,
+                logical_qubits=num_qubits,
+                code_distance=1,
+            ),
+        )
 
         envelope = build_quantum_execution_envelope(
             execution_regime=self.execution_regime,
@@ -883,6 +971,7 @@ class AerSimulatorAdapter:
         if self.noise_model is not None and cal_ts is None:
             cal_ts = _default_utc_timestamp()
 
+        t_prep0 = time.perf_counter()
         sim_kwargs: dict[str, Any] = {}
         if self.noise_model is not None:
             sim_kwargs["noise_model"] = self.noise_model
@@ -893,12 +982,34 @@ class AerSimulatorAdapter:
         run_kwargs: dict[str, Any] = {"shots": int(shots)}
         if seed is not None:
             run_kwargs["seed_simulator"] = int(seed)
+        t_exec0 = time.perf_counter()
         counts = dict(simulator.run(circuit, **run_kwargs).result().get_counts())
+        t_post0 = time.perf_counter()
 
         qasm3_src = export_circuit_openqasm3(circuit)
         circuit_hash = compute_circuit_ir_hash(qasm3_src)
+        t_post1 = time.perf_counter()
         merged_payload = dict(payload) if payload is not None else {}
         merged_payload.setdefault("counts_total", len(counts))
+        merged_payload.setdefault(
+            "timing_breakdown",
+            build_timing_breakdown(
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
+            ),
+        )
+        num_qubits = max(1, int(getattr(circuit, "num_qubits", 1)))
+        merged_payload.setdefault(
+            "codesign_budget",
+            build_codesign_budget(
+                physical_qubits=num_qubits,
+                logical_qubits=num_qubits,
+                code_distance=1,
+            ),
+        )
 
         envelope = build_quantum_execution_envelope(
             execution_regime=self.execution_regime,
@@ -1081,15 +1192,21 @@ __all__ = [
     "AzureQuantumAdapter",
     "FORBIDDEN_HISTORICAL_PATTERNS",
     "IbmQuantumRuntimeAdapter",
+    "QNT08_TIMING_COMPONENTS",
+    "QNT08_TIMING_KEYS",
+    "QNT08_TIMING_SUM_TOLERANCE",
     "QUANTUM_ENVELOPE_SCHEMA_VERSION",
     "QuantumEnvelopeError",
     "QuantumProviderUnavailableError",
     "SCHEMA_PATH",
     "StatevectorSamplerAdapter",
     "VALID_CIRCUIT_IR_FORMATS",
+    "VALID_ERASURE_MODELS",
     "VALID_EXECUTION_REGIMES",
     "VALID_PROVIDERS",
+    "build_codesign_budget",
     "build_quantum_execution_envelope",
+    "build_timing_breakdown",
     "compute_circuit_ir_hash",
     "compute_payload_canonical_sha256",
     "compute_provenance_payload_sha256",

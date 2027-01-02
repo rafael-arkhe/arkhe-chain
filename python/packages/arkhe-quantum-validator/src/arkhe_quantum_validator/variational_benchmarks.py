@@ -21,11 +21,13 @@ Disciplina epistêmica obrigatória:
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+from arkhe_rf.quantum_envelope import build_codesign_budget, build_timing_breakdown
 
 from arkhe_quantum_validator.statevector_oracle import (
     MAX_ORACLE_QUBITS,
@@ -498,6 +500,7 @@ class NumpyVariationalBenchmarks:
         if not isinstance(hamiltonian_name, str) or not hamiltonian_name.strip():
             raise VariationalBenchmarkError("FAIL_CLOSED: hamiltonian_name não pode ser vazio.")
 
+        t_prep0 = time.perf_counter()
         if hamiltonian is None:
             resolved_hamiltonian: Sequence[PauliTerm] = (
                 build_h2_sto3g_2q_hamiltonian()
@@ -511,6 +514,7 @@ class NumpyVariationalBenchmarks:
         h_mat = hamiltonian_matrix(terms)
         exact_e0 = float(np.real(np.linalg.eigvalsh(h_mat)[0]))
         num_params = num_qubits * (validated_layers + 1)
+        t_exec0 = time.perf_counter()
 
         def eval_energy(params: np.ndarray) -> float:
             circ = build_vqe_hardware_efficient_ansatz(
@@ -573,6 +577,7 @@ class NumpyVariationalBenchmarks:
             if abs(best_energy - exact_e0) < 1e-8:
                 break
 
+        t_post0 = time.perf_counter()
         optimal_circuit = build_vqe_hardware_efficient_ansatz(
             num_qubits=num_qubits,
             parameters=best_params.tolist(),
@@ -580,6 +585,7 @@ class NumpyVariationalBenchmarks:
             name=f"vqe_{hamiltonian_name}",
         )
         abs_error = abs(best_energy - exact_e0)
+        t_post1 = time.perf_counter()
 
         payload_metrics: dict[str, Any] = {
             "benchmark": "vqe",
@@ -592,6 +598,18 @@ class NumpyVariationalBenchmarks:
             "tolerance": DEFAULT_VQE_TOLERANCE,
             "iterations": total_iterations,
             "disclaimer": VARIATIONAL_BENCHMARK_DISCLAIMER,
+            "timing_breakdown": build_timing_breakdown(
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
+            ),
+            "codesign_budget": build_codesign_budget(
+                physical_qubits=num_qubits,
+                logical_qubits=num_qubits,
+                code_distance=1,
+            ),
         }
         outcome, provenance = self.oracle.execute_with_envelope(
             optimal_circuit,
@@ -638,6 +656,7 @@ class NumpyVariationalBenchmarks:
         validated_p = _validate_positive_int(p_layers, "p_layers")
         validated_max_iters = _validate_positive_int(max_iterations, "max_iterations")
 
+        t_prep0 = time.perf_counter()
         resolved_edges = DEFAULT_MAXCUT_4V_EDGES if edges is None else edges
         n, norm_edges = _validate_graph(num_vertices, resolved_edges)
         max_cut_val, _ = exact_max_cut(num_vertices=n, edges=norm_edges)
@@ -649,6 +668,7 @@ class NumpyVariationalBenchmarks:
             [evaluate_cut_value(format(idx, f"0{n}b"), norm_edges) for idx in range(1 << n)],
             dtype=np.float64,
         )
+        t_exec0 = time.perf_counter()
 
         def eval_expected_cut(params: np.ndarray) -> float:
             gammas = params[:validated_p].tolist()
@@ -759,6 +779,7 @@ class NumpyVariationalBenchmarks:
             if best_cut_val / float(max_cut_val) > 0.9999:
                 break
 
+        t_post0 = time.perf_counter()
         opt_gammas = tuple(float(x) for x in best_params[:validated_p])
         opt_betas = tuple(float(x) for x in best_params[validated_p:])
         optimal_circuit = build_qaoa_maxcut_circuit(
@@ -768,6 +789,7 @@ class NumpyVariationalBenchmarks:
             betas=opt_betas,
         )
         approx_ratio = best_cut_val / float(max_cut_val)
+        t_post1 = time.perf_counter()
 
         payload_metrics: dict[str, Any] = {
             "benchmark": "qaoa_maxcut",
@@ -780,6 +802,18 @@ class NumpyVariationalBenchmarks:
             "min_approximation_ratio": DEFAULT_QAOA_MIN_APPROXIMATION_RATIO,
             "iterations": total_iterations,
             "disclaimer": VARIATIONAL_BENCHMARK_DISCLAIMER,
+            "timing_breakdown": build_timing_breakdown(
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
+            ),
+            "codesign_budget": build_codesign_budget(
+                physical_qubits=n,
+                logical_qubits=n,
+                code_distance=1,
+            ),
         }
         outcome, provenance = self.oracle.execute_with_envelope(
             optimal_circuit,

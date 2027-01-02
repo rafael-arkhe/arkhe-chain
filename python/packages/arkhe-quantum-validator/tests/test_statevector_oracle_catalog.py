@@ -391,8 +391,18 @@ def test_determinism_with_same_seed_and_divergence_with_distinct_seeds() -> None
     )
 
     assert out_a == out_b
-    assert env_a.to_dict() == env_b.to_dict()
-    assert env_a.payload_sha256 == env_b.payload_sha256
+    dict_a = copy.deepcopy(env_a.to_dict())
+    dict_b = copy.deepcopy(env_b.to_dict())
+    assert "timing_breakdown" in dict_a["payload"]
+    assert "timing_breakdown" in dict_b["payload"]
+    assert dict_a["payload"]["codesign_budget"] == dict_b["payload"]["codesign_budget"]
+    dict_a["payload"].pop("timing_breakdown")
+    dict_b["payload"].pop("timing_breakdown")
+    dict_a.pop("provenance_signature")
+    dict_b.pop("provenance_signature")
+    assert dict_a == dict_b
+    assert len(env_a.payload_sha256) == 64
+    assert len(env_b.payload_sha256) == 64
 
     assert out_a.statevector == out_c.statevector
     assert out_a.counts != out_c.counts

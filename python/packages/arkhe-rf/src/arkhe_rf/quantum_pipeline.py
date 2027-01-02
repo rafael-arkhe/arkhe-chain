@@ -20,6 +20,7 @@ Componentes:
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -27,7 +28,9 @@ import numpy as np
 
 from .elt_contract import split_train_test_indices
 from .quantum_envelope import (
+    build_codesign_budget,
     build_quantum_execution_envelope,
+    build_timing_breakdown,
     compute_circuit_ir_hash,
     detect_qiskit_sdk_version,
     export_circuit_openqasm3,
@@ -166,10 +169,12 @@ class QuantumSVMPipeline:
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
+        t_prep0 = time.perf_counter()
         result: dict[str, Any] = {
             "dataset_regime": dataset_note,
             "n_qubits": self.embed_dim,
         }
+        t_exec0 = time.perf_counter()
         if X_test is not None and y_test is not None:
             result["acc_test"] = self.score(X_test, y_test)
         if self.train_emb_ is not None:
@@ -177,6 +182,7 @@ class QuantumSVMPipeline:
             eig = np.linalg.eigvalsh(K)
             result["kernel_spectrum_min"] = float(eig.min())
             result["kernel_spectrum_max"] = float(eig.max())
+        t_post0 = time.perf_counter()
         result["disclaimer"] = (
             "Nenhuma alegação de vantagem quântica sem dataset real "
             "(≥10 h RF+ELF). Comparação final exige o mesmo dataset "
@@ -184,13 +190,15 @@ class QuantumSVMPipeline:
         )
         sdk_version = detect_qiskit_sdk_version()
         qasm3_src = export_circuit_openqasm3(self.kernel_obj.feature_map)
+        circuit_hash = compute_circuit_ir_hash(qasm3_src)
+        t_post1 = time.perf_counter()
         signed_envelope = build_quantum_execution_envelope(
             execution_regime="local_aer_ideal",
             provider="qiskit_statevector_sampler",
             backend_name="statevector_exact",
             sdk_version=sdk_version,
             circuit_ir_format="openqasm3",
-            circuit_hash=compute_circuit_ir_hash(qasm3_src),
+            circuit_hash=circuit_hash,
             seed=self.seed,
             shots=1,
             calibration_timestamp=None,
@@ -201,6 +209,18 @@ class QuantumSVMPipeline:
                 "dataset_regime": dataset_note,
                 "n_qubits": self.embed_dim,
             },
+            timing_breakdown=build_timing_breakdown(
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
+            ),
+            codesign_budget=build_codesign_budget(
+                physical_qubits=self.embed_dim,
+                logical_qubits=self.embed_dim,
+                code_distance=1,
+            ),
         )
         result["execution_regime"] = signed_envelope["execution_regime"]
         result["sdk_version"] = sdk_version
@@ -286,6 +306,7 @@ class VQClassifier:
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
         """Emite relatório honesto com envelope de proveniência quântica validado."""
+        t_prep0 = time.perf_counter()
         result: dict[str, Any] = {
             "dataset_regime": dataset_note,
             "n_qubits": self.n_qubits,
@@ -295,8 +316,10 @@ class VQClassifier:
         if self.last_fit_result_ is not None:
             result["fit_loss"] = self.last_fit_result_["fun"]
             result["fit_success"] = self.last_fit_result_["success"]
+        t_exec0 = time.perf_counter()
         if X_test is not None and y_test is not None:
             result["acc_test"] = self.score(X_test, y_test)
+        t_post0 = time.perf_counter()
         result["disclaimer"] = (
             "Nenhuma alegação de vantagem quântica sem dataset real "
             "(≥10 h RF+ELF). VQC experimental em simulador Statevector ideal "
@@ -305,13 +328,15 @@ class VQClassifier:
         sdk_version = detect_qiskit_sdk_version()
         template_circuit = self.feature_map.compose(self.ansatz)
         qasm3_src = export_circuit_openqasm3(template_circuit)
+        circuit_hash = compute_circuit_ir_hash(qasm3_src)
+        t_post1 = time.perf_counter()
         signed_envelope = build_quantum_execution_envelope(
             execution_regime="local_aer_ideal",
             provider="qiskit_statevector_sampler",
             backend_name="statevector_exact",
             sdk_version=sdk_version,
             circuit_ir_format="openqasm3",
-            circuit_hash=compute_circuit_ir_hash(qasm3_src),
+            circuit_hash=circuit_hash,
             seed=self.seed,
             shots=1,
             calibration_timestamp=None,
@@ -323,6 +348,18 @@ class VQClassifier:
                 "n_qubits": self.n_qubits,
                 "fitted": bool(self.fitted_),
             },
+            timing_breakdown=build_timing_breakdown(
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
+            ),
+            codesign_budget=build_codesign_budget(
+                physical_qubits=self.n_qubits,
+                logical_qubits=self.n_qubits,
+                code_distance=1,
+            ),
         )
         result["execution_regime"] = signed_envelope["execution_regime"]
         result["sdk_version"] = sdk_version

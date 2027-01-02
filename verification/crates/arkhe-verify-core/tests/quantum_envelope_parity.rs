@@ -27,22 +27,39 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.quantum_envelope::StatevectorSamplerAdapter (local_aer_ideal)",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
+            "539f03c0b71e395c94feeaa99bad219b4eff3211be54a1fc93ec85f49c2c6988",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "statevector_sampler",
   "calibration_timestamp": null,
-  "circuit_hash": "dd3c9a0f5ca76638791446e5eaea7dd2ebe950aa662d7cc57e7402acb0a5f8aa",
+  "circuit_hash": "9bb22cb4e9dfee89afa77e87040341a539ffe9935cb5945e1882ccfa56af22af",
   "circuit_ir_format": "openqasm3",
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
-    "counts_total": 2
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 2,
+      "physical_qubits": 2
+    },
+    "counts_total": 2,
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.003623877,
+      "T_mitigação": 0.0,
+      "T_preparação": 7.197e-06,
+      "T_pós-processamento": 0.002050967,
+      "T_total": 0.0056820410000000005
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
-    "signature_hex": "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
+    "payload_sha256": "539f03c0b71e395c94feeaa99bad219b4eff3211be54a1fc93ec85f49c2c6988",
+    "signature_hex": "539f03c0b71e395c94feeaa99bad219b4eff3211be54a1fc93ec85f49c2c6988",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-rf-statevector-sampler"
   },
@@ -57,22 +74,39 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.quantum_envelope::AerSimulatorAdapter (local_aer_noisy)",
         expected_regime: QuantumExecutionRegime::LocalAerNoisy,
         expected_payload_sha256:
-            "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
+            "c11b83f2d69d50b6df27237d7a38e3d6619216cc97a95b70dbd893a7fa60d590",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
   "calibration_timestamp": "2026-12-30T12:00:00Z",
-  "circuit_hash": "dd3c9a0f5ca76638791446e5eaea7dd2ebe950aa662d7cc57e7402acb0a5f8aa",
+  "circuit_hash": "9bb22cb4e9dfee89afa77e87040341a539ffe9935cb5945e1882ccfa56af22af",
   "circuit_ir_format": "openqasm3",
   "execution_regime": "local_aer_noisy",
   "noise_model_applied": true,
   "payload": {
-    "counts_total": 2
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 2,
+      "physical_qubits": 2
+    },
+    "counts_total": 2,
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.007513808,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.000208997,
+      "T_pós-processamento": 0.001181813,
+      "T_total": 0.008904618
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
-    "signature_hex": "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
+    "payload_sha256": "c11b83f2d69d50b6df27237d7a38e3d6619216cc97a95b70dbd893a7fa60d590",
+    "signature_hex": "c11b83f2d69d50b6df27237d7a38e3d6619216cc97a95b70dbd893a7fa60d590",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-rf-aer-simulator"
   },
@@ -87,7 +121,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.qpe_estimator::run_qpe",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "5b6d38a70157e1e8c331ffb19d94126865fecdbaa5e33c980ccc934bf39969b5",
+            "110244e0d77d2aa26db714c080d4ed9c991e5498ca1b909d5696376448499cf3",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "statevector_sampler",
@@ -97,16 +131,33 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 5,
+      "physical_qubits": 5
+    },
     "counts_total": 1,
     "n_est": 4,
     "simulation_mode": "ideal_statevector",
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.010495605,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.000607884,
+      "T_pós-processamento": 0.002093041,
+      "T_total": 0.01319653
+    },
     "unitary_phase": 0.25
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "5b6d38a70157e1e8c331ffb19d94126865fecdbaa5e33c980ccc934bf39969b5",
-    "signature_hex": "5b6d38a70157e1e8c331ffb19d94126865fecdbaa5e33c980ccc934bf39969b5",
-    "signed_at": "2026-12-31T14:00:44Z",
+    "payload_sha256": "110244e0d77d2aa26db714c080d4ed9c991e5498ca1b909d5696376448499cf3",
+    "signature_hex": "110244e0d77d2aa26db714c080d4ed9c991e5498ca1b909d5696376448499cf3",
+    "signed_at": "2027-01-02T06:39:53Z",
     "signer_id": "arkhe-rf-qpe-estimator"
   },
   "provider": "qiskit_statevector_sampler",
@@ -120,7 +171,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.quantum_pipeline::VQClassifier",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "d440c66a3aa38a5423eada768a70fc08882ad28b871508881fd8130a90c1a879",
+            "ae9850c3edd01cbd82112947ed5ec9296ca9e0a2a23a00237ef0c53424aad4be",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "statevector_exact",
@@ -130,15 +181,32 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
-    "dataset_regime": "sint\u00e9tico",
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 2,
+      "physical_qubits": 2
+    },
+    "dataset_regime": "sintético",
     "fitted": false,
-    "n_qubits": 2
+    "n_qubits": 2,
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 2.84e-07,
+      "T_mitigação": 0.0,
+      "T_preparação": 2.188e-06,
+      "T_pós-processamento": 0.001643512,
+      "T_total": 0.001645984
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "d440c66a3aa38a5423eada768a70fc08882ad28b871508881fd8130a90c1a879",
-    "signature_hex": "d440c66a3aa38a5423eada768a70fc08882ad28b871508881fd8130a90c1a879",
-    "signed_at": "2026-12-31T14:00:44Z",
+    "payload_sha256": "ae9850c3edd01cbd82112947ed5ec9296ca9e0a2a23a00237ef0c53424aad4be",
+    "signature_hex": "ae9850c3edd01cbd82112947ed5ec9296ca9e0a2a23a00237ef0c53424aad4be",
+    "signed_at": "2027-01-02T06:39:53Z",
     "signer_id": "arkhe-rf-vqc"
   },
   "provider": "qiskit_statevector_sampler",
@@ -152,7 +220,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.validator_v3::QuantumResilienceValidatorV3",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "7abce593ce2930b8b48c05d5c47ab6490ec7be3de92310992ba18c1560e4cb82",
+            "c27dfe3da77b9928d77ecb6d4fb80104d58664f2b7d1269356bbdc649b8f409c",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -162,17 +230,34 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 5,
+      "physical_qubits": 5
+    },
     "counts_total": 6,
     "decomposition": "ancilla",
     "fidelity": 0.9765625,
     "is_resilient": true,
     "iters": 3,
-    "marked_state": "1010"
+    "marked_state": "1010",
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.006209217,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.025313106,
+      "T_pós-processamento": 0.001936387,
+      "T_total": 0.033458709999999996
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "7abce593ce2930b8b48c05d5c47ab6490ec7be3de92310992ba18c1560e4cb82",
-    "signature_hex": "7abce593ce2930b8b48c05d5c47ab6490ec7be3de92310992ba18c1560e4cb82",
+    "payload_sha256": "c27dfe3da77b9928d77ecb6d4fb80104d58664f2b7d1269356bbdc649b8f409c",
+    "signature_hex": "c27dfe3da77b9928d77ecb6d4fb80104d58664f2b7d1269356bbdc649b8f409c",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-v3"
   },
@@ -187,7 +272,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.grover_corrected::run_grover",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "077e6156d83536bc17d06b222a512239491c6187997a31589188c5e5881d6d3a",
+            "cd8138497b8fa4e6ca5d512fa41f56eaaffe4118134645a55c11ca10c7af89b8",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -197,6 +282,15 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 4,
+      "physical_qubits": 4
+    },
     "counts_total": 6,
     "fidelity": 0.9765625,
     "iters": 3,
@@ -209,12 +303,20 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
       "measure": 4,
       "p": 90,
       "x": 36
+    },
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.011299086,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.008714238,
+      "T_pós-processamento": 0.007068563,
+      "T_total": 0.027081887
     }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "077e6156d83536bc17d06b222a512239491c6187997a31589188c5e5881d6d3a",
-    "signature_hex": "077e6156d83536bc17d06b222a512239491c6187997a31589188c5e5881d6d3a",
+    "payload_sha256": "cd8138497b8fa4e6ca5d512fa41f56eaaffe4118134645a55c11ca10c7af89b8",
+    "signature_hex": "cd8138497b8fa4e6ca5d512fa41f56eaaffe4118134645a55c11ca10c7af89b8",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-grover-corrected"
   },
@@ -229,7 +331,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.statevector_oracle::NumpyStatevectorOracle",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "9e82878a51140fe987bfa345f7562d2a7b9155ba32365d133a4fe6e9ceae54af",
+            "bb2aa793f0e4c05adf0089fd6a2e3733c5a6dbd0dc4e62f906b93c210c77b70e",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_statevector_oracle",
@@ -239,8 +341,16 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
-    "benchmark": "qrng",
     "circuit_name": "qrng_2q",
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 2,
+      "physical_qubits": 2
+    },
     "counts": {
       "00": 38,
       "01": 35,
@@ -249,23 +359,28 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
     },
     "counts_total": 4,
     "gate_count": 2,
-    "ideal_entropy_bits": 2.0,
-    "max_abs_uniformity_bias": 0.046875,
     "num_qubits": 2,
     "oracle_engine": "pure_numpy_linear_algebra",
     "qiskit_dependency_in_engine": false,
-    "shannon_entropy_bits": 1.9840700575445462
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.000379652,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0,
+      "T_pós-processamento": 3.448e-06,
+      "T_total": 0.00038310000000000004
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "9e82878a51140fe987bfa345f7562d2a7b9155ba32365d133a4fe6e9ceae54af",
-    "signature_hex": "9e82878a51140fe987bfa345f7562d2a7b9155ba32365d133a4fe6e9ceae54af",
+    "payload_sha256": "bb2aa793f0e4c05adf0089fd6a2e3733c5a6dbd0dc4e62f906b93c210c77b70e",
+    "signature_hex": "bb2aa793f0e4c05adf0089fd6a2e3733c5a6dbd0dc4e62f906b93c210c77b70e",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-statevector-oracle"
   },
   "provider": "qiskit_statevector_sampler",
   "schema_version": "1.1.0",
-  "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.5.5",
+  "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.6.0",
   "seed": 42,
   "shots": 128
 }"#,
@@ -274,7 +389,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.circuit_513_encoding::build_513_execution_envelope",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "8d95c3ca8b38422a4abe19822e8d61029f8b9b4f548dd5326b6054b7b4fc80f3",
+            "b6ebdd5ba0a43e77e4ad61a333ebb677eaad26aedab8ee76f9a355a89812c640",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "qiskit_statevector_513_verifier",
@@ -286,14 +401,63 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "payload": {
     "all_stabilizers_pass": true,
     "code": "[[5,1,3]]",
+    "codesign_budget": {
+      "code_distance": 3,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 1,
+      "physical_qubits": 5
+    },
     "gate_count": 32,
     "logical_bit": 0,
-    "num_qubits": 5
+    "num_qubits": 5,
+    "stabilizers": {
+      "X_L": {
+        "expectation": 0.0,
+        "expected": 0.0,
+        "pass": true
+      },
+      "Z_L": {
+        "expectation": 0.999999999999998,
+        "expected": 1.0,
+        "pass": true
+      },
+      "g1_XZZXI": {
+        "expectation": 0.9999999999999978,
+        "expected": 1.0,
+        "pass": true
+      },
+      "g2_IXZZX": {
+        "expectation": 0.9999999999999978,
+        "expected": 1.0,
+        "pass": true
+      },
+      "g3_XIXZZ": {
+        "expectation": 0.9999999999999978,
+        "expected": 1.0,
+        "pass": true
+      },
+      "g4_ZXIXZ": {
+        "expectation": 0.9999999999999978,
+        "expected": 1.0,
+        "pass": true
+      }
+    },
+    "timing_breakdown": {
+      "T_codificação": 5.15e-07,
+      "T_execução": 0.002783199,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0,
+      "T_pós-processamento": 0.001014748,
+      "T_total": 0.003798462
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "8d95c3ca8b38422a4abe19822e8d61029f8b9b4f548dd5326b6054b7b4fc80f3",
-    "signature_hex": "8d95c3ca8b38422a4abe19822e8d61029f8b9b4f548dd5326b6054b7b4fc80f3",
+    "payload_sha256": "b6ebdd5ba0a43e77e4ad61a333ebb677eaad26aedab8ee76f9a355a89812c640",
+    "signature_hex": "b6ebdd5ba0a43e77e4ad61a333ebb677eaad26aedab8ee76f9a355a89812c640",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-qec-513"
   },
@@ -308,7 +472,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.estimator_s2_brydges_elben::estimate_s2_with_envelope",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "043b8bea6a8e823a1499e3bb4479daa901607cb660f19d9d974daf0c0608f477",
+            "7798ced0e47f9dca9f5dbbf1706d339d881b2b532f5b7683067525e0aac0f9d6",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -320,22 +484,46 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "payload": {
     "S2_est": 2.0,
     "S2_std": 8.666544670118281,
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 5,
+      "physical_qubits": 5
+    },
     "estimator": "brydges_elben_2body_swap",
     "k": 2,
+    "n_bases_observed": 7,
+    "n_pairs_total": 120,
     "n_shadows": 16,
     "purity_est": 0.25,
-    "qubits_A": [0, 1]
+    "purity_std": 1.501797750822327,
+    "qubits_A": [
+      0,
+      1
+    ],
+    "shots_per_shadow": 1,
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.188207415,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0,
+      "T_pós-processamento": 0.000907049,
+      "T_total": 0.18911446399999998
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "043b8bea6a8e823a1499e3bb4479daa901607cb660f19d9d974daf0c0608f477",
-    "signature_hex": "043b8bea6a8e823a1499e3bb4479daa901607cb660f19d9d974daf0c0608f477",
+    "payload_sha256": "7798ced0e47f9dca9f5dbbf1706d339d881b2b532f5b7683067525e0aac0f9d6",
+    "signature_hex": "7798ced0e47f9dca9f5dbbf1706d339d881b2b532f5b7683067525e0aac0f9d6",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-s2-estimator"
   },
   "provider": "qiskit_aer_simulator",
   "schema_version": "1.1.0",
-  "sdk_version": "qiskit==2.6.3;numpy==2.5.5",
+  "sdk_version": "qiskit==2.6.3;numpy==2.6.0",
   "seed": 42,
   "shots": 16
 }"#,
@@ -344,7 +532,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.emulator_s2_validation::run_emulator_s2_validation (local_aer_ideal)",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "f02a214ff3dbfa50df27b42a2696e6c6caa2adb5b712489883eb74ad82be1af6",
+            "794d37523ca118209e3d5f14881f88fe9e5765185d7b0fe9900d9905e1de5240",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_513_s2_emulator",
@@ -356,31 +544,108 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "payload": {
     "all_ok": true,
     "code": "[[5,1,3]]",
+    "codesign_budget": {
+      "code_distance": 3,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 1,
+      "physical_qubits": 5
+    },
     "emulator_engine": "pure_numpy_density_matrix",
     "fidelity_1q": 1.0,
     "p_depol": 0.0,
     "qiskit_dependency_in_engine": false,
-    "seed": 42
+    "rows": [
+      {
+        "S2_est": 1.0,
+        "S2_std": 0.03444692944847617,
+        "S2_theory": 1.0,
+        "k": 1,
+        "n_shadows": 600,
+        "purity_est": 0.5,
+        "purity_exact": 0.5,
+        "status": "OK",
+        "subset": [
+          0
+        ]
+      },
+      {
+        "S2_est": 2.0,
+        "S2_std": 0.047831072323182795,
+        "S2_theory": 2.0,
+        "k": 2,
+        "n_shadows": 3200,
+        "purity_est": 0.25,
+        "purity_exact": 0.25,
+        "status": "OK",
+        "subset": [
+          0,
+          1
+        ]
+      },
+      {
+        "S2_est": 2.0109022584774316,
+        "S2_std": 0.07537809385253527,
+        "S2_theory": 2.0,
+        "k": 3,
+        "n_shadows": 9600,
+        "purity_est": 0.24811790290655278,
+        "purity_exact": 0.25,
+        "status": "OK",
+        "subset": [
+          0,
+          1,
+          2
+        ]
+      },
+      {
+        "S2_est": -0.0,
+        "S2_std": 19.120826040815498,
+        "S2_theory": 1.0,
+        "k": 4,
+        "n_shadows": 64,
+        "purity_est": 1.0,
+        "purity_exact": 0.5,
+        "status": "OK",
+        "subset": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    ],
+    "seed": 42,
+    "timing_breakdown": {
+      "T_codificação": 0.00113425,
+      "T_execução": 6.554515298,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0,
+      "T_pós-processamento": 3.458e-06,
+      "T_total": 6.555653006
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "f02a214ff3dbfa50df27b42a2696e6c6caa2adb5b712489883eb74ad82be1af6",
-    "signature_hex": "f02a214ff3dbfa50df27b42a2696e6c6caa2adb5b712489883eb74ad82be1af6",
+    "payload_sha256": "794d37523ca118209e3d5f14881f88fe9e5765185d7b0fe9900d9905e1de5240",
+    "signature_hex": "794d37523ca118209e3d5f14881f88fe9e5765185d7b0fe9900d9905e1de5240",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-s2-emulator"
   },
   "provider": "qiskit_statevector_sampler",
   "schema_version": "1.1.0",
-  "sdk_version": "arkhe-numpy-513-emulator==0.1.0;numpy==2.5.5",
+  "sdk_version": "arkhe-numpy-513-emulator==0.1.0;numpy==2.6.0",
   "seed": 42,
-  "shots": 160
+  "shots": 13464
 }"#,
     },
     GoldenVector {
         module: "arkhe_quantum_validator.emulator_s2_validation::run_emulator_s2_validation (local_aer_noisy)",
         expected_regime: QuantumExecutionRegime::LocalAerNoisy,
         expected_payload_sha256:
-            "ebaab4fd30f89979d11cebe811d5e48048dfc245d29b27ad935b678e4852510f",
+            "d4dcf522069c1dc4f57f02e3346f14108e5b9a241b103987942908c210b623d9",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_513_s2_emulator",
@@ -392,57 +657,166 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   "payload": {
     "all_ok": true,
     "code": "[[5,1,3]]",
+    "codesign_budget": {
+      "code_distance": 3,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 1,
+      "physical_qubits": 5
+    },
     "emulator_engine": "pure_numpy_density_matrix",
     "fidelity_1q": 0.9935,
     "p_depol": 0.0065,
     "qiskit_dependency_in_engine": false,
-    "seed": 42
+    "rows": [
+      {
+        "S2_est": 1.0,
+        "S2_std": 0.03444692944847617,
+        "S2_theory": 1.0,
+        "k": 1,
+        "n_shadows": 600,
+        "purity_est": 0.5,
+        "purity_exact": 0.5000000000000149,
+        "status": "OK",
+        "subset": [
+          0
+        ]
+      },
+      {
+        "S2_est": 2.0,
+        "S2_std": 0.047831072323182795,
+        "S2_theory": 2.0,
+        "k": 2,
+        "n_shadows": 3200,
+        "purity_est": 0.25,
+        "purity_exact": 0.2500000000000073,
+        "status": "OK",
+        "subset": [
+          0,
+          1
+        ]
+      },
+      {
+        "S2_est": 2.051851280620311,
+        "S2_std": 0.08026241026234825,
+        "S2_theory": 2.0,
+        "k": 3,
+        "n_shadows": 9600,
+        "purity_est": 0.2411744061881446,
+        "purity_exact": 0.24363921646745984,
+        "status": "OK",
+        "subset": [
+          0,
+          1,
+          2
+        ]
+      },
+      {
+        "S2_est": -0.0,
+        "S2_std": 19.120826040815498,
+        "S2_theory": 1.0,
+        "k": 4,
+        "n_shadows": 64,
+        "purity_est": 1.0,
+        "purity_exact": 0.474666004693,
+        "status": "OK",
+        "subset": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    ],
+    "seed": 42,
+    "timing_breakdown": {
+      "T_codificação": 0.207597401,
+      "T_execução": 6.541516064,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0,
+      "T_pós-processamento": 3.403e-06,
+      "T_total": 6.749116868
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "ebaab4fd30f89979d11cebe811d5e48048dfc245d29b27ad935b678e4852510f",
-    "signature_hex": "ebaab4fd30f89979d11cebe811d5e48048dfc245d29b27ad935b678e4852510f",
+    "payload_sha256": "d4dcf522069c1dc4f57f02e3346f14108e5b9a241b103987942908c210b623d9",
+    "signature_hex": "d4dcf522069c1dc4f57f02e3346f14108e5b9a241b103987942908c210b623d9",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-s2-emulator"
   },
   "provider": "qiskit_aer_simulator",
   "schema_version": "1.1.0",
-  "sdk_version": "arkhe-numpy-513-emulator==0.1.0;numpy==2.5.5",
+  "sdk_version": "arkhe-numpy-513-emulator==0.1.0;numpy==2.6.0",
   "seed": 42,
-  "shots": 160
+  "shots": 13464
 }"#,
     },
     GoldenVector {
         module: "arkhe_quantum_validator.variational_benchmarks::run_vqe_benchmark",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "ce851764b8f63611d69168db3839235f663a819a6e9f5066d155e078741ae0fe",
+            "0ab357300568e13e9b394e70e90a0a807af506edc807215019c6b66803da9d02",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_statevector_oracle",
   "calibration_timestamp": null,
-  "circuit_hash": "e0bf437d5ef607aa41c8b6c52883ebf37f6a693a591e4f5a325398e0cd89f621",
+  "circuit_hash": "9c81929c90cc8fc58ce21851daf1b8b225e3ff0eee07839ffc121659a438719a",
   "circuit_ir_format": "openqasm3",
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
+    "absolute_error": 8.948233709560327e-09,
+    "ansatz_layers": 2,
     "benchmark": "vqe",
     "circuit_name": "vqe_ising_1d_2q",
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 2,
+      "physical_qubits": 2
+    },
+    "counts": {
+      "00": 416,
+      "01": 1571,
+      "10": 1678,
+      "11": 431
+    },
+    "counts_total": 4,
+    "disclaimer": "AVISO EPISTEMICO ANTI-HYPE: benchmark variacional executado em simulador statevector ideal em NumPy puro (local_aer_ideal) sobre problema de pequeno porte com referencia classica exata; nao demonstra vantagem quantica, nao substitui avaliacao sob ruido (local_aer_noisy) nem hardware QPU real, e nao e elegivel como prova de autoridade (authority_eligible=false).",
+    "energy": -1.7204650444602914,
+    "exact_ground_energy": -1.720465053408525,
+    "gate_count": 8,
     "hamiltonian_name": "ising_1d_2q",
+    "iterations": 312,
     "num_qubits": 2,
     "oracle_engine": "pure_numpy_linear_algebra",
-    "qiskit_dependency_in_engine": false
+    "qiskit_dependency_in_engine": false,
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.87797714,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.000648604,
+      "T_pós-processamento": 4.3355e-05,
+      "T_total": 0.878669099
+    },
+    "tolerance": 0.001
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "ce851764b8f63611d69168db3839235f663a819a6e9f5066d155e078741ae0fe",
-    "signature_hex": "ce851764b8f63611d69168db3839235f663a819a6e9f5066d155e078741ae0fe",
+    "payload_sha256": "0ab357300568e13e9b394e70e90a0a807af506edc807215019c6b66803da9d02",
+    "signature_hex": "0ab357300568e13e9b394e70e90a0a807af506edc807215019c6b66803da9d02",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-statevector-oracle"
   },
   "provider": "qiskit_statevector_sampler",
   "schema_version": "1.1.0",
-  "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.5.5",
+  "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.6.0",
   "seed": 42,
   "shots": 4096
 }"#,
@@ -451,33 +825,78 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.variational_benchmarks::run_qaoa_maxcut_benchmark",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "1f4faa09a41377c8ef0a1d97ab57e771d2fcb5021eb0dbf2b97901b9657e38d8",
+            "2da8f51beb8b72cebd30dbdf311a9cbe39df7d555c2d68fab5f0786c50d3441a",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_statevector_oracle",
   "calibration_timestamp": null,
-  "circuit_hash": "84772c38a8a5d93f3735cb5159fa4b881eac0f918e0c031c3d5ce94d6ad07af8",
+  "circuit_hash": "79767a2a6da74af137667b24d1d9db7fcec873dbefcd7ed7f9aa4e58568ce4df",
   "circuit_ir_format": "openqasm3",
   "execution_regime": "local_aer_ideal",
   "noise_model_applied": false,
   "payload": {
+    "approximation_ratio": 0.9243790248061995,
     "benchmark": "qaoa_maxcut",
     "circuit_name": "qaoa_maxcut_4v_p1",
+    "codesign_budget": {
+      "code_distance": 1,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 4,
+      "physical_qubits": 4
+    },
+    "counts": {
+      "0000": 32,
+      "0001": 124,
+      "0010": 121,
+      "0011": 549,
+      "0100": 130,
+      "0101": 508,
+      "0110": 486,
+      "0111": 110,
+      "1000": 118,
+      "1001": 496,
+      "1010": 503,
+      "1011": 153,
+      "1100": 490,
+      "1101": 127,
+      "1110": 122,
+      "1111": 27
+    },
+    "counts_total": 16,
+    "disclaimer": "AVISO EPISTEMICO ANTI-HYPE: benchmark variacional executado em simulador statevector ideal em NumPy puro (local_aer_ideal) sobre problema de pequeno porte com referencia classica exata; nao demonstra vantagem quantica, nao substitui avaliacao sob ruido (local_aer_noisy) nem hardware QPU real, e nao e elegivel como prova de autoridade (authority_eligible=false).",
+    "exact_max_cut": 4.0,
+    "expected_cut": 3.697516099224798,
+    "gate_count": 26,
+    "iterations": 240,
+    "min_approximation_ratio": 0.85,
+    "num_edges": 6,
     "num_qubits": 4,
+    "num_vertices": 4,
     "oracle_engine": "pure_numpy_linear_algebra",
     "p_layers": 1,
-    "qiskit_dependency_in_engine": false
+    "qiskit_dependency_in_engine": false,
+    "timing_breakdown": {
+      "T_codificação": 0.0,
+      "T_execução": 0.844274263,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.000164254,
+      "T_pós-processamento": 0.000128015,
+      "T_total": 0.844566532
+    }
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "1f4faa09a41377c8ef0a1d97ab57e771d2fcb5021eb0dbf2b97901b9657e38d8",
-    "signature_hex": "1f4faa09a41377c8ef0a1d97ab57e771d2fcb5021eb0dbf2b97901b9657e38d8",
+    "payload_sha256": "2da8f51beb8b72cebd30dbdf311a9cbe39df7d555c2d68fab5f0786c50d3441a",
+    "signature_hex": "2da8f51beb8b72cebd30dbdf311a9cbe39df7d555c2d68fab5f0786c50d3441a",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-statevector-oracle"
   },
   "provider": "qiskit_statevector_sampler",
   "schema_version": "1.1.0",
-  "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.5.5",
+  "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.6.0",
   "seed": 42,
   "shots": 4096
 }"#,
@@ -511,6 +930,16 @@ fn python_rust_byte_for_byte_parity_across_all_quantum_modules() {
         assert!(
             !envelope.authority_eligible,
             "authority_eligible deve permanecer false em '{}'",
+            vector.module
+        );
+        assert!(
+            envelope.payload.contains_key("timing_breakdown"),
+            "payload.timing_breakdown ausente no golden vector '{}'",
+            vector.module
+        );
+        assert!(
+            envelope.payload.contains_key("codesign_budget"),
+            "payload.codesign_budget ausente no golden vector '{}'",
             vector.module
         );
 

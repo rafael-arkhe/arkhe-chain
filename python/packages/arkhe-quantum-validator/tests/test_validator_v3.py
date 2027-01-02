@@ -6,6 +6,7 @@ import copy
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import pytest
@@ -86,6 +87,19 @@ def test_qiskit_decomposition_arbitrary_target() -> None:
         assert result["is_resilient"] is True
 
 
+def _strip_volatile_timing_from_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Remove apenas timing_breakdown real e assinatura dependente dele para comparar determinismo."""
+    cleaned = copy.deepcopy(result)
+    for key in ("quantum_execution_envelope", "execution_envelope"):
+        env = cleaned.get(key)
+        if isinstance(env, dict):
+            payload = env.get("payload")
+            if isinstance(payload, dict):
+                payload.pop("timing_breakdown", None)
+            env.pop("provenance_signature", None)
+    return cleaned
+
+
 def test_validate_custom_latent_vector_and_determinism() -> None:
     validator = QuantumResilienceValidatorV3(use_ancilla=False)
     latent_vector = [1, 0, 1, 0, 1, 0]
@@ -109,7 +123,13 @@ def test_validate_custom_latent_vector_and_determinism() -> None:
     assert first["marked_state"] == "101010"
     assert first["fidelity"] > 0.9
     assert first["is_resilient"] is True
-    assert first == second
+    assert "timing_breakdown" in first["quantum_execution_envelope"]["payload"]
+    assert "timing_breakdown" in second["quantum_execution_envelope"]["payload"]
+    assert (
+        first["quantum_execution_envelope"]["payload"]["codesign_budget"]
+        == second["quantum_execution_envelope"]["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_result(first) == _strip_volatile_timing_from_result(second)
 
 
 def test_validate_ancilla_default_target_succeeds() -> None:
@@ -128,7 +148,13 @@ def test_validate_ancilla_default_target_succeeds() -> None:
     assert first["decomposition"] == "ancilla"
     assert first["fidelity"] > 0.9
     assert first["is_resilient"] is True
-    assert first == second
+    assert "timing_breakdown" in first["quantum_execution_envelope"]["payload"]
+    assert "timing_breakdown" in second["quantum_execution_envelope"]["payload"]
+    assert (
+        first["quantum_execution_envelope"]["payload"]["codesign_budget"]
+        == second["quantum_execution_envelope"]["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_result(first) == _strip_volatile_timing_from_result(second)
 
 
 def test_validate_deterministic_with_seed() -> None:
