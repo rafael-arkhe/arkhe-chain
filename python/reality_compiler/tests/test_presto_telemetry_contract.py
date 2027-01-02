@@ -54,6 +54,7 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     validate_presto_taxonomy_catalog,
     validate_proxy_record,
     validate_report_epistemic_claims,
+    validate_sdlc_presto_phase_mapping,
 )
 
 # ---------------------------------------------------------------------------
@@ -844,6 +845,37 @@ def test_dora_bridge_rejects_trailing_newline_in_window_key() -> None:
         base_payload["sdlc_presto_phase_mapping"] = mapping_factory()
 
         # Controle positivo: janelas canônicas permanecem válidas
+        ok_projection = project_dora_v1_report_readonly(base_payload)
+        assert ok_projection.presto_phase_mapping_validated is True
+
+        for bad_window in malformed_windows:
+            mutated = copy.deepcopy(base_payload)
+            mutated["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0]["windows_observed"] = [
+                bad_window,
+                "30d",
+            ]
+            with pytest.raises(PrestoSchemaValidationError):
+                project_dora_v1_report_readonly(mutated)
+
+
+def test_dora_bridge_rejects_non_ascii_unicode_digits_in_window_key() -> None:
+    """Bloqueia bypass de dígitos Unicode não-ASCII (`1\\u0667d`, `1\\uff10d`) em `windows_observed`."""
+    malformed_windows = ("1\u0667d", "1\uff10d")
+
+    # Controle positivo: janelas ASCII canônicas permanecem válidas
+    canonical_mapping = _sample_sdlc_presto_phase_mapping()
+    validate_sdlc_presto_phase_mapping(canonical_mapping)
+
+    for bad_window in malformed_windows:
+        mutated_mapping = copy.deepcopy(canonical_mapping)
+        mutated_mapping["dora_metric_bindings"][0]["windows_observed"] = [bad_window, "30d"]
+        with pytest.raises(PrestoSchemaValidationError):
+            validate_sdlc_presto_phase_mapping(mutated_mapping)
+
+    for mapping_factory in (_sample_sdlc_presto_phase_mapping, _sample_arkhe_presto_phase_mapping):
+        base_payload = _sample_dora_v1_report()
+        base_payload["sdlc_presto_phase_mapping"] = mapping_factory()
+
         ok_projection = project_dora_v1_report_readonly(base_payload)
         assert ok_projection.presto_phase_mapping_validated is True
 
