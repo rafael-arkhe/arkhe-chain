@@ -13,6 +13,8 @@ import {
   type ArkheAgiCopyDetail,
   type ArkheAgiFreezeGateStatus,
   type ArkheAgiModalKind,
+  type ArkheAgiNodeMode,
+  type ArkheAgiOperationalProfile,
   type ArkheAgiPqcStatus,
   type ArkheAgiSubmitDetail,
   type ArkheAgiTauState,
@@ -78,7 +80,9 @@ import {
         data-testid="preflight-agi-top-bar"
         [attr.tau]="agiTauState()"
         [attr.freeze-gate]="freezeGate()"
-        [attr.bitllm-health]="bitllmHealth()"></arkhe-agi-top-bar>
+        [attr.bitllm-health]="bitllmHealth()"
+        [attr.operational-profile]="effectiveOperationalProfile()"
+        [attr.node-mode]="nodeMode()"></arkhe-agi-top-bar>
 
       <arkhe-agi-evidence-inspector
         data-testid="preflight-agi-evidence-inspector"
@@ -110,6 +114,8 @@ export class AgiPrimitivesPanelComponent {
   readonly currentLedger = input.required<ArkheLedger>();
   readonly freezeGate = input<ArkheAgiFreezeGateStatus>('NOT_AUTHORIZED');
   readonly bitllmHealth = input<ArkheAgiBitllmHealth>('OFFLINE');
+  readonly operationalProfile = input<ArkheAgiOperationalProfile | null>(null);
+  readonly nodeMode = input<ArkheAgiNodeMode>('browser-outbound');
   readonly pqcStatus = input<ArkheAgiPqcStatus>('HOLD');
   readonly gatesPassed = input<readonly ArkheAgiActionGateId[]>([]);
   readonly o06Passed = input<number>(0);
@@ -134,6 +140,16 @@ export class AgiPrimitivesPanelComponent {
     if (state === 'VERIFICADO') return 'VERIFIED';
     if (state === 'NAO_DEMONSTRADO') return 'MISSING';
     return 'HOLD';
+  });
+
+  readonly effectiveOperationalProfile = computed<ArkheAgiOperationalProfile>(() => {
+    const requested = this.operationalProfile();
+    if (requested === 'RECOVERY') return 'RECOVERY';
+    if (this.agiTauState() !== 'VERIFIED') return 'DEGRADED';
+    if (requested) return requested;
+    const health = this.bitllmHealth();
+    if (health === 'DEGRADED') return 'DEGRADED';
+    return health === 'ONLINE' ? 'LOCAL_ONLINE' : 'LOCAL_OFFLINE';
   });
 
   readonly jcsDigest = computed<string>(() => {
