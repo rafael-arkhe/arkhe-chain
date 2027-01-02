@@ -2178,6 +2178,58 @@ def test_numeric_tolerance_policy_and_negative_zero_canonical_hashing() -> None:
     assert exact_zero.reason == REASON_INVALID_EXACT_DIGEST
 
 
+def test_verify_exact_digest_rejects_whitespace_and_uppercase_hex_fail_closed() -> None:
+    """F0.1: `verify_exact_digest` deve rejeitar whitespace (` `, `\\t`, `\\n`) e hex maiúsculo."""
+    from arkhe_runtime.eval_receipt import (
+        REASON_INVALID_EXACT_DIGEST,
+        VerificationMode,
+        verify_exact_digest,
+    )
+
+    digest_ok = "a1" * 32
+
+    # Digest canônico minúsculo (64 hex) e prefixo 0x minúsculo sem whitespace continuam aceitos
+    ok_plain = verify_exact_digest(digest_ok, digest_ok, field_name="weights_sha256")
+    assert ok_plain.passed is True
+    assert ok_plain.mode is VerificationMode.EXACT_DIGEST
+    assert ok_plain.reason == "ok"
+
+    ok_prefixed = verify_exact_digest(f"0x{digest_ok}", digest_ok, field_name="weights_sha256")
+    assert ok_prefixed.passed is True
+    assert ok_prefixed.expected_digest == digest_ok
+    assert ok_prefixed.observed_digest == digest_ok
+
+    malformed_variants = (
+        f" {digest_ok}",
+        f"{digest_ok} ",
+        f"\t{digest_ok}",
+        f"{digest_ok}\n",
+        f"\n{digest_ok}\t",
+        f" 0x{digest_ok}",
+        f"0x{digest_ok}\n",
+        digest_ok.upper(),
+        f"{digest_ok[:-1]}A",
+        f"0X{digest_ok}",
+        f"0x{digest_ok.upper()}",
+    )
+
+    for bad in malformed_variants:
+        res_observed = verify_exact_digest(digest_ok, bad, field_name="weights_sha256")
+        assert res_observed.passed is False, f"observed deveria falhar fechado: {bad!r}"
+        assert res_observed.mode is VerificationMode.EXACT_DIGEST
+        assert res_observed.reason == REASON_INVALID_EXACT_DIGEST
+
+        res_expected = verify_exact_digest(bad, digest_ok, field_name="weights_sha256")
+        assert res_expected.passed is False, f"expected deveria falhar fechado: {bad!r}"
+        assert res_expected.mode is VerificationMode.EXACT_DIGEST
+        assert res_expected.reason == REASON_INVALID_EXACT_DIGEST
+
+        res_both = verify_exact_digest(bad, bad, field_name="weights_sha256")
+        assert res_both.passed is False, f"par não canônico deveria falhar fechado: {bad!r}"
+        assert res_both.mode is VerificationMode.EXACT_DIGEST
+        assert res_both.reason == REASON_INVALID_EXACT_DIGEST
+
+
 def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest() -> None:
     """Separa tolerância cross-CPU (1-ULP/-0.0) de digest exato em μP (`mup-lr-transfer-drift`) e IsoFLOP (`isoflop-prediction-error`)."""
     import math

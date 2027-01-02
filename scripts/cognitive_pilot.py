@@ -136,7 +136,7 @@ def payload(case, model, grammar_constrained=False):
 def validate_structured_answer(answer):
     """Strict local schema validator matching AFFINE_RESPONSE_SCHEMA."""
     try:
-        obj = loads_strict_json_object(answer, context="structured_answer")
+        obj = loads_strict_json_object(answer, context="structured answer")
     except Exception:
         return False, None, None
     if not isinstance(obj, dict) or set(obj.keys()) != {"answer", "confidence_bps"}:
@@ -212,7 +212,7 @@ def verify_with_rust_worker(verifier_bin, case, raw_answer, model, model_revisio
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     if len(lines) < 2:
         raise ValueError("arkhe-eval-worker returned incomplete output")
-    return loads_strict_json_object(lines[-1], context="arkhe-eval-worker response")["response"]
+    return loads_strict_json_object(lines[-1], context="arkhe-eval-worker output")["response"]
 
 
 def infer(endpoint, request):
@@ -232,7 +232,8 @@ def infer(endpoint, request):
     if len(raw) > 1024 * 1024:
         raise ValueError("response exceeds 1 MiB")
     data = loads_strict_json_object(
-        raw.decode("utf-8", errors="strict"), context="inference response"
+        raw.decode("utf-8", errors="strict"),
+        context="inference response",
     )
     choice = data["choices"][0]
     content = choice["message"]["content"]

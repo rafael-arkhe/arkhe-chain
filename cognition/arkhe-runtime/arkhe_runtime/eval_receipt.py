@@ -463,9 +463,7 @@ def verify_numeric_mapping_within_tolerance(
 def _normalize_exact_digest_hex(value: Any, *, length: int) -> str | None:
     if not isinstance(value, str):
         return None
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x") and length == 64:
-        cleaned = cleaned[2:]
+    cleaned = value[2:] if length == 64 and value.startswith("0x") else value
     if not _is_hex_len(cleaned, length) or cleaned == "0" * length:
         return None
     return cleaned

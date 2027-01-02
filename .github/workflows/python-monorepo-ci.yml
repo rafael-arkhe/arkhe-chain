@@ -354,8 +354,8 @@ jobs:
 
       - name: Fetch pinned arkhe-os AACA-QNB SSOT matrix (SHA-40)
         env:
-          ARKHE_OS_SSOT_SHA: "476dd53e18d1959ae775119e57d1f3ad8ddb6377"
-          ARKHE_OS_SSOT_SHA256: "63e74a8260ee742ac468f1b22a65beea1896ae4cffb85808adc7d2688a5a2b6e"
+          ARKHE_OS_SSOT_SHA: "c1a723c588c9edc442bd6a86330182a408112467"
+          ARKHE_OS_SSOT_SHA256: "c05dabcbacf02dcc04cbeee9863d3b62811d6c540dcfd38a62454c637fe59348"
         run: |
           set -euo pipefail
           ssot_dir="${RUNNER_TEMP}/aaca-qnb-ssot"
