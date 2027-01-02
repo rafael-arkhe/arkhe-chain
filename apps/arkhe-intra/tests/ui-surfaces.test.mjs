@@ -9295,6 +9295,44 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   );
 });
 
+test('Cognitive Composer (/assistente): agi-evidence-inspector delega retorno de foco ao SlideOverDialog sem evidenceTriggerRef no .map()', () => {
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  const slideOverSrc = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
+
+  const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
+  assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
+  assert.equal(
+    citationsMapMatch[0].includes('ref={evidenceTriggerRef}'),
+    false,
+    'message.citations.map(...) não deve atribuir ref={evidenceTriggerRef} (sobrescreve .current com a última citação)',
+  );
+  assert.equal(
+    assistenteSrc.includes('evidenceTriggerRef'),
+    false,
+    'app/assistente/page.tsx não deve reintroduzir evidenceTriggerRef ao delegar retorno de foco ao SlideOverDialog',
+  );
+  const evidenceDialogMatch = assistenteSrc.match(/<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?>/);
+  assert.ok(
+    evidenceDialogMatch,
+    'app/assistente/page.tsx deve renderizar <SlideOverDialog id="agi-evidence-inspector" ...>',
+  );
+  assert.equal(
+    evidenceDialogMatch[0].includes('returnFocusTo={evidenceTriggerRef}'),
+    false,
+    'SlideOverDialog #agi-evidence-inspector deve delegar o retorno de foco ao SlideOverDialog sem returnFocusTo={evidenceTriggerRef}',
+  );
+  assert.match(
+    slideOverSrc,
+    /onOpenAutoFocus=\{[\s\S]*?document\.activeElement[\s\S]*?capturedTriggerRef\.current\s*=/,
+    'components/slide-over-dialog.tsx deve capturar document.activeElement em capturedTriggerRef dentro de onOpenAutoFocus',
+  );
+  assert.match(
+    slideOverSrc,
+    /onCloseAutoFocus=\{[\s\S]*?capturedTriggerRef\.current[\s\S]*?returnFocusTo\?\.current[\s\S]*?target\.focus\(\)/,
+    'components/slide-over-dialog.tsx deve restaurar foco em onCloseAutoFocus usando capturedTriggerRef com returnFocusTo como fallback',
+  );
+});
+
 test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
   const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
   const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
