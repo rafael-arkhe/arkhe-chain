@@ -22,7 +22,7 @@ def verify_triage_run_summary(run_dir: Path = RUN) -> dict:
         ]["supports_proposal"]
         if type(prediction) is not bool:
             raise ValueError(
-                f"Case {case['id']} supports_proposal must be bool, got {type(prediction).__name__}"
+                f"Expected boolean supports_proposal for case {case['id']!r}, got {type(prediction).__name__}"
             )
         outcome = {
             (True, True): "TP",
@@ -33,16 +33,12 @@ def verify_triage_run_summary(run_dir: Path = RUN) -> dict:
         totals[outcome] += 1
         if saved["outcome"] != outcome:
             raise ValueError(
-                f"Outcome mismatch for case {case['id']}: "
-                f"recorded={saved['outcome']!r}, recomputed={outcome!r}"
+                f"Recorded outcome mismatch for case {case['id']!r}: saved={saved['outcome']!r}, recomputed={outcome!r}"
             )
-    mismatched_metrics = {
-        key: (recorded["metrics"].get(key), value)
-        for key, value in totals.items()
-        if recorded["metrics"].get(key) != value
-    }
-    if mismatched_metrics:
-        raise ValueError(f"Recorded metrics mismatch recomputed totals: {mismatched_metrics}")
+    if not all(recorded["metrics"][key] == value for key, value in totals.items()):
+        raise ValueError(
+            f"Recorded metrics mismatch: recorded={recorded['metrics']!r}, recomputed={totals!r}"
+        )
     positive = sum(c["expected_support"] for c in dataset)
     negative = len(dataset) - positive
     times = sorted(r["elapsed_seconds"] for r in recorded["cases"])

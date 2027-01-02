@@ -115,8 +115,12 @@ jobs:
           extra-paths: |
             scripts/prepare_triage_review.py
             scripts/evaluate_triage.py
+            scripts/summarize_triage_run.py
+            scripts/check_triage_candidates.py
             scripts/tests/test_prepare_triage_review.py
             docs/evidence/local/2026-10-17/triage-evaluation/run-01/**
+            governance/profiles/triage-report-v1/**
+            governance/trust-registry/**
             .github/workflows/python-monorepo-ci.yml
 
   stage2-cuda-regression:
@@ -646,6 +650,9 @@ jobs:
       - name: Run ARKHE-QGEN fail-closed contract test suites (python -O)
         run: |
           uv run --frozen --no-sync python -O -m pytest tests/test_arkhe_qgen_*.py -v
+
+      - name: Run triage review & scripts fail-closed test suite (python -O)
+        run: uv run --frozen --no-sync python -O -m pytest --noconftest -q scripts/tests/test_prepare_triage_review.py
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:

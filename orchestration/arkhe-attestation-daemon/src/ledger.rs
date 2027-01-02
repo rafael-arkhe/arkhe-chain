@@ -4,7 +4,7 @@
 //! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
 //! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -170,6 +170,10 @@ pub enum LedgerError {
         tx2_id: String,
         detail: String,
     },
+    #[error(
+        "FAIL_CLOSED: ciclo de deadlock detectado no grafo wait-for (DB-T08): victim_tx='{victim_tx}', cycle_len={cycle_len}"
+    )]
+    DeadlockDetected { victim_tx: String, cycle_len: usize },
 }
 
 /// Valida de forma fail-closed (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`) se duas
@@ -882,4 +886,46 @@ impl AttestationLedger {
         );
         Digest32::blake3(b"AKG:ATTESTATION:FORMAL-STATE:v1\0", payload.as_bytes())
     }
+}
+
+/// Detecta deterministicamente ciclos de *deadlock* no grafo *wait-for* (`DB-T08` / `DB-ASI-I08` /
+/// `DB-ASI-I09` / `TM-DB-19`) sem depender de *wall-clock*, abortando de forma fail-closed com
+/// seleção determinística de vítima quando houver ciclo, auto-ciclo ou entrada inválida.
+pub fn detect_wait_for_deadlock_cycle(
+    wait_for_graph: &BTreeMap<&str, &str>,
+    start_tx: &str,
+) -> Result<(), LedgerError> {
+    if start_tx.trim().is_empty() {
+        return Err(LedgerError::DeadlockDetected {
+            victim_tx: "<invalid_start_tx>".to_string(),
+            cycle_len: 0,
+        });
+    }
+
+    for (&waiter, &holder) in wait_for_graph {
+        if waiter.trim().is_empty() || holder.trim().is_empty() {
+            return Err(LedgerError::DeadlockDetected {
+                victim_tx: "<invalid_wait_for_edge>".to_string(),
+                cycle_len: 0,
+            });
+        }
+    }
+
+    let mut path: Vec<&str> = Vec::new();
+    let mut current = start_tx;
+
+    while let Some(&next) = wait_for_graph.get(current) {
+        path.push(current);
+        if let Some(cycle_start) = path.iter().position(|&node| node == next) {
+            let cycle = &path[cycle_start..];
+            let victim_tx = cycle.iter().copied().max().unwrap_or(next).to_string();
+            return Err(LedgerError::DeadlockDetected {
+                victim_tx,
+                cycle_len: cycle.len(),
+            });
+        }
+        current = next;
+    }
+
+    Ok(())
 }
