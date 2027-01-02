@@ -1,9 +1,19 @@
 'use client';
 
 import * as Dialog from '@radix-ui/react-dialog';
-import type { ReactNode, RefObject } from 'react';
+import { useRef, type ReactNode, type RefObject } from 'react';
 import { X } from 'lucide-react';
 import { Notice } from '@arkhe/ui';
+
+function isFocusableReturnTarget(
+  element: HTMLElement | null | undefined,
+): element is HTMLElement {
+  return Boolean(
+    element &&
+      element.isConnected &&
+      !(element instanceof HTMLButtonElement && element.disabled),
+  );
+}
 
 export type SlideOverDialogProps = {
   open: boolean;
@@ -23,6 +33,11 @@ export type SlideOverDialogProps = {
   busy?: boolean;
   error?: ReactNode;
   success?: ReactNode;
+  /**
+   * Fallback opcional de retorno de foco utilizado caso o elemento invocador
+   * capturado automaticamente via `document.activeElement` ao abrir tenha sido
+   * desmontado ou desabilitado.
+   */
   returnFocusTo?: RefObject<HTMLElement | null>;
   onCloseAutoFocus?: (event: Event) => void;
   children: ReactNode;
@@ -45,6 +60,8 @@ export function SlideOverDialog({
   onCloseAutoFocus,
   children,
 }: SlideOverDialogProps) {
+  const capturedTriggerRef = useRef<HTMLElement | null>(null);
+
   function handleOpenChange(nextOpen: boolean) {
     if (!nextOpen && busy) return;
     onOpenChange(nextOpen);
@@ -58,6 +75,18 @@ export function SlideOverDialog({
           id={id}
           className={className ? `slide-over-content ${className}` : 'slide-over-content'}
           {...(description ? {} : { 'aria-describedby': undefined })}
+          onOpenAutoFocus={event => {
+            const active =
+              typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+                ? document.activeElement
+                : null;
+            const insideDialog =
+              active !== null &&
+              event.currentTarget instanceof Node &&
+              event.currentTarget.contains(active);
+            capturedTriggerRef.current =
+              active && active !== document.body && !insideDialog ? active : null;
+          }}
           onEscapeKeyDown={event => {
             if (busy) event.preventDefault();
           }}
@@ -65,15 +94,18 @@ export function SlideOverDialog({
             if (busy) event.preventDefault();
           }}
           onCloseAutoFocus={event => {
+            const captured = capturedTriggerRef.current;
+            capturedTriggerRef.current = null;
             if (onCloseAutoFocus) {
               onCloseAutoFocus(event);
               return;
             }
-            const target = returnFocusTo?.current;
-            if (
-              target?.isConnected &&
-              !(target instanceof HTMLButtonElement && target.disabled)
-            ) {
+            const target = isFocusableReturnTarget(captured)
+              ? captured
+              : isFocusableReturnTarget(returnFocusTo?.current)
+                ? returnFocusTo.current
+                : null;
+            if (target) {
               event.preventDefault();
               target.focus();
             }

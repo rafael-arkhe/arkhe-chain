@@ -169,6 +169,53 @@ function gitCommit() {
   }
 }
 
+function stripJsComments(text) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ((quote === "'" || quote === '"') && ch === '\n')) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        if (text[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < text.length) i += 2;
+      continue;
+    }
+
+    if (ch === '/' && next === '/' && text[i - 1] !== ':') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i++;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function collectAllowedHex(node, out = new Set()) {
   if (!node || typeof node !== 'object') return out;
   if (typeof node.$value === 'string' && /^#[0-9a-f]{3,8}$/i.test(node.$value)) {
@@ -514,7 +561,7 @@ function auditTarget(targetSpec, shared) {
       sparkleHits++;
       notes.push(`D8 ${r}: Sparkles icon`);
     }
-    if (!file.endsWith('.html') && /—/.test(text)) emDashHits++;
+    if (!file.endsWith('.html') && /—/.test(stripJsComments(text))) emDashHits++;
     if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
 
     for (const selector of AGI_CUSTOM_ELEMENT_SELECTORS) {

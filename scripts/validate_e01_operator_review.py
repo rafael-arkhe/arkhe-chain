@@ -595,7 +595,7 @@ def validate_operator_review(
     )
 
 
-def parse_strict_json_object(raw_text: str) -> Any:
+def parse_strict_json_object(raw_text: str) -> dict[str, Any]:
     """Interpreta JSON em modo estrito F0.1 (sem chaves duplicadas, colisões NFC, não-finitos ou surrogates)."""
     if not isinstance(raw_text, str):
         raise ValueError("A entrada JSON deve ser uma string UTF-8 válida.")
@@ -652,6 +652,8 @@ def parse_strict_json_object(raw_text: str) -> Any:
         elif isinstance(current, list):
             stack.extend(current)
 
+    if not isinstance(parsed, dict):
+        raise ValueError("O registro deve ser um objeto JSON (mapeamento chave-valor).")
     return parsed
 
 
