@@ -658,25 +658,6 @@ export class App {
     this.verificationError.set(null);
   }
 
-  handleAgiActionSubmitted(detail: ArkheAgiSubmitDetail): void {
-    this.lastAgiActionSubmission.set(detail);
-    this.notifications.success(
-      `Ação AGI submetida (${detail.modalKind}): ${detail.summaryPtBr}`,
-    );
-  }
-
-  handleAgiEvidenceCopied(detail: ArkheAgiCopyDetail): void {
-    if (detail.copied) {
-      this.notifications.success(
-        `Evidência JCS copiada para a área de transferência (${detail.jcsSha256}).`,
-      );
-    } else {
-      this.notifications.warning(
-        `Não foi possível copiar a evidência JCS (${detail.jcsSha256}).`,
-      );
-    }
-  }
-
   openCheckModal(check: PreflightCheck) {
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
       this.lastFocusedElement = document.activeElement;
@@ -709,6 +690,37 @@ export class App {
     if (this.verificationError()) {
       this.dismissVerificationError();
     }
+  }
+
+  handleAgiActionSubmitted(detail: ArkheAgiSubmitDetail): void {
+    this.lastAgiActionSubmission.set(detail);
+    const title = `Ação AGI auditada (${detail.modalKind} · ${detail.verdict})`;
+    this.c2paStore.addIntakeMessage('info', title, detail.summaryPtBr);
+    this.notifications.success(
+      `Ação AGI submetida (${detail.modalKind} · ${detail.verdict}): ${detail.summaryPtBr}`,
+    );
+  }
+
+  handleAgiEvidenceCopied(detail: ArkheAgiCopyDetail): void {
+    const digestPreview = detail.jcsSha256 ? ` (${detail.jcsSha256.slice(0, 20)}…)` : '';
+    if (detail.copied) {
+      this.c2paStore.addIntakeMessage(
+        'info',
+        'Evidência AGI JCS copiada',
+        `Recibo canônico RFC 8785 copiado para a área de transferência${digestPreview}.`,
+      );
+      this.notifications.success(`Evidência AGI JCS copiada${digestPreview}.`);
+      return;
+    }
+
+    this.c2paStore.addIntakeMessage(
+      'warning',
+      'Falha ao copiar evidência AGI JCS',
+      `Não foi possível copiar o recibo canônico RFC 8785 para a área de transferência${digestPreview}.`,
+    );
+    this.notifications.warning(
+      `Não foi possível copiar a evidência AGI JCS para a área de transferência${digestPreview}.`,
+    );
   }
 
   onModalKeydown(event: KeyboardEvent) {

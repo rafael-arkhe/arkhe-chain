@@ -196,7 +196,12 @@ export default function Assistant() {
     abortControllerRef.current = null;
   }
 
-  function openEvidenceInspector(citation: CognitiveCitationEvent, requestId?: string) {
+  function openEvidenceInspector(
+    citation: CognitiveCitationEvent,
+    requestId?: string,
+    triggerEl?: HTMLButtonElement | null,
+  ) {
+    evidenceTriggerRef.current = triggerEl ?? null;
     setEvidenceCopyFeedback(null);
     setActiveEvidence(buildCitationEvidencePayload(citation, requestId));
   }
@@ -569,11 +574,10 @@ export default function Assistant() {
                     {message.citations.map(citation => (
                       <button
                         key={`${citation.jcs_sha256}-${citation.source_uri}`}
-                        ref={evidenceTriggerRef}
                         type="button"
                         className="button secondary"
                         data-testid="composer-citation-badge"
-                        onClick={() => openEvidenceInspector(citation, message.requestId)}
+                        onClick={event => openEvidenceInspector(citation, message.requestId, event.currentTarget)}
                         style={{ fontSize: 12, padding: '4px 10px' }}
                       >
                         <Link2 size={13} aria-hidden="true" />
