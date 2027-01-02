@@ -25,13 +25,16 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from verify_federation_contract import loads_strict_json_object  # noqa: E402
-
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from verify_federation_contract import (  # noqa: E402
+    StrictJsonF01Error,
+    loads_strict_json_object,
+)
+
 METADATA_REL = "config/release-policy.json"
 POLICY_YAML_REL = "ops/verification/kubernetes/admission-policy/policy.yaml"
 VALUES_AWS_REL = "ops/multicloud/charts/arkhe-service/values-aws.yaml"
@@ -77,6 +80,10 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
             metadata_path.read_text(encoding="utf-8"),
             context=f"release policy metadata {metadata_path}",
         )
+    except StrictJsonF01Error as exc:
+        raise ValueError(
+            f"Strict JSON violation in release policy metadata {metadata_path}: {exc}"
+        ) from exc
     except Exception as exc:
         raise ValueError(f"Invalid JSON in release policy metadata {metadata_path}: {exc}") from exc
 

@@ -389,6 +389,122 @@ class ReleasePolicyGeneratorTests(unittest.TestCase):
             grp.write_targets(tmp_root)
             self.assertEqual(grp.check_drift(tmp_root), [])
 
+    def test_fails_closed_on_strict_json_violations(self) -> None:
+        """Teste consumidor fail-first (F0.1): rejeita chave duplicada, colisão NFC/NFD e não-finitos."""
+        base_raw = (ROOT / grp.METADATA_REL).read_text(encoding="utf-8")
+        base_obj = json.loads(base_raw)
+        valid_digest = base_obj["image_digest"]
+        anchor = f'"image_digest": "{valid_digest}"'
+        self.assertIn(anchor, base_raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. Chave duplicada (image_digest sobrescrito por last-key-wins)
+            dup_raw = base_raw.replace(
+                anchor,
+                f'"image_digest": "sha256:{"12" * 32}", {anchor}',
+                1,
+            )
+            self.assertNotEqual(dup_raw, base_raw)
+            dup_path = td_path / "dup_digest.json"
+            dup_path.write_text(dup_raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                grp.load_release_policy_metadata(dup_path)
+
+            # 2. Colisão pós-NFC ("caf\u00e9" + "cafe\u0301")
+            nfc_raw = base_raw.replace(
+                anchor,
+                f'{anchor}, "caf\\u00e9": "a", "cafe\\u0301": "b"',
+                1,
+            )
+            nfc_path = td_path / "nfc_collision.json"
+            nfc_path.write_text(nfc_raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                grp.load_release_policy_metadata(nfc_path)
+
+            # 3. Constantes IEEE-754 não-finitas e overflow (NaN, Infinity, -Infinity, 1e309, -1e309)
+            for token in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+                with self.subTest(token=token):
+                    nf_raw = base_raw.replace(
+                        anchor,
+                        f'{anchor}, "_non_finite_probe": {token}',
+                        1,
+                    )
+                    nf_path = td_path / f"non_finite_{token.replace('-', 'neg_')}.json"
+                    nf_path.write_text(nf_raw, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        grp.load_release_policy_metadata(nf_path)
+
+    def test_fails_closed_on_uniform_placeholder_image_digest(self) -> None:
+        """Teste consumidor fail-first: rejeita image_digest SHA-256 uniforme/placeholder."""
+        base = json.loads((ROOT / grp.METADATA_REL).read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for ch in ("0", "a", "f"):
+                with self.subTest(placeholder_char=ch):
+                    bad = dict(base)
+                    bad["image_digest"] = f"sha256:{ch * 64}"
+                    path = td_path / f"placeholder_{ch}.json"
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        grp.load_release_policy_metadata(path)
+
+    def test_generate_release_policies_has_no_bare_json_load_calls(self) -> None:
+        """Guarda AST fail-first: proíbe json.loads/json.load nu em scripts/generate_release_policies.py."""
+        script_path = ROOT / "scripts" / "generate_release_policies.py"
+        source = script_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(script_path))
+
+        json_module_aliases: set[str] = set()
+        json_load_fn_aliases: set[str] = set()
+        uses_strict_loader = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name in ("load", "loads"):
+                        json_load_fn_aliases.add(alias.asname or alias.name)
+
+        bare_calls: list[str] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("load", "loads")
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in json_module_aliases
+            ):
+                bare_calls.append(f"{script_path.name}:{node.lineno}")
+            elif isinstance(node.func, ast.Name):
+                if node.func.id in json_load_fn_aliases:
+                    bare_calls.append(f"{script_path.name}:{node.lineno}")
+                elif node.func.id == "loads_strict_json_object":
+                    uses_strict_loader = True
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "loads_strict_json_object"
+            ):
+                uses_strict_loader = True
+
+        self.assertEqual(
+            bare_calls,
+            [],
+            msg=(
+                "scripts/generate_release_policies.py não deve usar json.load/json.loads nu: "
+                f"{bare_calls}"
+            ),
+        )
+        self.assertTrue(
+            uses_strict_loader,
+            msg="scripts/generate_release_policies.py deve invocar loads_strict_json_object.",
+        )
+
 
 class GovernanceCliSmokeTests(unittest.TestCase):
     """Fail-closed CLI smoke tests so duplicate argparse flags or broken entrypoints fail immediately."""
