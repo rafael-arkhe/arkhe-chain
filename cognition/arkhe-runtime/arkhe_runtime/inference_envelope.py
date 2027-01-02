@@ -130,7 +130,7 @@ def normalize_bytes32_strict(value: str | None) -> str | None:
     """Valida e normaliza uma string `bytes32` estrita (`0x` + 64 hex) ou retorna `None`."""
     if not isinstance(value, str):
         return None
-    cleaned = value.strip().lower()
+    cleaned = value.lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if not is_strict_sha256_hex(cleaned, allow_zero=True, lowercase_only=True):
@@ -142,7 +142,7 @@ def normalize_evm_address_strict(value: str | None) -> str | None:
     """Valida e normaliza um endereço EVM não nulo (`0x` + 40 hex) ou retorna `None`."""
     if not isinstance(value, str):
         return None
-    cleaned = value.strip().lower()
+    cleaned = value.lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if not is_strict_hex(cleaned, length=40, lowercase_only=True):
