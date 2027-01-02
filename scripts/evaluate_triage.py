@@ -12,6 +12,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -50,8 +55,13 @@ def main():
     args = parser.parse_args()
     dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
     cases = dataset["cases"]
-    assert len({c["id"] for c in cases}) == len(cases)
-    assert all(type(c["expected_support"]) is bool for c in cases)
+    _require(
+        len({c["id"] for c in cases}) == len(cases), "Duplicate case IDs in evaluation dataset"
+    )
+    _require(
+        all(type(c["expected_support"]) is bool for c in cases),
+        "All evaluation cases must declare boolean expected_support",
+    )
     binary = ROOT / (
         "target/debug/ollama_triage.exe" if os.name == "nt" else "target/debug/ollama_triage"
     )
@@ -117,10 +127,16 @@ def main():
                 row["error"] = result.stderr.strip()
             else:
                 value = json.loads(result.stdout)
-                assert value["status"] == "UNTRUSTED_PROPOSAL"
-                assert value["provider"]["model_digest"] == config["model_digest"]
+                _require(
+                    value["status"] == "UNTRUSTED_PROPOSAL",
+                    f"Unexpected triage status: {value['status']!r}",
+                )
+                _require(
+                    value["provider"]["model_digest"] == config["model_digest"],
+                    "Provider model_digest does not match config",
+                )
                 prediction = value["assessment"]["supports_proposal"]
-                assert type(prediction) is bool
+                _require(type(prediction) is bool, "Assessment supports_proposal must be a bool")
                 row.update(
                     predicted_support=prediction,
                     reason=value["assessment"]["reason"],
@@ -131,7 +147,7 @@ def main():
                     if case["expected_support"]
                     else ("FP" if prediction else "TN")
                 )
-        except (subprocess.TimeoutExpired, ValueError, KeyError, AssertionError) as exc:
+        except (subprocess.TimeoutExpired, ValueError, KeyError) as exc:
             row["error"] = str(exc) or type(exc).__name__
         row["elapsed_seconds"] = round(time.monotonic() - start, 3)
         rows.append(row)

@@ -24,6 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from placeholder_markers import is_degenerate_text, is_placeholder_text  # noqa: E402
+
 ADR_DIR_REL_PATH = "docs/adr"
 ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
 STUB_BYTE_THRESHOLD = 800
@@ -50,6 +56,8 @@ PLACEHOLDER_MARKER_UPPER_TODO_RE = re.compile(r"\bTODO\b")
 MARKDOWN_LABEL_PREFIX_RE = re.compile(
     r"^(?:\*\*[^*]{1,80}:\*\*|\*\*[^*]{1,80}\*\*\s*:|[^:\n]{1,60}:)\s*(.+)$"
 )
+_MARKDOWN_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]+|\d+[.)])\s+")
+_MARKDOWN_BOLD_LABEL_RE = re.compile(r"^(?:\*\*[^*]+:\*\*|__[^_]+:__)\s*")
 ADR_STRATEGIC_SCOPE_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?(?:strategic_scope|escopo[\s_-]+estrat[eé]gico)(?:\*\*)?\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
@@ -310,20 +318,36 @@ def _is_placeholder_fragment(fragment: str) -> bool:
     return False
 
 
+def _extract_substantive_line(raw_line: str) -> str:
+    """Extrai o conteúdo útil de uma linha Markdown, descartando marcadores e placeholders."""
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    candidate = _MARKDOWN_LIST_PREFIX_RE.sub("", stripped)
+    candidate = _MARKDOWN_BOLD_LABEL_RE.sub("", candidate)
+    candidate = candidate.strip(" -*>\t`")
+    if not candidate:
+        return ""
+    if is_placeholder_text(candidate, allow_portuguese_todo=True):
+        return ""
+    return candidate
+
+
 def is_placeholder_clause_body(text: str) -> bool:
     """Retorna True se o corpo de uma cláusula for placeholder ou baixa entropia."""
     cleaned = HTML_COMMENT_RE.sub("", text)
-    lines = [
-        line.strip(" -*>\t`")
-        for line in cleaned.splitlines()
-        if line.strip() and not line.strip().startswith("#")
+    non_empty_lines = [
+        extracted for line in cleaned.splitlines() if (extracted := _extract_substantive_line(line))
     ]
-    non_empty_lines = [part for part in lines if part]
     if not non_empty_lines:
         return True
 
     joined = " ".join(non_empty_lines)
-    if _is_placeholder_fragment(joined):
+    if (
+        is_degenerate_text(joined)
+        or is_placeholder_text(joined, allow_portuguese_todo=True)
+        or _is_placeholder_fragment(joined)
+    ):
         return True
 
     for line in non_empty_lines:
@@ -335,15 +359,19 @@ def is_placeholder_clause_body(text: str) -> bool:
 
 
 def _has_substantive_content(body: str) -> bool:
-    """Verifica se o corpo de uma seção possui conteúdo substantivo não vazio."""
+    """Verifica se o corpo de uma seção possui conteúdo substantivo não vazio e sem placeholders."""
     cleaned = HTML_COMMENT_RE.sub("", body)
-    substantive_chars = [
-        line.strip(" -*>\t`")
-        for line in cleaned.splitlines()
-        if line.strip() and not line.strip().startswith("#")
+    substantive_lines = [
+        extracted for line in cleaned.splitlines() if (extracted := _extract_substantive_line(line))
     ]
-    joined = " ".join(part for part in substantive_chars if part)
-    return len(joined) >= 10 and not is_placeholder_clause_body(body)
+    joined = " ".join(substantive_lines)
+    if len(joined) < 10:
+        return False
+    if is_degenerate_text(joined):
+        return False
+    if is_placeholder_text(joined, allow_portuguese_todo=True):
+        return False
+    return not is_placeholder_clause_body(body)
 
 
 def has_institutional_strategic_scope(text: str) -> bool:
