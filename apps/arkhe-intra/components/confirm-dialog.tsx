@@ -25,6 +25,8 @@ export type ConfirmDialogProps = {
   closeLabel?: string;
   tone?: 'danger' | 'default';
   busy?: boolean;
+  confirmDisabled?: boolean;
+  children?: ReactNode;
   error?: ReactNode;
   id?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
@@ -46,6 +48,8 @@ export function ConfirmDialog({
   closeLabel = 'Fechar confirmação',
   tone = 'danger',
   busy = false,
+  confirmDisabled = false,
+  children,
   error,
   id,
   returnFocusTo,
@@ -131,6 +135,8 @@ export function ConfirmDialog({
               </p>
             ) : null}
 
+            {children}
+
             <div className="confirm-dialog-actions">
               <button
                 type="button"
@@ -145,7 +151,7 @@ export function ConfirmDialog({
                 className={
                   tone === 'danger' ? 'directory-action-btn danger-soft confirm-dialog-confirm' : 'button'
                 }
-                disabled={busy}
+                disabled={busy || confirmDisabled}
                 onClick={() => void onConfirm()}
               >
                 {busy ? pendingLabel : confirmLabel}

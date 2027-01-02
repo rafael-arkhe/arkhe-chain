@@ -64,6 +64,8 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
 
   // USF P7
   usf_snapshot_access_denied: 'Acesso negado ao snapshot USF P7',
+  usf_submission_rejected: 'Submissão USF rejeitada (fail-closed / τ inválido)',
+  usf_submission_accepted: 'Submissão USF aceita com assinatura backend de τ',
 
   // Evaluations
   evaluation_baseline_frozen: 'Baseline congelado',

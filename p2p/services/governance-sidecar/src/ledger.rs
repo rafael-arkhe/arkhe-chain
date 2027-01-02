@@ -26,6 +26,17 @@ pub enum LedgerError {
     Storage(String),
 }
 
+impl crate::P2CanonicalError for LedgerError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::Io(_)
+            | Self::Serialization(_)
+            | Self::ChainIntegrityViolation { .. }
+            | Self::Storage(_) => crate::P2CanonicalErrorCode::LedgerPersistenceFailure,
+        }
+    }
+}
+
 /// Resumo criptográfico periódico (checkpoint) ancorado a cada `K` entradas do ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointDigest {

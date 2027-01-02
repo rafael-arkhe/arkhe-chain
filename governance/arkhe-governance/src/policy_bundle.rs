@@ -658,6 +658,25 @@ pub enum PolicyBundleError {
     SnapshotExpired,
 }
 
+impl crate::P2CanonicalError for PolicyBundleError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::Expired | Self::StaleRevocationEpoch | Self::SnapshotExpired => {
+                crate::P2CanonicalErrorCode::RevokedAtUse
+            }
+            Self::RollbackDetected | Self::DevKeyForbiddenInProduction | Self::UnsignedBundle => {
+                crate::P2CanonicalErrorCode::BypassAttemptDenied
+            }
+            Self::TrustStoreRequired
+            | Self::MalformedVersion
+            | Self::MalformedWindow
+            | Self::UnknownKey
+            | Self::InvalidSignature
+            | Self::NotYetValid => crate::P2CanonicalErrorCode::TargetAuthRejected,
+        }
+    }
+}
+
 /// Versioned policy payload with issuer metadata and an Ed25519 signature
 /// over the canonical unsigned projection (which excludes the signature —
 /// AKG-CBOR-v1 doctrine, as in `GovernanceRoster` approvals).

@@ -1834,6 +1834,284 @@ test('solana-swap and e02/verify abort oversized request streams early, reject d
   }
 });
 
+test('POST /api/usf (ADV-SA-02 / FC-10): ignora tau = VERIFIED forjado pela UI sem assinatura backend válida (HTTP 403, tau = INVALID, TARGET_AUTH_REJECTED, zero despacho) e aceita apenas assinatura HMAC-SHA256 válida emitida pelo backend', async () => {
+  const { login } = await import('../lib/auth.mjs');
+  const { db, events } = await import('../lib/store.mjs');
+  const {
+    getUsfDispatchCount,
+    issueUsfBackendTauAttestation,
+    listUsfDispatches,
+    resetUsfDispatchStateForTests,
+  } = await import('../lib/development.mjs');
+  const { POST: usfRoutePost } = await import('../app/api/usf/route.ts');
+
+  db().exec('DELETE FROM login_attempts');
+  resetUsfDispatchStateForTests();
+
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
+  const authorSession = await login(authorCred.email, authorCred.password);
+
+  const prevSigningKey = process.env.ARKHE_USF_TAU_SIGNING_KEY;
+  process.env.ARKHE_USF_TAU_SIGNING_KEY = 'arkhe-usf-test-backend-tau-signing-key-32bytes-min';
+
+  const basePayload = {
+    labId: 'USF-EXEC-002',
+    isolationProfile: 'usf-exec-strict-v2 (13 dimensões)',
+    projectScope: 'usf://project/proj-alpha-kernel',
+  };
+
+  try {
+    await withRealIntraHttpServer(async baseUrl => {
+      // 1. Cliente web tenta forjar tau = VERIFIED sem assinatura backend -> 403 fail-closed, zero despacho
+      const forgedNoSigRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          tau: 'VERIFIED',
+        }),
+      });
+      assert.equal(
+        forgedNoSigRes.status,
+        403,
+        'POST /api/usf deve rejeitar tau = VERIFIED forjado sem assinatura backend com HTTP 403',
+      );
+      const forgedNoSigBody = await forgedNoSigRes.json();
+      assert.equal(forgedNoSigBody.tau, 'INVALID');
+      assert.equal(forgedNoSigBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(forgedNoSigBody.dispatched, false);
+      assert.equal(forgedNoSigBody.dispatchCountDelta, 0);
+      assert.equal(forgedNoSigBody.reason, 'missing_backend_tau_signature');
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho após tau = VERIFIED forjado sem assinatura');
+
+      // 2. Cliente web envia tau = VERIFIED com assinatura adulterada -> 403 fail-closed, zero despacho
+      const validAttestation = issueUsfBackendTauAttestation({
+        actorId: ownerSession.user.id,
+        ...basePayload,
+      });
+      const tamperedSig =
+        (validAttestation.signature[0] === '0' ? '1' : '0') + validAttestation.signature.slice(1);
+      const tamperedRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          tau: 'VERIFIED',
+          tauAttestation: { ...validAttestation, signature: tamperedSig },
+        }),
+      });
+      assert.equal(tamperedRes.status, 403);
+      const tamperedBody = await tamperedRes.json();
+      assert.equal(tamperedBody.tau, 'INVALID');
+      assert.equal(tamperedBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(tamperedBody.dispatched, false);
+      assert.equal(tamperedBody.reason, 'invalid_backend_tau_signature');
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho após assinatura adulterada');
+
+      // 3. Assinatura expirada -> 403 fail-closed, zero despacho
+      const expiredAttestation = issueUsfBackendTauAttestation({
+        actorId: ownerSession.user.id,
+        ...basePayload,
+        nowMs: Date.now() - 120_000,
+        ttlSeconds: 30,
+      });
+      const expiredRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          tau: 'VERIFIED',
+          tauAttestation: expiredAttestation,
+        }),
+      });
+      assert.equal(expiredRes.status, 403);
+      const expiredBody = await expiredRes.json();
+      assert.equal(expiredBody.tau, 'INVALID');
+      assert.equal(expiredBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(expiredBody.dispatched, false);
+      assert.equal(expiredBody.reason, 'expired_backend_tau_signature');
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho após assinatura expirada');
+
+      // 4. Assinatura válida para um lab submetida com lab alterado -> 403 fail-closed, zero despacho
+      const mismatchRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          labId: 'USF-SYS-002',
+          tau: 'VERIFIED',
+          tauAttestation: validAttestation,
+        }),
+      });
+      assert.equal(mismatchRes.status, 403);
+      const mismatchBody = await mismatchRes.json();
+      assert.equal(mismatchBody.tau, 'INVALID');
+      assert.equal(mismatchBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(mismatchBody.reason, 'payload_mismatch');
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho após divergência de payload');
+
+      // 5. Usuário não-owner com tau forjado -> 403 fail-closed, zero despacho
+      const nonOwnerRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${authorSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          tau: 'VERIFIED',
+          tauAttestation: validAttestation,
+        }),
+      });
+      assert.equal(nonOwnerRes.status, 403);
+      const nonOwnerBody = await nonOwnerRes.json();
+      assert.equal(nonOwnerBody.tau, 'INVALID');
+      assert.equal(nonOwnerBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(nonOwnerBody.reason, 'non_owner');
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho para não-owner');
+
+      // 6. Payload malformado com tau = VERIFIED forjado -> 422 fail-closed, zero despacho
+      const invalidPayloadRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          labId: 'INVALID_LAB',
+          isolationProfile: '',
+          projectScope: '',
+          tau: 'VERIFIED',
+        }),
+      });
+      assert.equal(invalidPayloadRes.status, 422);
+      const invalidPayloadBody = await invalidPayloadRes.json();
+      assert.equal(invalidPayloadBody.tau, 'INVALID');
+      assert.equal(invalidPayloadBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(invalidPayloadBody.dispatched, false);
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho para payload inválido');
+
+      // 7. Validação direta do handler Next.js app/api/usf/route.ts com tau forjado
+      const directRouteRes = await usfRoutePost(
+        new Request(`${baseUrl}/api/usf`, {
+          method: 'POST',
+          headers: {
+            Origin: baseUrl,
+            'Content-Type': 'application/json',
+            Cookie: `arkhe_session=${ownerSession.token}`,
+          },
+          body: JSON.stringify({
+            ...basePayload,
+            tau: 'VERIFIED',
+          }),
+        }),
+      );
+      assert.equal(directRouteRes.status, 403);
+      const directRouteBody = await directRouteRes.json();
+      assert.equal(directRouteBody.tau, 'INVALID');
+      assert.equal(directRouteBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(directRouteBody.dispatched, false);
+      assert.equal(getUsfDispatchCount(), 0, 'zero despacho na rota direta app/api/usf/route.ts');
+
+      // 8. Caminho positivo controlado: assinatura criptográfica válida emitida pelo backend permite prosseguir
+      const acceptedRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          tauAttestation: validAttestation,
+        }),
+      });
+      assert.equal(
+        acceptedRes.status,
+        202,
+        'POST /api/usf deve aceitar submissão com assinatura criptográfica backend válida',
+      );
+      const acceptedBody = await acceptedRes.json();
+      assert.equal(acceptedBody.tau, 'VERIFIED');
+      assert.equal(acceptedBody.dispatched, true);
+      assert.equal(acceptedBody.dispatchCountDelta, 1);
+      assert.equal(acceptedBody.labId, basePayload.labId);
+      assert.ok(typeof acceptedBody.dispatchId === 'string' && acceptedBody.dispatchId.length > 0);
+      assert.equal(getUsfDispatchCount(), 1, 'exatamente 1 despacho após assinatura válida');
+      assert.equal(listUsfDispatches()[0].dispatchId, acceptedBody.dispatchId);
+
+      // 9. Replay da mesma assinatura backend (mesmo nonce) deve falhar fechado sem novo despacho
+      const replayRes = await fetch(`${baseUrl}/api/usf`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({
+          ...basePayload,
+          tauAttestation: validAttestation,
+        }),
+      });
+      assert.equal(replayRes.status, 403);
+      const replayBody = await replayRes.json();
+      assert.equal(replayBody.tau, 'INVALID');
+      assert.equal(replayBody.code, 'TARGET_AUTH_REJECTED');
+      assert.equal(replayBody.reason, 'replayed_backend_tau_nonce');
+      assert.equal(replayBody.dispatched, false);
+      assert.equal(getUsfDispatchCount(), 1, 'replay não pode gerar despacho adicional');
+
+      // 10. Auditoria deve registrar rejeições fail-closed e aceite verificado
+      const auditEvents = events().map(row => row.event);
+      assert.ok(
+        auditEvents.some(
+          ev =>
+            ev.action === 'usf_submission_rejected' &&
+            ev.details?.code === 'TARGET_AUTH_REJECTED' &&
+            ev.details?.tau === 'INVALID' &&
+            ev.details?.dispatched === false,
+        ),
+        'Auditoria deve registrar rejeições fail-closed de POST /api/usf',
+      );
+      assert.ok(
+        auditEvents.some(
+          ev =>
+            ev.action === 'usf_submission_accepted' &&
+            ev.details?.tau === 'VERIFIED' &&
+            ev.details?.dispatched === true &&
+            ev.details?.dispatchId === acceptedBody.dispatchId,
+        ),
+        'Auditoria deve registrar aceite verificado de POST /api/usf',
+      );
+    });
+  } finally {
+    resetUsfDispatchStateForTests();
+    if (prevSigningKey === undefined) delete process.env.ARKHE_USF_TAU_SIGNING_KEY;
+    else process.env.ARKHE_USF_TAU_SIGNING_KEY = prevSigningKey;
+  }
+});
+
 
 
 

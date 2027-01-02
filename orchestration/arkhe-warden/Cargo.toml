@@ -13,6 +13,7 @@ path = "src/main.rs"
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 arkhe-safety-protocol.workspace = true
 arkhe-safety-transport.workspace = true
+arkhe-strict-json.workspace = true
 arkhe-telemetry.workspace = true
 async-trait.workspace = true
 blake3.workspace = true

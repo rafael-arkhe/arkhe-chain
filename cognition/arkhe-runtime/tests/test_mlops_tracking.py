@@ -5003,6 +5003,102 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
     )
     assert rc_unified_ok == record_mlops_eval.EXIT_OK
 
+    # 7. SSOT unificado: require_literature_controls=True com evaluation_inflation (6/6) e rejeição fail-closed da chave removida literature_controls
+    from reality_compiler.metric_comparability_contract import (
+        ComparabilityPolicy,
+        MetricComparabilityError,
+        audit_metric_comparability_payload,
+    )
+
+    valid_eval_inflation = {
+        **_base_inflation_dict(),
+        "benchmark_runtime": {
+            "evaluation_id": "cli-app16042024",
+            "baseline_epochs": 100,
+            "candidate_epochs": 100,
+            "baseline_augmentations": ["crop"],
+            "candidate_augmentations": ["crop"],
+            "baseline_distillation": "none",
+            "candidate_distillation": "none",
+            "baseline_hardware_profile": "A100-80GB-SXM4",
+            "candidate_hardware_profile": "A100-80GB-SXM4",
+            "compute_reporting_mode": "wall_clock_profile",
+            "wall_clock_latency_ms": 11.2,
+            "throughput_items_per_sec": 310.0,
+            "peak_memory_mb": 4096.0,
+            "direct_table_ranking_claimed": True,
+        },
+        "subgroup_confusion": {
+            "evaluation_id": "cli-s25123762",
+            "subgroup_metrics": {"majority": {"recall": 0.90}, "minority": {"recall": 0.85}},
+            "minority_class_name": "minority",
+            "minority_class_confusion_matrix": {"tp": 40, "fp": 4, "tn": 146, "fn": 10},
+        },
+    }
+    lit_strict_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict("cli-lit-strict-ok", wall_clock=90.0),
+        "policy": {"require_literature_controls": True},
+        "evaluation_inflation": valid_eval_inflation,
+    }
+    lit_strict_receipt = audit_metric_comparability_payload(lit_strict_payload)
+    assert lit_strict_receipt.passed is True
+    assert lit_strict_receipt.reasons == ()
+    assert ComparabilityPolicy(require_literature_controls=True).require_literature_controls is True
+
+    comp_lit_strict_file = tmp_path / "comp_lit_strict_ok.json"
+    comp_lit_strict_file.write_text(json.dumps(lit_strict_payload), encoding="utf-8")
+    rc_lit_strict_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_lit_strict_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_lit_strict_file),
+        ]
+    )
+    assert rc_lit_strict_ok == record_mlops_eval.EXIT_OK
+
+    # Payload legado contendo a chave removida literature_controls -> rejeitado fail-closed
+    legacy_payload = {
+        **lit_strict_payload,
+        "literature_controls": {},
+    }
+    with pytest.raises(MetricComparabilityError) as exc_legacy:
+        audit_metric_comparability_payload(legacy_payload)
+    assert exc_legacy.value.reason == "unknown_comparability_payload_fields"
+
+    comp_legacy_file = tmp_path / "comp_legacy_lit_controls.json"
+    comp_legacy_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    rc_legacy = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_legacy.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_legacy_file),
+        ]
+    )
+    assert rc_legacy == record_mlops_eval.EXIT_CONTRACT_ERROR
+
 
 def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
     tmp_path: Path,
@@ -5133,3 +5229,135 @@ def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
     assert verdict_mismatch.passed is False
     assert verdict_mismatch.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
     assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons
+
+
+_MALFORMED_S3_URLS = (
+    "s3://",
+    "s3:///",
+    "s3:///dvc",
+    "s3://bucket\r\nX-Injected: 1",
+    "s3://user:pass@bucket/path",
+    "s3://@arkhe-mlops/dvc",
+    "s3://bucket/path?query=1#frag",
+    "s3://arkhe-mlops/dvc?token=abc",
+    "s3://arkhe-mlops/dvc?",
+    "s3://arkhe-mlops/dvc#section",
+    "s3://arkhe-mlops/dvc#",
+    "s3://bucket/path with spaces",
+    "s3://INVALID_BUCKET/prefix",
+    "s3://INVALID-BUCKET/prefix",
+    "s3://bucket:9000/path",
+    "s3://bad..bucket/path",
+    "s3://./dvc",
+    "s3://../dvc",
+    "S3://arkhe-mlops/dvc",
+    "s3://a/prefix",
+    "s3:arkhe-mlops/dvc",
+    "https://arkhe-mlops/dvc",
+    "s3://[::1/dvc",
+    "s3://arkhe-mlops/dvc\x80evil",
+)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    (*_MALFORMED_S3_URLS, "s3://arkhe-mlops/dvc\n", " s3://arkhe-mlops/dvc "),
+)
+def test_mlflow_tag_schema_rejects_malformed_s3_urls(bad_url: str) -> None:
+    """Teste consumidor fail-closed: MlflowTagSchema rejeita URLs S3 malformadas."""
+    valid_hash = hashlib.sha256(b"manifest-s3-check").hexdigest()
+    with pytest.raises(MlopsConfigError):
+        MlflowTagSchema(
+            repo="arkhe-chain",
+            git_commit="b" * 40,
+            dvc_manifest_sha256=valid_hash,
+            dvc_remote="local-minio",
+            dvc_bucket_url=bad_url,
+            eval_gate_status="pending",
+        )
+
+
+@pytest.mark.parametrize("bad_url", _MALFORMED_S3_URLS)
+def test_load_dvc_remote_config_rejects_malformed_s3_urls(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    """Teste consumidor fail-closed: load_dvc_remote_config rejeita URLs S3 malformadas."""
+    # Em formato INI, linhas de continuação mais indentadas que a chave preservam a quebra de linha no valor.
+    ini_url_value = bad_url.replace("\n", "\n        ")
+    bad_cfg = tmp_path / "config"
+    bad_cfg.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        f"    url = {ini_url_value}\n"
+        "    endpointurl = http://127.0.0.1:9000\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MlopsConfigError):
+        load_dvc_remote_config(bad_cfg)
+
+
+def test_hex_validation_rejects_trailing_newline_and_whitespace() -> None:
+    """Teste fail-closed: validação hex F0.1 rejeita newline, whitespace e maiúsculas sem strip silencioso."""
+    from arkhe_runtime.mlops_tracking import (
+        MlopsTrackingError,
+        _require_non_zero_hex,
+        _validate_hex_digest,
+    )
+
+    valid_64 = "a" * 64
+    valid_40 = "b" * 40
+    assert _require_non_zero_hex(valid_64, "digest") == valid_64
+    assert _validate_hex_digest(valid_64, length=64, field_name="digest") == valid_64
+    assert _validate_hex_digest(valid_40, length=40, field_name="git_commit") == valid_40
+
+    bad_hex_64_cases = (
+        "a" * 64 + "\n",
+        "a" * 64 + "\r",
+        "  " + "a" * 64 + "\t",
+        "\t" + "a" * 64 + "\r\n",
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        " 0x" + "a" * 64,
+        "0x" + "a" * 64 + "\n",
+        "A" * 64,
+    )
+    for bad_hex in bad_hex_64_cases:
+        with pytest.raises(MlopsTrackingError) as exc_req:
+            _require_non_zero_hex(bad_hex, "digest")
+        assert exc_req.value.reason == "invalid_digest"
+
+        with pytest.raises(MlopsConfigError):
+            _validate_hex_digest(bad_hex, length=64, field_name="dvc_manifest_sha256")
+
+        with pytest.raises(MlopsConfigError):
+            MlflowTagSchema(
+                repo="arkhe-chain",
+                git_commit=valid_40,
+                dvc_manifest_sha256=bad_hex,
+                dvc_remote="local-minio",
+                dvc_bucket_url="s3://arkhe-mlops/dvc",
+            )
+
+    bad_hex_40_cases = (
+        "a" * 40 + "\n",
+        "a" * 40 + "\r",
+        "  " + "a" * 40 + "\t",
+        "\t" + "a" * 40 + "\r\n",
+        " " + "a" * 40,
+        "a" * 40 + " ",
+        "A" * 40,
+    )
+    for bad_commit in bad_hex_40_cases:
+        with pytest.raises(MlopsConfigError):
+            _validate_hex_digest(bad_commit, length=40, field_name="git_commit")
+
+        with pytest.raises(MlopsConfigError):
+            MlflowTagSchema(
+                repo="arkhe-chain",
+                git_commit=bad_commit,
+                dvc_manifest_sha256=valid_64,
+                dvc_remote="local-minio",
+                dvc_bucket_url="s3://arkhe-mlops/dvc",
+            )

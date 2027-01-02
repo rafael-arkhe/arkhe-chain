@@ -15,8 +15,10 @@ Valida:
 from __future__ import annotations
 
 import ast
+import copy
 import json
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import numpy as np
@@ -236,13 +238,31 @@ def test_qaoa_maxcut_approximation_ratio_and_noisy_degradation() -> None:
     assert noisy_ratio < ideal_p2.approximation_ratio - 0.025
 
 
+def _strip_volatile_timing_from_envelope(env: dict[str, Any]) -> dict[str, Any]:
+    """Remove apenas timing_breakdown real e assinatura dependente dele para comparar determinismo."""
+    cleaned = copy.deepcopy(env)
+    payload = cleaned.get("payload")
+    if isinstance(payload, dict):
+        payload.pop("timing_breakdown", None)
+    cleaned.pop("provenance_signature", None)
+    return cleaned
+
+
 def test_variational_benchmarks_determinism_and_fail_closed_rejections() -> None:
     """Garante determinismo exato com a mesma seed e rejeições fail-closed de entradas inválidas."""
     vqe_a = run_vqe_benchmark(seed=123, shots=1024, signed_at="2026-12-30T00:00:00Z")
     vqe_b = run_vqe_benchmark(seed=123, shots=1024, signed_at="2026-12-30T00:00:00Z")
     assert vqe_a.energy == vqe_b.energy
     assert vqe_a.optimal_parameters == vqe_b.optimal_parameters
-    assert vqe_a.quantum_execution_envelope == vqe_b.quantum_execution_envelope
+    assert "timing_breakdown" in vqe_a.quantum_execution_envelope["payload"]
+    assert "timing_breakdown" in vqe_b.quantum_execution_envelope["payload"]
+    assert (
+        vqe_a.quantum_execution_envelope["payload"]["codesign_budget"]
+        == vqe_b.quantum_execution_envelope["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_envelope(
+        vqe_a.quantum_execution_envelope
+    ) == _strip_volatile_timing_from_envelope(vqe_b.quantum_execution_envelope)
 
     qaoa_a = run_qaoa_maxcut_benchmark(
         p_layers=1,
@@ -259,7 +279,15 @@ def test_variational_benchmarks_determinism_and_fail_closed_rejections() -> None
     assert qaoa_a.expected_cut == qaoa_b.expected_cut
     assert qaoa_a.optimal_gammas == qaoa_b.optimal_gammas
     assert qaoa_a.optimal_betas == qaoa_b.optimal_betas
-    assert qaoa_a.quantum_execution_envelope == qaoa_b.quantum_execution_envelope
+    assert "timing_breakdown" in qaoa_a.quantum_execution_envelope["payload"]
+    assert "timing_breakdown" in qaoa_b.quantum_execution_envelope["payload"]
+    assert (
+        qaoa_a.quantum_execution_envelope["payload"]["codesign_budget"]
+        == qaoa_b.quantum_execution_envelope["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_envelope(
+        qaoa_a.quantum_execution_envelope
+    ) == _strip_volatile_timing_from_envelope(qaoa_b.quantum_execution_envelope)
 
     # Rejeições fail-closed
     with pytest.raises(VariationalBenchmarkError, match="pauli_string"):

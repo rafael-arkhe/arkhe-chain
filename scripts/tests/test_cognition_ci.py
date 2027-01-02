@@ -1,14 +1,67 @@
+import ast
 import contextlib
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cognition_ci as ci
+
+COGNITION_SCRIPTS_FOR_STRICT_JSON_AST_GUARD: tuple[str, ...] = (
+    "scripts/cognition_ci.py",
+    "scripts/cognition_conformance.py",
+)
+
+
+def _find_unsafe_json_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e sinaliza chamadas nuas a `json.load`/`json.loads` e `json.dump`/`json.dumps` sem `allow_nan=False`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_load_fn_aliases: set[str] = set()
+    json_dump_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("load", "loads"):
+                    json_load_fn_aliases.add(alias.asname or alias.name)
+                elif alias.name in ("dump", "dumps"):
+                    json_dump_fn_aliases.add(alias.asname or alias.name)
+
+    def _has_allow_nan_false(call: ast.Call) -> bool:
+        return any(
+            kw.arg == "allow_nan" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+            for kw in call.keywords
+        )
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            if node.func.attr in ("load", "loads"):
+                violations.append(f"{filename}:{node.lineno}:bare-json-{node.func.attr}")
+            elif node.func.attr in ("dump", "dumps") and not _has_allow_nan_false(node):
+                violations.append(f"{filename}:{node.lineno}:missing-allow-nan-false")
+        elif isinstance(node.func, ast.Name):
+            if node.func.id in json_load_fn_aliases:
+                violations.append(f"{filename}:{node.lineno}:bare-json-load")
+            elif node.func.id in json_dump_fn_aliases and not _has_allow_nan_false(node):
+                violations.append(f"{filename}:{node.lineno}:missing-allow-nan-false")
+    return violations
 
 
 class CognitionEvidenceTests(unittest.TestCase):
@@ -131,6 +184,63 @@ class CognitionEvidenceTests(unittest.TestCase):
         (self.inputs / "conformance/COGNITION-SDK.md").write_text("changed")
         self.assertEqual(self.collect()[0], 1)
 
+    def test_validate_gate_rejects_duplicate_input_key(self):
+        folder = self.inputs / "conformance"
+        spec_hash = ci.digest(ci.ROOT / ci.SPEC)
+        forged_inputs = f'{{"test.rs": "{"b" * 64}", "test.rs": "{"a" * 64}"}}\n'
+        (folder / "0-cognition.inputs.json").write_text(forged_inputs, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ci.validate_gate(folder, "conformance", self.context, spec_hash)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_validate_gate_rejects_nan_in_results(self):
+        folder = self.inputs / "conformance"
+        spec_hash = ci.digest(ci.ROOT / ci.SPEC)
+        results_path = folder / "results.json"
+        original_text = results_path.read_text(encoding="utf-8")
+        for token in ("NaN", "Infinity"):
+            forged_results = original_text.replace(
+                '"exit_code": 0,',
+                f'"exit_code": 0,\n      "score": {token},',
+                1,
+            )
+            results_path.write_text(forged_results, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ci.validate_gate(folder, "conformance", self.context, spec_hash)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_dump_json_rejects_nan(self):
+        target = self.base / "non_finite.json"
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                ci.write_json(target, {"score": bad_value})
+
+    def test_main_bundle_rejects_duplicate_or_nan_job_results(self):
+        payloads = (
+            '{"gates": {"result": "failure"}, "gates": {"result": "success"}}',
+            '{"gates": {"result": "success", "score": NaN}}',
+        )
+        for idx, raw_jobs in enumerate(payloads):
+            output = self.base / f"bundle-cli-{idx}"
+            env = {**self.context, "ARKHE_JOB_RESULTS": raw_jobs}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "cognition_ci.py",
+                        "bundle",
+                        "--inputs",
+                        str(self.inputs),
+                        "--output",
+                        str(output),
+                    ],
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    ci.main()
+
     def test_ci_workflow_cognition_gates_uses_uv_sync_and_venv_for_conformance(self):
         workflow_text = (ci.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         marker = "\n  cognition-gates:\n"
@@ -186,6 +296,136 @@ class CognitionEvidenceTests(unittest.TestCase):
         for cmd in commands:
             if cmd is not perception_cmd:
                 self.assertNotIn("arkhe-perception", cmd)
+
+    def test_validate_gate_rejects_duplicate_exit_code_key(self):
+        folder = self.inputs / "conformance"
+        receipt_path = folder / "receipt.json"
+        raw = receipt_path.read_text(encoding="utf-8")
+        dup_raw = raw.replace('"exit_code": 0', '"exit_code": 1, "exit_code": 0', 1)
+        self.assertNotEqual(raw, dup_raw)
+        receipt_path.write_text(dup_raw, encoding="utf-8")
+
+        expected_spec = ci.digest(ci.ROOT / ci.SPEC)
+        with self.assertRaises(ValueError):
+            ci.validate_gate(folder, "conformance", self.context, expected_spec)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_validate_gate_rejects_duplicate_key_in_inputs_json(self):
+        folder = self.inputs / "conformance"
+        inputs_path = folder / "0-cognition.inputs.json"
+        dup_raw = '{"test.rs": "' + ("b" * 64) + '", "test.rs": "' + ("a" * 64) + '"}\n'
+        inputs_path.write_text(dup_raw, encoding="utf-8")
+
+        expected_spec = ci.digest(ci.ROOT / ci.SPEC)
+        with self.assertRaises(ValueError):
+            ci.validate_gate(folder, "conformance", self.context, expected_spec)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_validate_gate_rejects_nan_in_results_json(self):
+        folder = self.inputs / "conformance"
+        results_path = folder / "results.json"
+        raw = results_path.read_text(encoding="utf-8")
+        nan_raw = raw.replace('"status": "PASS"', '"status": "PASS", "score": NaN', 1)
+        self.assertNotEqual(raw, nan_raw)
+        results_path.write_text(nan_raw, encoding="utf-8")
+
+        expected_spec = ci.digest(ci.ROOT / ci.SPEC)
+        with self.assertRaises(ValueError):
+            ci.validate_gate(folder, "conformance", self.context, expected_spec)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_main_bundle_rejects_nan_and_duplicate_keys_in_arkhe_job_results(self):
+        for idx, bad_env in enumerate(
+            (
+                '{"gates": {"result": "success", "score": NaN}}',
+                '{"gates": {"result": "failure"}, "gates": {"result": "success"}}',
+            )
+        ):
+            output = self.base / f"bundle-bad-env-{idx}"
+            env_patch = {
+                "ARKHE_JOB_RESULTS": bad_env,
+                "GITHUB_ACTIONS": "false",
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "cognition_ci.py",
+                        "bundle",
+                        "--inputs",
+                        str(self.inputs),
+                        "--output",
+                        str(output),
+                    ],
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    ci.main()
+
+    def test_write_json_rejects_nan(self):
+        with self.assertRaises(ValueError):
+            ci.write_json(self.base / "nan.json", {"metric": float("nan")})
+
+    def test_cognition_scripts_forbid_bare_json_loads_and_allow_nan(self):
+        self.assertEqual(
+            _find_unsafe_json_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2:bare-json-loads"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls("import json\nx = json.load(fp)\n", "<synthetic>"),
+            ["<synthetic>:2:bare-json-load"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls("import json as j\nx = j.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2:bare-json-loads"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls("from json import loads as jl\nx = jl(raw)\n", "<synthetic>"),
+            ["<synthetic>:2:bare-json-load"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls("import json\ns = json.dumps(obj)\n", "<synthetic>"),
+            ["<synthetic>:2:missing-allow-nan-false"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls(
+                "import json\ns = json.dumps(obj, allow_nan=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2:missing-allow-nan-false"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls("from json import dumps as jd\ns = jd(obj)\n", "<synthetic>"),
+            ["<synthetic>:2:missing-allow-nan-false"],
+        )
+        self.assertEqual(
+            _find_unsafe_json_calls(
+                "import json\n"
+                "from verify_federation_contract import loads_strict_json_object\n"
+                "x = loads_strict_json_object(raw)\n"
+                "s = json.dumps(x, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        violations: list[str] = []
+        for rel_path in COGNITION_SCRIPTS_FOR_STRICT_JSON_AST_GUARD:
+            script_path = ci.ROOT / rel_path
+            self.assertTrue(script_path.is_file(), f"Script cognitivo ausente: {script_path}")
+            violations.extend(
+                _find_unsafe_json_calls(script_path.read_text(encoding="utf-8"), rel_path)
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas nuas a `json.load`/`json.loads` ou `json.dump`/`json.dumps` sem "
+            "`allow_nan=False` detectadas nos scripts cognitivos "
+            f"(use `loads_strict_json_object` de `verify_federation_contract` e `allow_nan=False`): "
+            f"{violations}",
+        )
 
 
 class AgiPreflightContractTests(unittest.TestCase):

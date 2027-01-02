@@ -55,6 +55,43 @@ pub use gwt_hot::{
 
 use self_model::{CalibrationReport, HistoryStatus, CALIBRATION_REPORT_KIND};
 
+/// Valida em modo fail-closed que um limiar de p-valor `f64` é finito e pertence
+/// ao intervalo aberto `(0.0, 1.0)`.
+pub(crate) fn validate_p_value_threshold(value: f64, field: &str) -> Result<(), String> {
+    if !value.is_finite() || value <= 0.0 || value >= 1.0 {
+        return Err(format!(
+            "{field} deve ser finito e estar no intervalo aberto (0.0, 1.0)"
+        ));
+    }
+    Ok(())
+}
+
+/// Valida em modo fail-closed que um limiar `f64` é finito e pertence ao
+/// intervalo fechado `[0.0, 1.0]`.
+pub(crate) fn validate_unit_interval_threshold(value: f64, field: &str) -> Result<(), String> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!(
+            "{field} deve ser finito e estar no intervalo fechado [0.0, 1.0]"
+        ));
+    }
+    Ok(())
+}
+
+/// Valida em modo fail-closed que um limiar `f64` é finito e pertence ao
+/// intervalo semifechado `(0.0, upper]`.
+pub(crate) fn validate_positive_bounded_threshold(
+    value: f64,
+    upper: f64,
+    field: &str,
+) -> Result<(), String> {
+    if !upper.is_finite() || upper <= 0.0 || !value.is_finite() || value <= 0.0 || value > upper {
+        return Err(format!(
+            "{field} deve ser finito e estar no intervalo semifechado (0.0, {upper}]"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelfAssessment {
     pub confidence_bps: Option<u16>,
@@ -647,5 +684,37 @@ mod tests {
         assert!(budget.check_latency_us(100, 200).is_ok());
         assert!(budget.check_latency_us(budget.p95_max_us + 1, 200).is_err());
         assert!(budget.check_latency_us(100, budget.p99_max_us + 1).is_err());
+    }
+
+    #[test]
+    fn shared_f64_threshold_validators_reject_non_finite_and_out_of_range_values() {
+        assert!(validate_p_value_threshold(0.05, "max_p_value").is_ok());
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.01,
+            0.0,
+            1.0,
+            1.5,
+        ] {
+            assert!(validate_p_value_threshold(bad, "max_p_value").is_err());
+        }
+
+        for ok in [0.0, 0.5, 1.0] {
+            assert!(validate_unit_interval_threshold(ok, "unit").is_ok());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.001, 1.001] {
+            assert!(validate_unit_interval_threshold(bad, "unit").is_err());
+        }
+
+        for ok in [0.01, 1.0, 2.0] {
+            assert!(validate_positive_bounded_threshold(ok, 2.0, "drop").is_ok());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 0.0, 2.001] {
+            assert!(validate_positive_bounded_threshold(bad, 2.0, "drop").is_err());
+        }
+        assert!(validate_positive_bounded_threshold(0.5, f64::NAN, "drop").is_err());
+        assert!(validate_positive_bounded_threshold(0.5, 0.0, "drop").is_err());
     }
 }

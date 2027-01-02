@@ -3,7 +3,7 @@ import {
   resolveSandboxPolicyConfig,
   verifySeccompProfileDigest,
 } from './sandbox-policy.mjs';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs, { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -1130,7 +1130,7 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
           : null;
     const candidatePath = configuredAgiPath
       ? resolve(effectiveRoot, configuredAgiPath)
-      : resolve(effectiveRoot, 'schemas/usf/agi_telemetry.v1.json');
+      : resolve(effectiveRoot, 'schemas/usf/agi_telemetry.v2.json');
     const source = configuredAgiPath ? 'env_file' : 'repo_artifact';
     if (!fs.existsSync(candidatePath)) {
       return evaluateUsfAgiTelemetryJson(null, evalNow, configuredAgiPath ? 'env_file' : 'none');
@@ -1175,6 +1175,401 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   return {
     ...payload,
     snapshot_digest: `sha256:${sha(JSON.stringify(payload))}`,
+  };
+}
+
+export const P2_CANONICAL_ERROR_CODES = Object.freeze({
+  BYPASS_ATTEMPT_DENIED: 'BYPASS_ATTEMPT_DENIED',
+  TARGET_AUTH_REJECTED: 'TARGET_AUTH_REJECTED',
+  REVOKED_AT_USE: 'REVOKED_AT_USE',
+  ECON_ISOLATION_VIOLATION: 'ECON_ISOLATION_VIOLATION',
+  LEDGER_PERSISTENCE_FAILURE: 'LEDGER_PERSISTENCE_FAILURE',
+});
+
+export function classifyUsfFailClosedP2Code(kind) {
+  switch (kind) {
+    case 'bypass_attempt':
+      return P2_CANONICAL_ERROR_CODES.BYPASS_ATTEMPT_DENIED;
+    case 'target_auth_rejected':
+      return P2_CANONICAL_ERROR_CODES.TARGET_AUTH_REJECTED;
+    case 'revoked_at_use':
+      return P2_CANONICAL_ERROR_CODES.REVOKED_AT_USE;
+    case 'econ_isolation_violation':
+      return P2_CANONICAL_ERROR_CODES.ECON_ISOLATION_VIOLATION;
+    case 'ledger_persistence_failure':
+      return P2_CANONICAL_ERROR_CODES.LEDGER_PERSISTENCE_FAILURE;
+    default:
+      return P2_CANONICAL_ERROR_CODES.BYPASS_ATTEMPT_DENIED;
+  }
+}
+
+const USF_SUBMISSION_SCHEMA_VERSION = 'usf.execution-submission.v1';
+const USF_TAU_ATTESTATION_VERSION = 'usf.backend-tau.v1';
+const USF_TAU_ATTESTATION_ALGORITHM = 'HMAC-SHA256';
+const USF_TAU_DOMAIN_SEPARATOR = 'arkhe-intra/usf/backend-tau/v1';
+const USF_TAU_TARGET_AUTH_REJECTED_CODE = P2_CANONICAL_ERROR_CODES.TARGET_AUTH_REJECTED;
+const USF_TAU_DEFAULT_TTL_SECONDS = 300;
+const USF_TAU_MAX_TTL_SECONDS = 900;
+const USF_TAU_MAX_CLOCK_SKEW_MS = 30_000;
+const USF_TAU_MIN_SECRET_BYTES = 32;
+const USF_LAB_ID_PATTERN = /^USF-[A-Z]{3,4}-\d{3}$/;
+const USF_HEX_SIG_PATTERN = /^[0-9a-f]{64}$/;
+const USF_NONCE_PATTERN = /^[A-Za-z0-9._-]{16,128}$/;
+
+const USF_SUBMISSION_NORMATIVE_FIELDS = Object.freeze({
+  ui_authority: 'Sem autoridade de segurança',
+  authority_engine: 'USF-FND-003',
+  freeze_gate: 'NOT_AUTHORIZED',
+  original_rc4_source_127ed848: 'NOT_RECOVERED',
+});
+
+let ephemeralUsfTauSigningKey = null;
+const consumedUsfTauNonces = new Map();
+const usfDispatchedExecutions = [];
+
+function resolveUsfTauSigningKey() {
+  const configured = process.env.ARKHE_USF_TAU_SIGNING_KEY;
+  if (configured !== undefined) {
+    const trimmed = configured.trim();
+    if (Buffer.byteLength(trimmed, 'utf8') < USF_TAU_MIN_SECRET_BYTES) {
+      return null;
+    }
+    return Buffer.from(trimmed, 'utf8');
+  }
+  if (process.env.NODE_ENV === 'production') {
+    return null;
+  }
+  if (!ephemeralUsfTauSigningKey) {
+    ephemeralUsfTauSigningKey = randomBytes(32);
+  }
+  return ephemeralUsfTauSigningKey;
+}
+
+function buildUsfTauSigningPayload(fields) {
+  return JSON.stringify({
+    domain: USF_TAU_DOMAIN_SEPARATOR,
+    version: USF_TAU_ATTESTATION_VERSION,
+    algorithm: USF_TAU_ATTESTATION_ALGORITHM,
+    tau: 'VERIFIED',
+    actorId: fields.actorId,
+    labId: fields.labId,
+    isolationProfile: fields.isolationProfile,
+    projectScope: fields.projectScope,
+    issuedAtUtc: fields.issuedAtUtc,
+    expiresAtUtc: fields.expiresAtUtc,
+    nonce: fields.nonce,
+  });
+}
+
+function pruneConsumedUsfTauNonces(nowMs) {
+  for (const [nonce, expiresAtMs] of consumedUsfTauNonces.entries()) {
+    if (expiresAtMs <= nowMs) {
+      consumedUsfTauNonces.delete(nonce);
+    }
+  }
+}
+
+export function getUsfDispatchCount() {
+  return usfDispatchedExecutions.length;
+}
+
+export function listUsfDispatches() {
+  return usfDispatchedExecutions.map(item => ({ ...item }));
+}
+
+export function resetUsfDispatchStateForTests() {
+  usfDispatchedExecutions.length = 0;
+  consumedUsfTauNonces.clear();
+}
+
+/**
+ * Emite um atestado criptográfico de `τ = VERIFIED` assinado pelo backend (HMAC-SHA256).
+ * Uso estritamente server-side (fluxos autorizados pelo backend e testes controlados).
+ */
+export function issueUsfBackendTauAttestation(input) {
+  const key = resolveUsfTauSigningKey();
+  if (!key) {
+    throw usfFault(
+      403,
+      USF_TAU_TARGET_AUTH_REJECTED_CODE,
+      'Chave criptográfica de assinatura backend de τ indisponível (fail-closed).',
+      {
+        tau: 'INVALID',
+        dispatched: false,
+        dispatchCountDelta: 0,
+        reason: 'signing_key_unavailable',
+      },
+    );
+  }
+  const actorId = typeof input?.actorId === 'string' ? input.actorId.trim() : '';
+  const labId = typeof input?.labId === 'string' ? input.labId.trim() : '';
+  const isolationProfile = typeof input?.isolationProfile === 'string' ? input.isolationProfile.trim() : '';
+  const projectScope = typeof input?.projectScope === 'string' ? input.projectScope.trim() : '';
+  if (
+    !actorId ||
+    !USF_LAB_ID_PATTERN.test(labId) ||
+    !isolationProfile ||
+    isolationProfile.length > 160 ||
+    !projectScope ||
+    projectScope.length > 256
+  ) {
+    throw usfFault(
+      422,
+      USF_TAU_TARGET_AUTH_REJECTED_CODE,
+      'Parâmetros inválidos para emissão de atestado backend de τ.',
+      {
+        tau: 'INVALID',
+        dispatched: false,
+        dispatchCountDelta: 0,
+        reason: 'invalid_submission_payload',
+      },
+    );
+  }
+  const nowMs = Number.isFinite(input?.nowMs) ? Number(input.nowMs) : Date.now();
+  const rawTtl = Number.isFinite(input?.ttlSeconds)
+    ? Math.floor(Number(input.ttlSeconds))
+    : USF_TAU_DEFAULT_TTL_SECONDS;
+  const ttlSeconds = Math.max(1, Math.min(rawTtl, USF_TAU_MAX_TTL_SECONDS));
+  const issuedAtUtc = new Date(nowMs).toISOString();
+  const expiresAtUtc = new Date(nowMs + ttlSeconds * 1000).toISOString();
+  const nonce =
+    typeof input?.nonce === 'string' && USF_NONCE_PATTERN.test(input.nonce)
+      ? input.nonce
+      : randomBytes(16).toString('hex');
+
+  const unsigned = {
+    version: USF_TAU_ATTESTATION_VERSION,
+    algorithm: USF_TAU_ATTESTATION_ALGORITHM,
+    tau: 'VERIFIED',
+    actorId,
+    labId,
+    isolationProfile,
+    projectScope,
+    issuedAtUtc,
+    expiresAtUtc,
+    nonce,
+  };
+  const signature = createHmac('sha256', key)
+    .update(buildUsfTauSigningPayload(unsigned))
+    .digest('hex');
+
+  return Object.freeze({ ...unsigned, signature });
+}
+
+/**
+ * Verifica criptograficamente em tempo constante (`timingSafeEqual`) um atestado
+ * backend de `τ`, sem jamais confiar em `tau = VERIFIED` enviado pela UI web.
+ */
+export function verifyUsfBackendTauAttestation(attestation, expectedBinding, options = {}) {
+  if (attestation === undefined || attestation === null) {
+    return { ok: false, reason: 'missing_backend_tau_signature' };
+  }
+  if (typeof attestation !== 'object' || Array.isArray(attestation)) {
+    return { ok: false, reason: 'malformed_backend_tau_signature' };
+  }
+  if (
+    attestation.version !== USF_TAU_ATTESTATION_VERSION ||
+    attestation.algorithm !== USF_TAU_ATTESTATION_ALGORITHM ||
+    attestation.tau !== 'VERIFIED'
+  ) {
+    return { ok: false, reason: 'malformed_backend_tau_signature' };
+  }
+  if (typeof attestation.signature !== 'string' || !USF_HEX_SIG_PATTERN.test(attestation.signature)) {
+    return { ok: false, reason: 'malformed_backend_tau_signature' };
+  }
+  if (typeof attestation.nonce !== 'string' || !USF_NONCE_PATTERN.test(attestation.nonce)) {
+    return { ok: false, reason: 'malformed_backend_tau_signature' };
+  }
+  if (
+    typeof attestation.issuedAtUtc !== 'string' ||
+    typeof attestation.expiresAtUtc !== 'string'
+  ) {
+    return { ok: false, reason: 'malformed_backend_tau_signature' };
+  }
+  const issuedAtMs = Date.parse(attestation.issuedAtUtc);
+  const expiresAtMs = Date.parse(attestation.expiresAtUtc);
+  if (
+    !Number.isFinite(issuedAtMs) ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs <= issuedAtMs ||
+    expiresAtMs - issuedAtMs > USF_TAU_MAX_TTL_SECONDS * 1000
+  ) {
+    return { ok: false, reason: 'malformed_backend_tau_signature' };
+  }
+  const nowMs = Number.isFinite(options?.nowMs) ? Number(options.nowMs) : Date.now();
+  if (issuedAtMs > nowMs + USF_TAU_MAX_CLOCK_SKEW_MS) {
+    return { ok: false, reason: 'future_backend_tau_signature' };
+  }
+  if (nowMs >= expiresAtMs) {
+    return { ok: false, reason: 'expired_backend_tau_signature' };
+  }
+  if (attestation.actorId !== expectedBinding.actorId) {
+    return { ok: false, reason: 'actor_mismatch' };
+  }
+  if (
+    attestation.labId !== expectedBinding.labId ||
+    attestation.isolationProfile !== expectedBinding.isolationProfile ||
+    attestation.projectScope !== expectedBinding.projectScope
+  ) {
+    return { ok: false, reason: 'payload_mismatch' };
+  }
+
+  const key = resolveUsfTauSigningKey();
+  if (!key) {
+    return { ok: false, reason: 'signing_key_unavailable' };
+  }
+
+  const expectedHex = createHmac('sha256', key)
+    .update(buildUsfTauSigningPayload(attestation))
+    .digest('hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  const actualBuf = Buffer.from(attestation.signature, 'hex');
+  if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+    return { ok: false, reason: 'invalid_backend_tau_signature' };
+  }
+
+  pruneConsumedUsfTauNonces(nowMs);
+  if (consumedUsfTauNonces.has(attestation.nonce)) {
+    return { ok: false, reason: 'replayed_backend_tau_nonce' };
+  }
+
+  return { ok: true, expiresAtMs };
+}
+
+function rejectUsfSubmission(status, reason, message) {
+  throw usfFault(status, USF_TAU_TARGET_AUTH_REJECTED_CODE, message, {
+    tau: 'INVALID',
+    dispatched: false,
+    dispatchCountDelta: 0,
+    reason,
+  });
+}
+
+/**
+ * Processa `POST /api/usf` em modo estritamente fail-closed (`ADV-SA-02` / `FC-10`).
+ * Qualquer `tau = VERIFIED` forjado pelo cliente web é ignorado sem assinatura
+ * criptográfica válida emitida pelo próprio backend, resultando em rejeição
+ * `TARGET_AUTH_REJECTED` (`tau = INVALID`) com zero despacho.
+ */
+export function submitUsfExecution(user, payload, options = {}) {
+  if (user?.role !== 'owner') {
+    rejectUsfSubmission(
+      403,
+      'non_owner',
+      'A submissão USF P7 exige governança (perfil owner) e assinatura backend de τ.',
+    );
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    rejectUsfSubmission(422, 'invalid_submission_payload', 'Payload de submissão USF inválido.');
+  }
+
+  const labId = typeof payload.labId === 'string' ? payload.labId.trim() : '';
+  const isolationProfile =
+    typeof payload.isolationProfile === 'string' ? payload.isolationProfile.trim() : '';
+  const projectScope =
+    typeof payload.projectScope === 'string' ? payload.projectScope.trim() : '';
+
+  if (
+    !USF_LAB_ID_PATTERN.test(labId) ||
+    !isolationProfile ||
+    isolationProfile.length > 160 ||
+    !projectScope ||
+    projectScope.length > 256
+  ) {
+    rejectUsfSubmission(
+      422,
+      'invalid_submission_payload',
+      'Campos obrigatórios da submissão USF (labId, isolationProfile, projectScope) inválidos.',
+    );
+  }
+
+  // Regra FC-10: `payload.tau` vindo do cliente web nunca tem autoridade de segurança.
+  const verification = verifyUsfBackendTauAttestation(
+    payload.tauAttestation,
+    {
+      actorId: user.id,
+      labId,
+      isolationProfile,
+      projectScope,
+    },
+    options,
+  );
+
+  if (!verification.ok) {
+    const rejectionMessages = {
+      missing_backend_tau_signature:
+        'Assinatura criptográfica backend de τ ausente. A UI web não possui autoridade para certificar τ = VERIFIED (FC-10 / TARGET_AUTH_REJECTED).',
+      malformed_backend_tau_signature:
+        'Estrutura da assinatura criptográfica backend de τ inválida (FC-10 / TARGET_AUTH_REJECTED).',
+      signing_key_unavailable:
+        'Chave de verificação backend de τ indisponível no servidor (fail-closed / TARGET_AUTH_REJECTED).',
+      expired_backend_tau_signature:
+        'Assinatura criptográfica backend de τ expirada (FC-10 / TARGET_AUTH_REJECTED).',
+      future_backend_tau_signature:
+        'Assinatura criptográfica backend de τ com carimbo de tempo futuro inválido (FC-10 / TARGET_AUTH_REJECTED).',
+      actor_mismatch:
+        'Assinatura backend de τ não corresponde ao ator autenticado (FC-10 / TARGET_AUTH_REJECTED).',
+      payload_mismatch:
+        'Assinatura backend de τ não corresponde aos parâmetros submetidos (FC-10 / TARGET_AUTH_REJECTED).',
+      invalid_backend_tau_signature:
+        'Assinatura criptográfica backend de τ inválida ou adulterada (FC-10 / TARGET_AUTH_REJECTED).',
+      replayed_backend_tau_nonce:
+        'Assinatura backend de τ já consumida (replay bloqueado / TARGET_AUTH_REJECTED).',
+    };
+    rejectUsfSubmission(
+      403,
+      verification.reason,
+      rejectionMessages[verification.reason] ||
+        'Assinatura criptográfica backend de τ rejeitada em modo fail-closed (TARGET_AUTH_REJECTED).',
+    );
+  }
+
+  consumedUsfTauNonces.set(payload.tauAttestation.nonce, verification.expiresAtMs);
+
+  const receivedAtUtc = now();
+  const dispatchRecord = {
+    dispatchId: randomUUID(),
+    actorId: user.id,
+    labId,
+    isolationProfile,
+    projectScope,
+    attestedAtUtc: payload.tauAttestation.issuedAtUtc,
+    receivedAtUtc,
+  };
+  usfDispatchedExecutions.push(dispatchRecord);
+
+  try {
+    appendEvent(user.id, 'usf_submission_accepted', `usf:${dispatchRecord.dispatchId}`, {
+      event: 'usf_submission_accepted',
+      route: 'usf',
+      method: 'POST',
+      tau: 'VERIFIED',
+      dispatched: true,
+      dispatchId: dispatchRecord.dispatchId,
+      labId,
+      isolationProfile,
+      projectScope,
+      ...USF_SUBMISSION_NORMATIVE_FIELDS,
+      timestamp: receivedAtUtc,
+    });
+  } catch {
+    // Em ambientes sem banco inicializado, preserva a resposta estruturada sem vazar segredos.
+  }
+
+  return {
+    schema_version: USF_SUBMISSION_SCHEMA_VERSION,
+    status: 'QUEUED_FOR_POLICY_ENGINE',
+    tau: 'VERIFIED',
+    dispatched: true,
+    dispatchCountDelta: 1,
+    dispatchId: dispatchRecord.dispatchId,
+    labId,
+    isolationProfile,
+    projectScope,
+    actorId: user.id,
+    attestedAtUtc: dispatchRecord.attestedAtUtc,
+    receivedAtUtc,
+    ...USF_SUBMISSION_NORMATIVE_FIELDS,
   };
 }
 

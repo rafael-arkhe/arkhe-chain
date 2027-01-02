@@ -1052,16 +1052,20 @@ pub mod rvf {
         }
 
         let manifest: F1ManifestSection =
-            serde_json::from_slice(manifest_bytes).map_err(|e| RvfError::InvalidSectionJson {
-                section: "manifest_f1",
-                detail: e.to_string(),
+            crate::from_json_slice_strict(manifest_bytes).map_err(|e| {
+                RvfError::InvalidSectionJson {
+                    section: "manifest_f1",
+                    detail: e.to_string(),
+                }
             })?;
         let manifest_wasm_digest = validate_f1_manifest(&manifest)?;
 
         let evidence: EvidenceSection =
-            serde_json::from_slice(evidence_bytes).map_err(|e| RvfError::InvalidSectionJson {
-                section: "evidence",
-                detail: e.to_string(),
+            crate::from_json_slice_strict(evidence_bytes).map_err(|e| {
+                RvfError::InvalidSectionJson {
+                    section: "evidence",
+                    detail: e.to_string(),
+                }
             })?;
 
         if evidence.afir_receipts.is_empty() && evidence.mmr_receipts.is_empty() {
@@ -1120,10 +1124,12 @@ pub mod rvf {
                 })?;
         }
 
-        let wasm_descriptor: WasmVerifierDescriptor = serde_json::from_slice(wasm_desc_bytes)
-            .map_err(|e| RvfError::InvalidSectionJson {
-                section: "wasm_verifier",
-                detail: e.to_string(),
+        let wasm_descriptor: WasmVerifierDescriptor =
+            crate::from_json_slice_strict(wasm_desc_bytes).map_err(|e| {
+                RvfError::InvalidSectionJson {
+                    section: "wasm_verifier",
+                    detail: e.to_string(),
+                }
             })?;
         let wasm_embedded = validate_wasm_verifier(
             &wasm_descriptor,

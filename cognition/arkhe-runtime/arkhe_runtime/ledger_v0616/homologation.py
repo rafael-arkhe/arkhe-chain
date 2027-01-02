@@ -89,8 +89,8 @@ HOMOLOGATION_ARTIFACT_TOO_LARGE: str = "HOMOLOGATION_ARTIFACT_TOO_LARGE"
 HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA: str = "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA"
 HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES: str = "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES"
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 REQUIRED_G9_PLATFORMS: tuple[str, ...] = (
     "linux_ext4",
@@ -961,11 +961,11 @@ def _is_nonempty_str(val: object) -> bool:
 
 
 def _is_valid_hex64(val: object) -> bool:
-    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+    return isinstance(val, str) and bool(_HEX64_RE.fullmatch(val))
 
 
 def _is_valid_commit_sha(val: object) -> bool:
-    return isinstance(val, str) and bool(_COMMIT_SHA_RE.match(val))
+    return isinstance(val, str) and bool(_COMMIT_SHA_RE.fullmatch(val))
 
 
 def _is_blocked_network_fs(platform_id: str) -> bool:

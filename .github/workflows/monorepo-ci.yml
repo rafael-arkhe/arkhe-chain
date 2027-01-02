@@ -186,6 +186,9 @@ jobs:
         run: |
           python3 -m pip install --quiet numpy blake3
           cargo test --locked -p arkhe-cognition-bridge
+      - name: Verificar compilação de arkhe-warden e consumidores downstream (governance-sidecar, arkhe-kernel)
+        run: |
+          cargo check --locked -p arkhe-warden -p governance-sidecar -p arkhe-kernel --all-targets
 
   rust-p2p:
     name: Rust — Camada P2P (p2p/ e integration/arkhe-p2p)

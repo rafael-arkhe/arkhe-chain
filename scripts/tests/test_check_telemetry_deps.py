@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import pathlib
 import re
@@ -431,6 +432,99 @@ def _extract_workflow_trigger_paths(workflow_text: str, trigger: str) -> set[str
     return paths
 
 
+def _parse_dependabot_cargo_ignore_rules(text: str) -> list[tuple[str, set[str]]]:
+    """Extrai regras `ignore:` (`dependency-name`, `update-types`) do bloco `cargo` raiz em dependabot.yml."""
+    updates_block = ctd._extract_yaml_block(text, "updates", indent=0)
+    if not updates_block:
+        return []
+
+    # Divide os blocos de cada item `- ...` sob `updates:` (indentação 2).
+    entries: list[list[str]] = []
+    current: list[str] | None = None
+    for raw_line in updates_block.splitlines():
+        cleaned = ctd._strip_yaml_comment(raw_line.rstrip("\r"))
+        if not cleaned.strip():
+            continue
+        indent = ctd._indent_of(cleaned)
+        stripped = cleaned.strip()
+        if indent == 2 and stripped.startswith("- "):
+            current = [cleaned]
+            entries.append(current)
+        elif current is not None:
+            current.append(cleaned)
+
+    cargo_block_lines: list[str] | None = None
+    for entry_lines in entries:
+        ecosystem: str | None = None
+        directory: str | None = None
+        for line in entry_lines:
+            normalized = line.strip().lstrip("-").strip()
+            if normalized.startswith("package-ecosystem:"):
+                ecosystem = normalized.split(":", 1)[1].strip().strip("\"'")
+            elif normalized.startswith("directory:"):
+                directory = normalized.split(":", 1)[1].strip().strip("\"'")
+        if ecosystem == "cargo" and directory == "/":
+            cargo_block_lines = entry_lines
+            break
+
+    if cargo_block_lines is None:
+        return []
+
+    ignore_block = ctd._extract_yaml_block("\n".join(cargo_block_lines), "ignore", indent=4)
+    if not ignore_block:
+        return []
+
+    rules: list[tuple[str, set[str]]] = []
+    current_dep: str | None = None
+    current_types: set[str] = set()
+    in_update_types = False
+
+    def _flush() -> None:
+        nonlocal current_dep, current_types
+        if current_dep is not None:
+            rules.append((current_dep, set(current_types)))
+        current_dep = None
+        current_types = set()
+
+    for raw_line in ignore_block.splitlines():
+        cleaned = ctd._strip_yaml_comment(raw_line.rstrip("\r"))
+        if not cleaned.strip():
+            continue
+        indent = ctd._indent_of(cleaned)
+        stripped = cleaned.strip()
+
+        if indent == 6 and stripped.startswith("- "):
+            _flush()
+            in_update_types = False
+            rest = stripped[2:].strip()
+            if rest.startswith("dependency-name:"):
+                current_dep = rest.split(":", 1)[1].strip().strip("\"'")
+            continue
+
+        if current_dep is None:
+            continue
+
+        if indent == 8 and stripped.startswith("dependency-name:"):
+            current_dep = stripped.split(":", 1)[1].strip().strip("\"'")
+            in_update_types = False
+        elif indent == 8 and stripped.startswith("update-types:"):
+            val = stripped.split(":", 1)[1].strip()
+            if val:
+                current_types.update(ctd._parse_inline_yaml_list(val))
+                in_update_types = False
+            else:
+                in_update_types = True
+        elif in_update_types and indent >= 10 and stripped.startswith("-"):
+            item = stripped[1:].strip().strip("\"'")
+            if item:
+                current_types.add(item)
+        elif indent <= 8:
+            in_update_types = False
+
+    _flush()
+    return rules
+
+
 def test_telemetry_workflows_trigger_on_lockfile_changes() -> None:
     """Garante que os workflows de telemetria disparem em mudanças de Cargo.lock e uv.lock."""
     workflows = (
@@ -458,6 +552,45 @@ def test_telemetry_workflows_trigger_on_lockfile_changes() -> None:
     )
 
 
+def test_dependabot_ignores_locked_cargo_telemetry_crates() -> None:
+    """Garante que `.github/dependabot.yml` protege crates Cargo travadas contra bumps semver-minor/patch."""
+    dependabot_path = ctd.ROOT / ".github" / "dependabot.yml"
+    assert dependabot_path.is_file(), f"FAIL_CLOSED: arquivo ausente: {dependabot_path}"
+
+    rules = _parse_dependabot_cargo_ignore_rules(dependabot_path.read_text(encoding="utf-8"))
+    assert rules, (
+        "FAIL_CLOSED: bloco `package-ecosystem: cargo` em `.github/dependabot.yml` deve "
+        "definir `ignore:` para crates de telemetria travadas por `LOCKED_TELEMETRY_AND_EVAL_DEPS`"
+    )
+
+    locked_cargo_crates = sorted(
+        {spec.name for spec in ctd.LOCKED_TELEMETRY_AND_EVAL_DEPS if spec.ecosystem == "cargo"}
+    )
+    assert "tracing" in locked_cargo_crates and "tracing-subscriber" in locked_cargo_crates, (
+        "FAIL_CLOSED: `tracing` e `tracing-subscriber` devem constar em LOCKED_TELEMETRY_AND_EVAL_DEPS"
+    )
+
+    required_update_types = {
+        "version-update:semver-minor",
+        "version-update:semver-patch",
+    }
+
+    unprotected: list[str] = []
+    for crate in locked_cargo_crates:
+        covered_types: set[str] = set()
+        for pattern, update_types in rules:
+            if fnmatch.fnmatchcase(crate, pattern):
+                covered_types.update(update_types)
+        if not required_update_types.issubset(covered_types):
+            unprotected.append(f"{crate} (coberto={sorted(covered_types)})")
+
+    assert not unprotected, (
+        "FAIL_CLOSED: `.github/dependabot.yml` não protege todas as crates Cargo travadas "
+        "contra `version-update:semver-minor` e `version-update:semver-patch`: "
+        f"{', '.join(unprotected)}"
+    )
+
+
 class CheckTelemetryDepsContractTests(unittest.TestCase):
     """Adaptador unittest para compatibilidade com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -466,6 +599,9 @@ class CheckTelemetryDepsContractTests(unittest.TestCase):
 
     def test_telemetry_workflows_trigger_on_lockfile_changes(self) -> None:
         test_telemetry_workflows_trigger_on_lockfile_changes()
+
+    def test_dependabot_ignores_locked_cargo_telemetry_crates(self) -> None:
+        test_dependabot_ignores_locked_cargo_telemetry_crates()
 
     def test_unittest_locked_dep_spec_suite(self) -> None:
         test_passes_for_canonical_repo_locked_deps()

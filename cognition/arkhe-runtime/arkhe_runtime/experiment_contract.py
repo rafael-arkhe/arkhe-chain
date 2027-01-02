@@ -242,7 +242,7 @@ FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
         "N/A",
     }
 )
-_SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+_SEMVER_DATA_CARD_RE = re.compile(r"\Av?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\Z")
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
@@ -2566,15 +2566,13 @@ class VersionedDataCard:
                 reason="invalid_data_card_schema_version",
                 invariant="F0-I03",
             )
-        if not isinstance(self.version, str) or not _SEMVER_DATA_CARD_RE.match(
-            self.version.strip()
-        ):
+        if not isinstance(self.version, str) or not _SEMVER_DATA_CARD_RE.fullmatch(self.version):
             raise ExperimentContractError(
                 f"Versão de VersionedDataCard inválida (esperado SemVer): {self.version!r}.",
                 reason="invalid_data_card_version",
                 invariant="F0-I03",
             )
-        version = self.version.strip()
+        version = self.version
         card_hash = _require_non_zero_sha256_f1(self.hash, "data_card_hash")
         if isinstance(self.changelog, (str, bytes)) or not isinstance(self.changelog, Sequence):
             raise ExperimentContractError(
