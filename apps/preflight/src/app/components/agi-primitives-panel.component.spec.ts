@@ -212,6 +212,68 @@ describe('AgiPrimitivesPanelComponent', () => {
     ).toBe('Native Full Node / Daemon');
   });
 
+  it('deriva RECOVERY via recovery-mode="true" e DISTRIBUTED_CONNECTED via p2p-connected="true" e aciona <dialog>.showModal() no modal', () => {
+    const originalShowModal = HTMLDialogElement.prototype.showModal;
+    const originalClose = HTMLDialogElement.prototype.close;
+    const showModalSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    const closeSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+    });
+    HTMLDialogElement.prototype.showModal = showModalSpy;
+    HTMLDialogElement.prototype.close = closeSpy;
+
+    try {
+      const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
+      fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
+      fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
+      fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const topBar = el.querySelector('arkhe-agi-top-bar') as ArkheAgiTopBarElement;
+      const modal = el.querySelector(
+        'arkhe-agi-fail-closed-modal',
+      ) as ArkheAgiFailClosedModalElement;
+
+      // Default sem operationalProfile explícito e sem P2P/recovery -> LOCAL_OFFLINE
+      expect(topBar.getAttribute('p2p-connected')).toBe('false');
+      expect(topBar.getAttribute('recovery-mode')).toBe('false');
+      expect(topBar.operationalProfile).toBe('LOCAL_OFFLINE');
+      expect(topBar.isAuthorityLocked).toBe(false);
+
+      // p2p-connected="true" com tau VERIFIED -> deriva DISTRIBUTED_CONNECTED
+      fixture.componentRef.setInput('p2pConnected', true);
+      fixture.detectChanges();
+      expect(topBar.getAttribute('p2p-connected')).toBe('true');
+      expect(topBar.operationalProfile).toBe('DISTRIBUTED_CONNECTED');
+      expect(topBar.isAuthorityLocked).toBe(false);
+
+      // recovery-mode="true" tem precedência máxima -> deriva RECOVERY e trava autoridade
+      fixture.componentRef.setInput('recoveryMode', true);
+      fixture.detectChanges();
+      expect(topBar.getAttribute('recovery-mode')).toBe('true');
+      expect(topBar.operationalProfile).toBe('RECOVERY');
+      expect(topBar.isAuthorityLocked).toBe(true);
+
+      // Abrir o modal fail-closed deve renderizar <dialog> nativo e invocar showModal()
+      fixture.componentInstance.openModal('agi-dispatch-action');
+      fixture.detectChanges();
+      const dialog = modal.shadowRoot?.querySelector('dialog');
+      expect(dialog).toBeTruthy();
+      expect(showModalSpy).toHaveBeenCalledTimes(1);
+
+      // Fechar o modal deve acionar close()
+      fixture.componentInstance.closeModal();
+      fixture.detectChanges();
+      expect(closeSpy).toHaveBeenCalled();
+    } finally {
+      HTMLDialogElement.prototype.showModal = originalShowModal;
+      HTMLDialogElement.prototype.close = originalClose;
+    }
+  });
+
   it('consome deriveArkheAgiOperationalProfile, ARKHE_AGI_OPERATIONAL_PROFILES e atributos p2p-connected/recovery-mode de @arkhe/ui/elements', () => {
     expect(ARKHE_AGI_OPERATIONAL_PROFILES).toEqual([
       'LOCAL_ONLINE',
