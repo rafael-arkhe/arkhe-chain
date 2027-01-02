@@ -94,7 +94,6 @@ function resolveAssistantTau(result: AssistantResponse): { tauStatus: Tau; degra
 export default function Assistant() {
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const clearButtonRef = useRef<HTMLButtonElement | null>(null);
-  const evidenceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const turnCounter = useRef(0);
 
@@ -196,12 +195,7 @@ export default function Assistant() {
     abortControllerRef.current = null;
   }
 
-  function openEvidenceInspector(
-    citation: CognitiveCitationEvent,
-    requestId?: string,
-    triggerEl?: HTMLButtonElement | null,
-  ) {
-    evidenceTriggerRef.current = triggerEl ?? null;
+  function openEvidenceInspector(citation: CognitiveCitationEvent, requestId?: string) {
     setEvidenceCopyFeedback(null);
     setActiveEvidence(buildCitationEvidencePayload(citation, requestId));
   }
@@ -577,7 +571,7 @@ export default function Assistant() {
                         type="button"
                         className="button secondary"
                         data-testid="composer-citation-badge"
-                        onClick={event => openEvidenceInspector(citation, message.requestId, event.currentTarget)}
+                        onClick={() => openEvidenceInspector(citation, message.requestId)}
                         style={{ fontSize: 12, padding: '4px 10px' }}
                       >
                         <Link2 size={13} aria-hidden="true" />
@@ -832,7 +826,6 @@ export default function Assistant() {
         eyebrow="RFC 8785 JCS · CITAÇÃO VERIFICÁVEL"
         title="Inspetor de Evidência AGI"
         description="Inspeção determinística da citação JCS emitida no fluxo CognitiveStreamEventV1."
-        returnFocusTo={evidenceTriggerRef}
       >
         {activeEvidence ? (
           <div style={{ display: 'grid', gap: 12 }}>
