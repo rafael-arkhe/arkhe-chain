@@ -82,6 +82,8 @@ import {
         [attr.freeze-gate]="freezeGate()"
         [attr.bitllm-health]="bitllmHealth()"
         [attr.operational-profile]="effectiveOperationalProfile()"
+        [attr.p2p-connected]="p2pConnected() ? 'true' : 'false'"
+        [attr.recovery-mode]="recoveryMode() ? 'true' : 'false'"
         [attr.node-mode]="nodeMode()"></arkhe-agi-top-bar>
 
       <arkhe-agi-evidence-inspector
@@ -115,6 +117,8 @@ export class AgiPrimitivesPanelComponent {
   readonly freezeGate = input<ArkheAgiFreezeGateStatus>('NOT_AUTHORIZED');
   readonly bitllmHealth = input<ArkheAgiBitllmHealth>('OFFLINE');
   readonly operationalProfile = input<ArkheAgiOperationalProfile | null>(null);
+  readonly p2pConnected = input<boolean>(false);
+  readonly recoveryMode = input<boolean>(false);
   readonly nodeMode = input<ArkheAgiNodeMode>('browser-outbound');
   readonly pqcStatus = input<ArkheAgiPqcStatus>('HOLD');
   readonly gatesPassed = input<readonly ArkheAgiActionGateId[]>([]);
@@ -142,14 +146,12 @@ export class AgiPrimitivesPanelComponent {
     return 'HOLD';
   });
 
-  readonly effectiveOperationalProfile = computed<ArkheAgiOperationalProfile>(() => {
+  readonly effectiveOperationalProfile = computed<ArkheAgiOperationalProfile | null>(() => {
     const requested = this.operationalProfile();
-    if (requested === 'RECOVERY') return 'RECOVERY';
+    if (requested === null) return null;
+    if (this.recoveryMode() || requested === 'RECOVERY') return 'RECOVERY';
     if (this.agiTauState() !== 'VERIFIED') return 'DEGRADED';
-    if (requested) return requested;
-    const health = this.bitllmHealth();
-    if (health === 'DEGRADED') return 'DEGRADED';
-    return health === 'ONLINE' ? 'LOCAL_ONLINE' : 'LOCAL_OFFLINE';
+    return requested;
   });
 
   readonly jcsDigest = computed<string>(() => {

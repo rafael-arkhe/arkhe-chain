@@ -55,8 +55,11 @@ jobs:
             --commit-sha "${{ github.sha }}" \
             --work-dir "$WORK_DIR" \
             --output-dir "$OUT_DIR" \
-            --verifier-id "ci-github-actions-linux_ext4"
+            --verifier-id "ci-github-actions-linux_ext4" \
+            --sign-ephemeral \
+            --emit-trust-store-entry
           test -s "$OUT_DIR/MANIFEST.sha256"
+          test -s "$OUT_DIR/platform_j_trust_store_entry.json"
 
       - name: Upload linux_ext4 CI evidence artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -113,8 +116,11 @@ jobs:
             --commit-sha "${{ github.sha }}" \
             --work-dir "$XFS_WORK" \
             --output-dir "$XFS_OUT" \
-            --verifier-id "ci-github-actions-linux_xfs"
+            --verifier-id "ci-github-actions-linux_xfs" \
+            --sign-ephemeral \
+            --emit-trust-store-entry
           test -s "$XFS_OUT/MANIFEST.sha256"
+          test -s "$XFS_OUT/platform_j_trust_store_entry.json"
           cp "$XFS_OUT"/* "$STAGE_OUT/"
 
       - name: Unmount loopback XFS image
@@ -166,8 +172,11 @@ jobs:
             --commit-sha "${{ github.sha }}" \
             --work-dir "$WORK_DIR" \
             --output-dir "$OUT_DIR" \
-            --verifier-id "ci-github-actions-macos_apfs"
+            --verifier-id "ci-github-actions-macos_apfs" \
+            --sign-ephemeral \
+            --emit-trust-store-entry
           test -s "$OUT_DIR/MANIFEST.sha256"
+          test -s "$OUT_DIR/platform_j_trust_store_entry.json"
 
       - name: Upload macos_apfs CI evidence artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -210,9 +219,14 @@ jobs:
             --commit-sha "${{ github.sha }}" `
             --work-dir "$workDir" `
             --output-dir "$outDir" `
-            --verifier-id "ci-github-actions-windows_ntfs"
+            --verifier-id "ci-github-actions-windows_ntfs" `
+            --sign-ephemeral `
+            --emit-trust-store-entry
           if (-not (Test-Path (Join-Path $outDir 'MANIFEST.sha256'))) {
             throw 'MANIFEST.sha256 ausente no artefato windows_ntfs.'
+          }
+          if (-not (Test-Path (Join-Path $outDir 'platform_j_trust_store_entry.json'))) {
+            throw 'platform_j_trust_store_entry.json ausente no artefato windows_ntfs.'
           }
 
       - name: Upload windows_ntfs CI evidence artifact
@@ -279,6 +293,10 @@ jobs:
             --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/linux_xfs" \
             --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/macos_apfs" \
             --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/windows_ntfs" \
+            --trust-store "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/linux_ext4/platform_j_trust_store_entry.json" \
+            --trust-store "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/linux_xfs/platform_j_trust_store_entry.json" \
+            --trust-store "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/macos_apfs/platform_j_trust_store_entry.json" \
+            --trust-store "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/windows_ntfs/platform_j_trust_store_entry.json" \
             --output-dir "$OUT_DIR" \
             --verifier-id "ci-github-actions-aaca-v0617-evidence-only"
 
@@ -315,6 +333,10 @@ jobs:
           g12_state = report.get("gates", {}).get("G12", {}).get("state")
           if g12_state != "BLOCKED":
               raise SystemExit(f"Gate G12 deve permanecer BLOCKED em evidência de CI (obtido: {g12_state!r}).")
+
+          g9_state = report.get("gates", {}).get("G9", {}).get("state")
+          if g9_state != "TESTED_PASS":
+              raise SystemExit(f"Gate G9 deve atingir TESTED_PASS com 4/4 plataformas assinadas (obtido: {g9_state!r}).")
 
           g9_matrix = report.get("g9_platform_matrix", {})
           required_platforms = ("linux_ext4", "linux_xfs", "macos_apfs", "windows_ntfs")

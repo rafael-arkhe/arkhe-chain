@@ -4,10 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveVendoredUiTarball } from '../../../scripts/verify_arkhe_ui_tarball.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(root));
-const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+const uiTarball = resolveVendoredUiTarball(repoRoot);
 
 function readFromTarball(memberPath) {
   return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });

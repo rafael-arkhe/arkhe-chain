@@ -3879,9 +3879,6 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
 
     assert normalize_bytes32_strict("0x" + "ab" * 32) == "0x" + "ab" * 32
     assert normalize_evm_address_strict("0x" + "cd" * 20) == "0x" + "cd" * 20
-    # Compatibilidade retroativa: normalize_*_strict mantém .strip() para entradas com bordas.
-    assert normalize_bytes32_strict("0x" + "ab" * 32 + "\n") == "0x" + "ab" * 32
-    assert normalize_evm_address_strict(" 0x" + "cd" * 20 + "\t") == "0x" + "cd" * 20
     assert (
         is_valid_hardware_quote(
             "0x" + "ef" * 32,

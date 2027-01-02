@@ -18,6 +18,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,9 +61,12 @@ _REGIME_ALLOWED_PROVIDERS: dict[str, frozenset[str]] = {
     "azure_quantum_qpu": frozenset({"azure_quantum"}),
 }
 
-_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
-_HEX_SIG_RE = re.compile(r"^[0-9a-f]{64,16384}$")
-_RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+_HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_HEX_SIG_RE = re.compile(r"\A[0-9a-f]{64,16384}\Z", re.ASCII)
+_RFC3339_RE = re.compile(
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\Z",
+    re.ASCII,
+)
 
 FORBIDDEN_HISTORICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("btc_bech32m_bc1p", re.compile(r"\bbc1p[0-9a-z]{30,}\b", re.IGNORECASE)),
@@ -153,6 +157,24 @@ def _is_non_placeholder_sha256(digest: Any) -> bool:
 
 def _is_valid_rfc3339(ts: Any) -> bool:
     return isinstance(ts, str) and bool(_RFC3339_RE.fullmatch(ts))
+
+
+def _assert_no_surrogates(value: Any) -> None:
+    """Rejeita fail-closed codepoints surrogate isolados (U+D800..U+DFFF) em strings e chaves."""
+    if isinstance(value, str):
+        for ch in value:
+            codepoint = ord(ch)
+            if 0xD800 <= codepoint <= 0xDFFF:
+                raise QuantumEnvelopeError(
+                    f"FAIL_CLOSED: surrogate Unicode isolado rejeitado (U+{codepoint:04X})."
+                )
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _assert_no_surrogates(key)
+            _assert_no_surrogates(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_no_surrogates(item)
 
 
 def _validate_timing_breakdown(timing: Any) -> None:
@@ -403,6 +425,7 @@ def _canonicalize_json_value(value: Any) -> str:
     if isinstance(value, float):
         return _format_jcs_float(value)
     if isinstance(value, str):
+        _assert_no_surrogates(value)
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_canonicalize_json_value(item) for item in value) + "]"
@@ -413,6 +436,7 @@ def _canonicalize_json_value(value: Any) -> str:
                 raise QuantumEnvelopeError(
                     f"FAIL_CLOSED: chave JSON não textual rejeitada na canonicalização: {key!r}"
                 )
+            _assert_no_surrogates(key)
             parts.append(f"{json.dumps(key, ensure_ascii=False)}:{_canonicalize_json_value(value[key])}")
         return "{" + ",".join(parts) + "}"
     raise QuantumEnvelopeError(f"FAIL_CLOSED: tipo não serializável em JSON canônico: {type(value).__name__}")
@@ -520,6 +544,7 @@ def validate_quantum_execution_envelope(
     """Valida um envelope de execução quântica em modo estritamente fail-closed."""
     if not isinstance(envelope, Mapping):
         raise QuantumEnvelopeError("FAIL_CLOSED: envelope deve ser um objeto JSON/dict.")
+    _assert_no_surrogates(envelope)
 
     keys = set(envelope.keys())
     missing = _REQUIRED_TOP_LEVEL_KEYS - keys
@@ -708,23 +733,38 @@ def parse_quantum_envelope_json(
     *,
     schema_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Faz parsing estrito de JSON rejeitando chaves duplicadas e valida o envelope."""
+    """Faz parsing estrito de JSON (F0.1 NFC, sem constantes não finitas ou surrogates) e valida o envelope."""
 
     def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
         for key, value in pairs:
             if key in out:
                 raise QuantumEnvelopeError(f"FAIL_CLOSED: chave JSON duplicada rejeitada: {key!r}")
+            normalized_key = unicodedata.normalize("NFC", key)
+            if normalized_key in seen_nfc:
+                raise QuantumEnvelopeError(
+                    f"FAIL_CLOSED: colisão de chave JSON após normalização NFC rejeitada: {key!r}"
+                )
+            seen_nfc.add(normalized_key)
             out[key] = value
         return out
 
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise QuantumEnvelopeError(f"FAIL_CLOSED: constante JSON não finita rejeitada: {token!r}")
+
     try:
-        parsed = json.loads(raw_json, object_pairs_hook=_no_duplicate_keys)
+        parsed = json.loads(
+            raw_json,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_non_finite_constant,
+        )
     except QuantumEnvelopeError:
         raise
     except Exception as exc:
         raise QuantumEnvelopeError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
 
+    _assert_no_surrogates(parsed)
     return validate_quantum_execution_envelope(parsed, schema_path=schema_path)
 
 

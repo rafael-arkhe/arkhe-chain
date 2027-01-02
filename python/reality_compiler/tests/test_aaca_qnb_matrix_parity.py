@@ -498,3 +498,29 @@ def test_validate_matrix_rejects_experiment_subdomain_id_and_namespace_collision
     )
     with pytest.raises(QnbMatrixValidationError, match=r"QNB-BENCH-01\.\.QNB-BENCH-08"):
         validator.cross_validate_d02_profile(matrix, legacy_id_profile)
+
+
+def test_validate_matrix_rejects_canonical_subdomain_name_and_experiment_subdomain_id_mutations() -> (
+    None
+):
+    """Falha fail-closed para mutação de nome canônico de subdomínio e subdomain_id inválido em $.experiments."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. Nome canônico de subdomínio adulterado em $.subdomains[*]
+    tampered_sub_name = copy.deepcopy(matrix)
+    tampered_sub_name["subdomains"][0]["name"] = "Non-Canonical Myelin Speculation"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.subdomains\[0\]\.name"):
+        validator.validate_matrix(tampered_sub_name)
+
+    # 2. subdomain_id fora de QNB-01..QNB-08 em $.experiments[*]
+    tampered_exp_subdomain = copy.deepcopy(matrix)
+    tampered_exp_subdomain["experiments"][0]["subdomain_id"] = "QNB-99"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(tampered_exp_subdomain)
+
+    # 3. subdomain_id ausente em $.experiments[*]
+    missing_exp_subdomain = copy.deepcopy(matrix)
+    del missing_exp_subdomain["experiments"][0]["subdomain_id"]
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(missing_exp_subdomain)

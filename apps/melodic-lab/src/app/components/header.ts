@@ -1,4 +1,4 @@
-import { CUSTOM_ELEMENTS_SCHEMA, ChangeDetectionStrategy, Component, computed, inject, output, signal, afterNextRender } from '@angular/core';
+import { CUSTOM_ELEMENTS_SCHEMA, ChangeDetectionStrategy, Component, computed, inject, input, output, signal, afterNextRender } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { registerArkheElements } from '@arkhe/ui/elements';
 import { PipelineService } from '../services/pipeline.service';
@@ -100,6 +100,8 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
           tau="HOLD"
           freeze-gate="NOT_AUTHORIZED"
           bitllm-health="OFFLINE"
+          [attr.p2p-connected]="p2pConnected() ? 'true' : 'false'"
+          [attr.recovery-mode]="recoveryMode() ? 'true' : 'false'"
           node-mode="browser-outbound"
           runtime-status="melodic-lab:browser"
           spec-version="ARKHE::MELODIC v11 · Browser Node"
@@ -122,6 +124,8 @@ export class Header {
     });
   }
   readonly pipeline = inject(PipelineService);
+  readonly p2pConnected = input<boolean>(false);
+  readonly recoveryMode = input<boolean>(false);
   readonly viewScript = output<void>();
   readonly viewReport = output<void>();
 
