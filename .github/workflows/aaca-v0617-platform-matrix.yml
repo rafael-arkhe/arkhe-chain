@@ -1,0 +1,337 @@
+name: AACA v0.6.17 Platform Matrix (G9/K1-K24)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Execução diária de evidência multiplataforma (G9 / K1–K24)
+    - cron: '17 3 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/**'
+      - '.github/workflows/aaca-v0617-platform-matrix.yml'
+  pull_request:
+    paths:
+      - 'cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/**'
+      - '.github/workflows/aaca-v0617-platform-matrix.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux-ext4:
+    name: Platform G9 + K1–K24 (linux_ext4 / ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned cryptography dependency
+        run: python3 -m pip install --no-cache-dir 'cryptography==46.0.7'
+
+      - name: Run benchmarks K1–K24 and native ext4 platform-j probe under python3 -O
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          set -euo pipefail
+          WORK_DIR="${GITHUB_WORKSPACE}/.aaca-v0617/linux_ext4/work"
+          OUT_DIR="${GITHUB_WORKSPACE}/.aaca-v0617/linux_ext4/out"
+          mkdir -p "$WORK_DIR" "$OUT_DIR"
+          python3 -O -m arkhe_runtime.ledger_v0616.benchmarks_and_platform_j \
+            --mode all \
+            --commit-sha "${{ github.sha }}" \
+            --work-dir "$WORK_DIR" \
+            --output-dir "$OUT_DIR" \
+            --verifier-id "ci-github-actions-linux_ext4"
+          test -s "$OUT_DIR/MANIFEST.sha256"
+
+      - name: Upload linux_ext4 CI evidence artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aaca-v0617-linux_ext4-${{ github.sha }}
+          path: .aaca-v0617/linux_ext4/out
+          retention-days: 14
+          if-no-files-found: error
+
+  linux-xfs:
+    name: Platform G9 (linux_xfs / ubuntu-latest loopback XFS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned cryptography dependency
+        run: python3 -m pip install --no-cache-dir 'cryptography==46.0.7'
+
+      - name: Install xfsprogs and mount real loopback XFS image
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xfsprogs
+          XFS_IMG="${RUNNER_TEMP}/aaca-v0617-linux-xfs.img"
+          XFS_MNT="${RUNNER_TEMP}/aaca-v0617-linux-xfs-mnt"
+          mkdir -p "$XFS_MNT"
+          truncate -s 512M "$XFS_IMG"
+          mkfs.xfs -f "$XFS_IMG"
+          sudo mount -o loop "$XFS_IMG" "$XFS_MNT"
+          sudo chown "$(id -u):$(id -g)" "$XFS_MNT"
+          df -T "$XFS_MNT"
+
+      - name: Run native loopback XFS platform-j probe under python3 -O
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          set -euo pipefail
+          XFS_MNT="${RUNNER_TEMP}/aaca-v0617-linux-xfs-mnt"
+          XFS_WORK="${XFS_MNT}/work"
+          XFS_OUT="${XFS_MNT}/out"
+          STAGE_OUT="${GITHUB_WORKSPACE}/.aaca-v0617/linux_xfs/out"
+          mkdir -p "$XFS_WORK" "$XFS_OUT" "$STAGE_OUT"
+          python3 -O -m arkhe_runtime.ledger_v0616.benchmarks_and_platform_j \
+            --mode platform-j \
+            --commit-sha "${{ github.sha }}" \
+            --work-dir "$XFS_WORK" \
+            --output-dir "$XFS_OUT" \
+            --verifier-id "ci-github-actions-linux_xfs"
+          test -s "$XFS_OUT/MANIFEST.sha256"
+          cp "$XFS_OUT"/* "$STAGE_OUT/"
+
+      - name: Unmount loopback XFS image
+        if: always()
+        run: |
+          XFS_IMG="${RUNNER_TEMP}/aaca-v0617-linux-xfs.img"
+          XFS_MNT="${RUNNER_TEMP}/aaca-v0617-linux-xfs-mnt"
+          if mountpoint -q "$XFS_MNT"; then
+            sudo umount "$XFS_MNT"
+          fi
+          rm -f "$XFS_IMG"
+
+      - name: Upload linux_xfs CI evidence artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aaca-v0617-linux_xfs-${{ github.sha }}
+          path: .aaca-v0617/linux_xfs/out
+          retention-days: 14
+          if-no-files-found: error
+
+  macos-apfs:
+    name: Platform G9 (macos_apfs / macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned cryptography dependency
+        run: python3 -m pip install --no-cache-dir 'cryptography==46.0.7'
+
+      - name: Run native macOS APFS platform-j probe under python3 -O
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          set -euo pipefail
+          WORK_DIR="${GITHUB_WORKSPACE}/.aaca-v0617/macos_apfs/work"
+          OUT_DIR="${GITHUB_WORKSPACE}/.aaca-v0617/macos_apfs/out"
+          mkdir -p "$WORK_DIR" "$OUT_DIR"
+          python3 -O -m arkhe_runtime.ledger_v0616.benchmarks_and_platform_j \
+            --mode platform-j \
+            --commit-sha "${{ github.sha }}" \
+            --work-dir "$WORK_DIR" \
+            --output-dir "$OUT_DIR" \
+            --verifier-id "ci-github-actions-macos_apfs"
+          test -s "$OUT_DIR/MANIFEST.sha256"
+
+      - name: Upload macos_apfs CI evidence artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aaca-v0617-macos_apfs-${{ github.sha }}
+          path: .aaca-v0617/macos_apfs/out
+          retention-days: 14
+          if-no-files-found: error
+
+  windows-ntfs:
+    name: Platform G9 (windows_ntfs / windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned cryptography dependency
+        shell: pwsh
+        run: python -m pip install --no-cache-dir 'cryptography==46.0.7'
+
+      - name: Run native Windows NTFS platform-j probe under python -O
+        shell: pwsh
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workDir = Join-Path $env:GITHUB_WORKSPACE '.aaca-v0617\windows_ntfs\work'
+          $outDir = Join-Path $env:GITHUB_WORKSPACE '.aaca-v0617\windows_ntfs\out'
+          New-Item -ItemType Directory -Force -Path $workDir, $outDir | Out-Null
+          python -O -m arkhe_runtime.ledger_v0616.benchmarks_and_platform_j `
+            --mode platform-j `
+            --commit-sha "${{ github.sha }}" `
+            --work-dir "$workDir" `
+            --output-dir "$outDir" `
+            --verifier-id "ci-github-actions-windows_ntfs"
+          if (-not (Test-Path (Join-Path $outDir 'MANIFEST.sha256'))) {
+            throw 'MANIFEST.sha256 ausente no artefato windows_ntfs.'
+          }
+
+      - name: Upload windows_ntfs CI evidence artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aaca-v0617-windows_ntfs-${{ github.sha }}
+          path: .aaca-v0617/windows_ntfs/out
+          retention-days: 14
+          if-no-files-found: error
+
+  consolidate:
+    name: Consolidate CI Evidence Bundle (homologation.py + MANIFEST.sha256)
+    needs: [linux-ext4, linux-xfs, macos-apfs, windows-ntfs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned cryptography dependency
+        run: python3 -m pip install --no-cache-dir 'cryptography==46.0.7'
+
+      - name: Download linux_ext4 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aaca-v0617-linux_ext4-${{ github.sha }}
+          path: .aaca-v0617/inputs/linux_ext4
+
+      - name: Download linux_xfs artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aaca-v0617-linux_xfs-${{ github.sha }}
+          path: .aaca-v0617/inputs/linux_xfs
+
+      - name: Download macos_apfs artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aaca-v0617-macos_apfs-${{ github.sha }}
+          path: .aaca-v0617/inputs/macos_apfs
+
+      - name: Download windows_ntfs artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aaca-v0617-windows_ntfs-${{ github.sha }}
+          path: .aaca-v0617/inputs/windows_ntfs
+
+      - name: Consolidate 4-platform evidence via homologation.py under python3 -O
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/.aaca-v0617/consolidated"
+          mkdir -p "$OUT_DIR"
+          python3 -O -m arkhe_runtime.ledger_v0616.homologation \
+            --commit-sha "${{ github.sha }}" \
+            --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/linux_ext4" \
+            --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/linux_xfs" \
+            --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/macos_apfs" \
+            --artifacts-dir "${GITHUB_WORKSPACE}/.aaca-v0617/inputs/windows_ntfs" \
+            --output-dir "$OUT_DIR" \
+            --verifier-id "ci-github-actions-aaca-v0617-evidence-only"
+
+      - name: Verify MANIFEST.sha256 and CI-only epistemic boundaries under python3 -O
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/.aaca-v0617/consolidated"
+          (cd "$OUT_DIR" && sha256sum -c MANIFEST.sha256)
+          python3 -O - "$OUT_DIR" <<'PY'
+          import json
+          import os
+          import sys
+          from arkhe_runtime.ledger_v0616 import verify_v0617_sha256_manifest
+
+          out_dir = sys.argv[1]
+          mf = verify_v0617_sha256_manifest(out_dir)
+          if not mf.verified_files or mf.unmanifested_files or mf.warnings:
+              raise SystemExit(
+                  f"Falha na verificação bijetiva de MANIFEST.sha256: "
+                  f"verified={mf.verified_files!r}, unmanifested={mf.unmanifested_files!r}, warnings={mf.warnings!r}"
+              )
+
+          report_path = os.path.join(out_dir, "homologation_matrix_report.json")
+          with open(report_path, encoding="utf-8") as fh:
+              report = json.load(fh)
+
+          # Disciplina epistêmica: evidência de CI nunca promove G12 nem substitui testemunho externo de G2/G10.
+          if report.get("agi_status") != "NOT_DEMONSTRATED":
+              raise SystemExit(f"Esperado agi_status=='NOT_DEMONSTRATED', obtido {report.get('agi_status')!r}")
+          if report.get("g12_homologated") is not False:
+              raise SystemExit("Evidência de CI nunca pode promover G12.")
+          g12_state = report.get("gates", {}).get("G12", {}).get("state")
+          if g12_state != "BLOCKED":
+              raise SystemExit(f"Gate G12 deve permanecer BLOCKED em evidência de CI (obtido: {g12_state!r}).")
+
+          g9_matrix = report.get("g9_platform_matrix", {})
+          required_platforms = ("linux_ext4", "linux_xfs", "macos_apfs", "windows_ntfs")
+          missing_or_failed = [p for p in required_platforms if g9_matrix.get(p) != "TESTED_PASS"]
+          if missing_or_failed:
+              raise SystemExit(
+                  f"Plataformas G9 fora de TESTED_PASS: {missing_or_failed!r} (matriz={g9_matrix!r})"
+              )
+
+          print("CI_EVIDENCE_ONLY: G9 4/4 TESTED_PASS, MANIFEST.sha256 verificado, G12=BLOCKED, AGI=NOT_DEMONSTRATED.")
+          print("AVISO: Este bundle constitui evidência de CI; não promove G12 nem substitui testemunho externo de G2/G10.")
+          PY
+
+      - name: Upload consolidated CI evidence bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aaca-v0617-homologation-ci-evidence-${{ github.sha }}
+          path: .aaca-v0617/consolidated
+          retention-days: 30
+          if-no-files-found: error

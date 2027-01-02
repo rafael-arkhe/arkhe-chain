@@ -2615,6 +2615,7 @@ class ExecutionEngine:
         if (
             not isinstance(required_scope, str)
             or not required_scope.strip()
+            or required_scope != required_scope.strip()
             or _contains_ascii_control_chars(required_scope)
         ):
             raise UnauthorizedPhysicalExecutionError(
@@ -2633,6 +2634,11 @@ class ExecutionEngine:
                     f"ActionGateAuthorization inválido: campo obrigatório '{field_name}' vazio "
                     "ou com caracteres de controle ASCII."
                 )
+
+        if authorization.scope != authorization.scope.strip():
+            raise UnauthorizedPhysicalExecutionError(
+                "ActionGateAuthorization inválido: campo 'scope' não pode conter espaços nas bordas."
+            )
 
         if authorization.signature_sha256 != authorization.signature_sha256.strip():
             raise UnauthorizedPhysicalExecutionError(
@@ -2670,7 +2676,7 @@ class ExecutionEngine:
                 "Execução física bloqueada fail-closed: ActionGateAuthorization expirado."
             )
 
-        if authorization.scope.strip() != required_scope.strip():
+        if authorization.scope != required_scope:
             raise UnauthorizedPhysicalExecutionError(
                 "Execução física bloqueada fail-closed: escopo autorizado "
                 f"'{authorization.scope}' incompatível com '{required_scope}'."

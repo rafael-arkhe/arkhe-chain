@@ -23,6 +23,7 @@ import ctypes
 import math
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -799,6 +800,102 @@ def run_benchmarks_k1_k24(
 # ---------------------------------------------------------------------------
 
 
+_DF_POSIX_LINE_RE = re.compile(r"^(?P<device>.+?)\s+\d+\s+\d+\s+\d+\s+(?:\d+%|-)\s+(?P<mount>.+)$")
+
+
+def _parse_darwin_mount_table(mount_stdout: str) -> list[tuple[str, str, str]]:
+    """Extrai ``(device, mount_point, fs_type)`` da saída canônica de ``mount`` no macOS."""
+    entries: list[tuple[str, str, str]] = []
+    for raw_line in mount_stdout.splitlines():
+        line = raw_line.strip()
+        if not line or not line.endswith(")"):
+            continue
+        lparen = line.rfind(" (")
+        if lparen <= 0:
+            continue
+        opts = line[lparen + 2 : -1]
+        fs_type = opts.split(",", 1)[0].strip().lower()
+        if not fs_type:
+            continue
+        left = line[:lparen]
+        on_idx = left.find(" on ")
+        if on_idx <= 0:
+            continue
+        device = left[:on_idx].strip()
+        mount_point = left[on_idx + 4 :].strip()
+        if mount_point:
+            entries.append((device, mount_point, fs_type))
+    return entries
+
+
+def _detect_darwin_filesystem_type(abs_path: str) -> str | None:
+    """Detecta o tipo de filesystem montado no macOS via ``df -P`` + ``mount``.
+
+    No BSD/macOS, ``df -T <type>`` filtra por tipo de filesystem (não imprime coluna de
+    tipo como no GNU coreutils); por isso usamos ``df -P`` (POSIX) combinado com a tabela
+    de montagens retornada por ``mount``.
+    """
+    probe = abs_path
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+
+    df_device: str | None = None
+    df_mount: str | None = None
+    try:
+        df_proc = subprocess.run(
+            ["df", "-P", probe],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        df_lines = [ln.strip() for ln in df_proc.stdout.splitlines() if ln.strip()]
+        if df_proc.returncode == 0 and len(df_lines) >= 2:
+            match = _DF_POSIX_LINE_RE.match(df_lines[-1])
+            if match is not None:
+                df_device = match.group("device").strip()
+                df_mount = match.group("mount").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        mnt_proc = subprocess.run(
+            ["mount"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if mnt_proc.returncode != 0:
+            return None
+        entries = _parse_darwin_mount_table(mnt_proc.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if df_mount is not None:
+        if df_device is not None:
+            for dev, mnt, fs_type in entries:
+                if dev == df_device and mnt == df_mount:
+                    return fs_type
+        for _dev, mnt, fs_type in entries:
+            if mnt == df_mount:
+                return fs_type
+
+    real_probe = os.path.realpath(probe)
+    best_mount = ""
+    best_fs: str | None = None
+    for _dev, mnt, fs_type in entries:
+        if (
+            real_probe == mnt or mnt == "/" or real_probe.startswith(mnt.rstrip("/") + "/")
+        ) and len(mnt) >= len(best_mount):
+            best_mount = mnt
+            best_fs = fs_type
+    return best_fs
+
+
 def detect_native_filesystem_type(path: str) -> str | None:
     """Detecta o tipo de filesystem montado para ``path`` em Linux, macOS e Windows."""
     abs_path = os.path.abspath(path)
@@ -806,21 +903,7 @@ def detect_native_filesystem_type(path: str) -> str | None:
         return _detect_filesystem_type(abs_path)
 
     if sys.platform == "darwin":
-        try:
-            proc = subprocess.run(
-                ["df", "-T", abs_path],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-            if len(lines) >= 2:
-                parts = lines[1].split()
-                if len(parts) >= 2:
-                    return parts[1].strip().lower()
-        except (OSError, subprocess.SubprocessError):
-            return None
+        return _detect_darwin_filesystem_type(abs_path)
 
     if os.name == "nt":
         try:

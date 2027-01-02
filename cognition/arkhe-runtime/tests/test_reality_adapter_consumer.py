@@ -1083,3 +1083,58 @@ def test_action_gate_reality_adapter_blocks_hmac_pipe_delimiter_collision() -> N
             physical_executor=physical_executor,
         )
     assert actuator_calls == 0
+
+
+def test_action_gate_reality_adapter_rejects_whitespace_padded_scope() -> None:
+    """Consumidor (RC-M10/RC-I11): rejeita fail-closed scope ou required_scope com whitespace nas bordas."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionEngine,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    secret = "consumer-scope-whitespace-secret"
+    engine = ExecutionEngine(signing_secret=secret)
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    # 1. authorization.scope com espaços nas bordas -> rejeitado fail-closed
+    padded_scope = "  lab:phys:1  "
+    sig_padded = ExecutionEngine.compute_authorization_signature(
+        token_id="tok-ws-1",
+        scope=padded_scope,
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    auth_padded = ActionGateAuthorization(
+        token_id="tok-ws-1",
+        scope=padded_scope,
+        expires_at_utc=expires_at,
+        signature_sha256=sig_padded,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_padded, required_scope="lab:phys:1", now_utc=fixed_now)
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_padded, required_scope=padded_scope, now_utc=fixed_now)
+
+    # 2. required_scope com espaços nas bordas -> rejeitado fail-closed
+    sig_clean = ExecutionEngine.compute_authorization_signature(
+        token_id="tok-ws-2",
+        scope="lab:phys:1",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    auth_clean = ActionGateAuthorization(
+        token_id="tok-ws-2",
+        scope="lab:phys:1",
+        expires_at_utc=expires_at,
+        signature_sha256=sig_clean,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_clean, required_scope=padded_scope, now_utc=fixed_now)
