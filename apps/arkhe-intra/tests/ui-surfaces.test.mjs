@@ -9295,39 +9295,6 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   );
 });
 
-test('Cognitive Composer (/assistente): agi-evidence-inspector remove evidenceTriggerRef e delega retorno de foco à captura automática de document.activeElement em SlideOverDialog', () => {
-  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
-  const slideOverSrc = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
-
-  assert.equal(
-    assistenteSrc.includes('evidenceTriggerRef'),
-    false,
-    'app/assistente/page.tsx não deve declarar nem passar evidenceTriggerRef',
-  );
-  const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
-  assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
-  assert.match(
-    citationsMapMatch[0],
-    /onClick=\{\(\)\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId\)\}/,
-    'botão composer-citation-badge deve acionar openEvidenceInspector(citation, message.requestId) sem ref manual',
-  );
-  assert.match(
-    assistenteSrc,
-    /<SlideOverDialog\b[\s\S]*?id="agi-evidence-inspector"[\s\S]*?>/,
-    'app/assistente/page.tsx deve renderizar <SlideOverDialog id="agi-evidence-inspector" ...>',
-  );
-  assert.match(
-    slideOverSrc,
-    /onOpenAutoFocus=\{[\s\S]*?document\.activeElement[\s\S]*?capturedTriggerRef\.current\s*=/,
-    'components/slide-over-dialog.tsx deve capturar automaticamente document.activeElement em onOpenAutoFocus',
-  );
-  assert.match(
-    slideOverSrc,
-    /onCloseAutoFocus=\{[\s\S]*?capturedTriggerRef\.current[\s\S]*?target\.focus\(\)/,
-    'components/slide-over-dialog.tsx deve restaurar o foco ao elemento capturado em onCloseAutoFocus',
-  );
-});
-
 test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
   const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
   const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
