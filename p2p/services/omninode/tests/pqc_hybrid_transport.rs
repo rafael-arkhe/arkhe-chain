@@ -884,3 +884,132 @@ async fn browser_ws_pqc_strict_validates_wss_tls_config_and_hybrid_identity_proo
     let _ = shutdown_tx.send(());
     let _ = ws_handle.await;
 }
+
+#[tokio::test]
+async fn spawn_browser_handshake_ws_server_propagates_pqc_strict_from_transport_policy() {
+    let server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+        Keypair::generate_ed25519(),
+        Arc::new(PeerAllowlist::empty()),
+    )
+    .with_transport_policy(
+        TransportAntiDowngradePolicy::strict().with_pqc_policy(PqcTransportPolicy::pqc_strict()),
+    );
+
+    let (ws_addr, shutdown_tx, ws_handle) = server
+        .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
+        .await
+        .expect("spawn browser_ws herdando pqc_strict de transport_policy");
+    let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
+
+    let client = Ed25519Actor::from_seed([0xA5; 32]);
+    let client_hybrid = client.hybrid_identity([0x5A; 32]);
+
+    // Handshake clássico sem pqcHybridProof deve ser rejeitado fail-closed.
+    {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("conectar browser_ws (clássico)");
+        let hello = serde_json::json!({
+            "type": "hello",
+            "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
+            "clientRole": "browser-light-client",
+            "did": client.did,
+            "publicKeyHex": hex::encode(client.public_key_bytes),
+            "relayUrl": ws_url,
+        });
+        ws.send(WsMessage::Text(hello.to_string().into()))
+            .await
+            .expect("enviar hello");
+        let challenge_text = match ws.next().await.expect("challenge").expect("ok") {
+            WsMessage::Text(t) => t,
+            other => panic!("esperado Text challenge, obtido {other:?}"),
+        };
+        let challenge: RelayHandshakeChallenge =
+            serde_json::from_str(&challenge_text).expect("parse challenge");
+        let transcript = build_browser_handshake_transcript(
+            &ws_url,
+            &challenge.relay_peer_id,
+            &client.did,
+            &challenge.nonce,
+            &challenge.issued_at,
+            &challenge.expires_at,
+        );
+        let auth = serde_json::json!({
+            "type": "authenticate",
+            "did": client.did,
+            "nonce": challenge.nonce,
+            "signatureHex": client.sign_hex(&transcript),
+        });
+        ws.send(WsMessage::Text(auth.to_string().into()))
+            .await
+            .expect("enviar authenticate clássico");
+        let err_text = match ws.next().await.expect("erro").expect("ok") {
+            WsMessage::Text(t) => t,
+            other => panic!("esperado Text error, obtido {other:?}"),
+        };
+        let err_msg: RelayHandshakeErrorMessage =
+            serde_json::from_str(&err_text).expect("parse erro");
+        assert_eq!(err_msg.code, "PQC_DOWNGRADE_REJECTED");
+    }
+
+    // Handshake híbrido válido continua aprovado com pqc_verified = Some(true).
+    {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("conectar browser_ws (híbrido)");
+        let hello = serde_json::json!({
+            "type": "hello",
+            "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
+            "clientRole": "browser-light-client",
+            "did": client.did,
+            "publicKeyHex": hex::encode(client.public_key_bytes),
+            "relayUrl": ws_url,
+        });
+        ws.send(WsMessage::Text(hello.to_string().into()))
+            .await
+            .expect("enviar hello");
+        let challenge_text = match ws.next().await.expect("challenge").expect("ok") {
+            WsMessage::Text(t) => t,
+            other => panic!("esperado Text challenge, obtido {other:?}"),
+        };
+        let challenge: RelayHandshakeChallenge =
+            serde_json::from_str(&challenge_text).expect("parse challenge");
+        let transcript = build_browser_handshake_transcript(
+            &ws_url,
+            &challenge.relay_peer_id,
+            &client.did,
+            &challenge.nonce,
+            &challenge.issued_at,
+            &challenge.expires_at,
+        );
+        let valid_proof = client_hybrid
+            .sign_proof(&transcript, HYBRID_IDENTITY_ML_DSA_CONTEXT)
+            .expect("assinar prova híbrida WS");
+        let auth = serde_json::json!({
+            "type": "authenticate",
+            "did": client.did,
+            "nonce": challenge.nonce,
+            "signatureHex": client.sign_hex(&transcript),
+            "pqcHybridProof": valid_proof,
+        });
+        ws.send(WsMessage::Text(auth.to_string().into()))
+            .await
+            .expect("enviar authenticate híbrido válido");
+        let receipt_text = match ws.next().await.expect("receipt").expect("ok") {
+            WsMessage::Text(t) => t,
+            other => panic!("esperado Text receipt, obtido {other:?}"),
+        };
+        let receipt: RelayHandshakeReceipt =
+            serde_json::from_str(&receipt_text).expect("parse receipt");
+        assert_eq!(receipt.kind, "authenticated");
+        assert_eq!(receipt.pqc_verified, Some(true));
+    }
+
+    let snap = server.browser_ws_metrics_snapshot();
+    assert_eq!(snap.pqc_downgrade_rejected, 1);
+
+    let _ = shutdown_tx.send(());
+    let _ = ws_handle.await;
+}
