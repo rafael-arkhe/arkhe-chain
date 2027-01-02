@@ -999,25 +999,18 @@ def _require_non_zero_sha256(value: Any, field_name: str) -> str:
     Contrato estrito (sem mutação): exige ``[0-9a-f]{64}``, sem ``.strip()``,
     sem ``.lower()``, sem prefixo ``0x`` e rejeita explicitamente o digest nulo ``"0" * 64``.
     """
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) != 64 or any(ch not in _HEX_CHARS for ch in value):
         raise MetricComparabilityError(
-            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal.",
+            f"Campo '{field_name}' deve conter exatamente 64 dígitos hexadecimais ASCII "
+            "minúsculos (sem espaços, sem maiúsculas e sem prefixo '0x').",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x"):
-        cleaned = cleaned[2:]
-    if len(cleaned) != 64 or any(ch not in _HEX_CHARS for ch in cleaned):
-        raise MetricComparabilityError(
-            f"Campo '{field_name}' deve conter exatamente 64 dígitos hexadecimais.",
-            reason=f"invalid_{field_name}",
-        )
-    if cleaned == "0" * 64:
+    if value == "0" * 64:
         raise MetricComparabilityError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
             reason=f"zero_{field_name}",
         )
-    return cleaned
+    return value
 
 
 def _require_enum(value: Any, enum_cls: type[_EnumT], field_name: str) -> _EnumT:
@@ -2364,13 +2357,12 @@ def _audit_c4_metric_protocol_parity(
 
     if (
         base_p.dataset_split.strip().lower() != cand_p.dataset_split.strip().lower()
-        or base_p.dataset_digest_sha256.strip().lower()
-        != cand_p.dataset_digest_sha256.strip().lower()
+        or base_p.dataset_digest_sha256 != cand_p.dataset_digest_sha256
     ):
         reasons.append(REASON_C4_DATASET_OR_SPLIT_MISMATCH)
         details.append("Split ou digest SHA-256 do dataset divergente entre baseline e candidata.")
 
-    if base_p.harness_digest_sha256.strip().lower() != cand_p.harness_digest_sha256.strip().lower():
+    if base_p.harness_digest_sha256 != cand_p.harness_digest_sha256:
         reasons.append(REASON_C4_HARNESS_MISMATCH)
         details.append(
             "Digest SHA-256 do harness de avaliação divergente entre baseline e candidata."

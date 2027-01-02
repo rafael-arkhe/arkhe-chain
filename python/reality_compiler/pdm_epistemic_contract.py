@@ -334,13 +334,20 @@ def _require_sha256_hex(value: Any, field_name: str) -> str:
     Contrato estrito (sem mutação): exige ``[0-9a-f]{64}``, sem ``.strip()``,
     sem ``.lower()``, sem prefixo ``0x`` e rejeita explicitamente o digest nulo ``"0" * 64``.
     """
-    raw = _require_non_empty_str(value, field_name)
-    if len(raw) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in raw):
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(ch not in _HEX_LOWER_CHARS for ch in value)
+    ):
         raise PdmSchemaValidationError(
-            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres; "
-            f"recebido {value!r}."
+            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal ASCII minúsculo de "
+            f"64 caracteres (sem espaços, sem maiúsculas e sem prefixo '0x'); recebido {value!r}."
         )
-    return raw
+    if value == "0" * 64:
+        raise PdmSchemaValidationError(
+            f"Campo {field_name!r} não pode ser o digest SHA-256 nulo (all-zeros)."
+        )
+    return value
 
 
 def _compute_pdm_digest_fail_closed(payload: Mapping[str, Any], context: str) -> str:
