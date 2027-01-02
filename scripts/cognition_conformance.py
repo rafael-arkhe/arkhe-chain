@@ -13,6 +13,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "scripts"))
 import verify_cognition_benchmarks as bench  # noqa: E402
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 PERCEPTION_ISOLATED_TEST_CONTRACT: tuple[str, ...] = (
     "test",
@@ -40,7 +41,11 @@ def _http_json(
     payload: dict | None = None,
     timeout: float = 5.0,
 ) -> tuple[int, dict]:
-    data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    data = (
+        None
+        if payload is None
+        else json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    )
     req = urllib.request.Request(
         f"{base_url}{path}",
         data=data,
@@ -49,11 +54,13 @@ def _http_json(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return resp.status, loads_strict_json_object(
+                resp.read().decode("utf-8"), context=f"HTTP {resp.status} {path}"
+            )
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
         try:
-            body = json.loads(raw)
+            body = loads_strict_json_object(raw, context=f"HTTP {err.code} {path}")
         except json.JSONDecodeError:
             body = {"raw": raw}
         return err.code, body
@@ -156,7 +163,9 @@ def _build_anti_mimicry_payload(attack_kind: str, seed: int) -> dict:
 
 
 def _canonical_sha256(obj: object) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -355,7 +364,9 @@ def _execute_runtime_http_pass(base_url: str, dataset_cases: list[dict]) -> str:
     }
     return (
         "\n".join(
-            json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            json.dumps(
+                rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
             for rec in [*out_records, summary]
         )
         + "\n"
@@ -379,7 +390,7 @@ def run_acal_runtime_http_anti_mimicry(
         raise SystemExit(f"FAIL binário arkhe-runtime ausente após build: {binary}")
 
     dataset_cases = [
-        json.loads(line)
+        loads_strict_json_object(line, context=str(dataset_path))
         for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]

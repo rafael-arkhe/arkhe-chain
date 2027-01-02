@@ -27,7 +27,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.quantum_envelope::StatevectorSamplerAdapter (local_aer_ideal)",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "33ee2efba53cc56931b4a81cc9fb58668f00bdb791f4a08ce27c35bdf0cf98a2",
+            "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "statevector_sampler",
@@ -41,13 +41,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "33ee2efba53cc56931b4a81cc9fb58668f00bdb791f4a08ce27c35bdf0cf98a2",
-    "signature_hex": "33ee2efba53cc56931b4a81cc9fb58668f00bdb791f4a08ce27c35bdf0cf98a2",
+    "payload_sha256": "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
+    "signature_hex": "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-rf-statevector-sampler"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3",
   "seed": 7,
   "shots": 128
@@ -57,7 +57,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.quantum_envelope::AerSimulatorAdapter (local_aer_noisy)",
         expected_regime: QuantumExecutionRegime::LocalAerNoisy,
         expected_payload_sha256:
-            "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
+            "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -71,13 +71,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
-    "signature_hex": "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
+    "payload_sha256": "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
+    "signature_hex": "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-rf-aer-simulator"
   },
   "provider": "qiskit_aer_simulator",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3",
   "seed": 7,
   "shots": 128
@@ -87,7 +87,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.qpe_estimator::run_qpe",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "655d6cdd31f0a6ef86ce325b84fc93c1f7371bfa79446ae00d1fe8d19060602b",
+            "5b6d38a70157e1e8c331ffb19d94126865fecdbaa5e33c980ccc934bf39969b5",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "statevector_sampler",
@@ -104,13 +104,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "655d6cdd31f0a6ef86ce325b84fc93c1f7371bfa79446ae00d1fe8d19060602b",
-    "signature_hex": "655d6cdd31f0a6ef86ce325b84fc93c1f7371bfa79446ae00d1fe8d19060602b",
+    "payload_sha256": "5b6d38a70157e1e8c331ffb19d94126865fecdbaa5e33c980ccc934bf39969b5",
+    "signature_hex": "5b6d38a70157e1e8c331ffb19d94126865fecdbaa5e33c980ccc934bf39969b5",
     "signed_at": "2026-12-31T14:00:44Z",
     "signer_id": "arkhe-rf-qpe-estimator"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3",
   "seed": 0,
   "shots": 256
@@ -120,7 +120,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_rf.quantum_pipeline::VQClassifier",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "26d29476357fb292e0d4715d62caea39f2b94b938ccd2188b52db7ab579ccf9f",
+            "d440c66a3aa38a5423eada768a70fc08882ad28b871508881fd8130a90c1a879",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "statevector_exact",
@@ -136,13 +136,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "26d29476357fb292e0d4715d62caea39f2b94b938ccd2188b52db7ab579ccf9f",
-    "signature_hex": "26d29476357fb292e0d4715d62caea39f2b94b938ccd2188b52db7ab579ccf9f",
+    "payload_sha256": "d440c66a3aa38a5423eada768a70fc08882ad28b871508881fd8130a90c1a879",
+    "signature_hex": "d440c66a3aa38a5423eada768a70fc08882ad28b871508881fd8130a90c1a879",
     "signed_at": "2026-12-31T14:00:44Z",
     "signer_id": "arkhe-rf-vqc"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3",
   "seed": 3,
   "shots": 1
@@ -152,7 +152,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.validator_v3::QuantumResilienceValidatorV3",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "090695bf6ce169dc01a129a3f682d43d6a4027fbf6a9e79e10f4339867ad855c",
+            "7abce593ce2930b8b48c05d5c47ab6490ec7be3de92310992ba18c1560e4cb82",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -171,13 +171,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "090695bf6ce169dc01a129a3f682d43d6a4027fbf6a9e79e10f4339867ad855c",
-    "signature_hex": "090695bf6ce169dc01a129a3f682d43d6a4027fbf6a9e79e10f4339867ad855c",
+    "payload_sha256": "7abce593ce2930b8b48c05d5c47ab6490ec7be3de92310992ba18c1560e4cb82",
+    "signature_hex": "7abce593ce2930b8b48c05d5c47ab6490ec7be3de92310992ba18c1560e4cb82",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-v3"
   },
   "provider": "qiskit_aer_simulator",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3;qiskit-aer==0.18.4",
   "seed": 42,
   "shots": 256
@@ -187,7 +187,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.grover_corrected::run_grover",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "6f36e0f53fcbac07eeb26bc13f2eda875249a9620431c234e50c62812e68c8ae",
+            "077e6156d83536bc17d06b222a512239491c6187997a31589188c5e5881d6d3a",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -213,13 +213,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "6f36e0f53fcbac07eeb26bc13f2eda875249a9620431c234e50c62812e68c8ae",
-    "signature_hex": "6f36e0f53fcbac07eeb26bc13f2eda875249a9620431c234e50c62812e68c8ae",
+    "payload_sha256": "077e6156d83536bc17d06b222a512239491c6187997a31589188c5e5881d6d3a",
+    "signature_hex": "077e6156d83536bc17d06b222a512239491c6187997a31589188c5e5881d6d3a",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-grover-corrected"
   },
   "provider": "qiskit_aer_simulator",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3;qiskit-aer==0.18.4",
   "seed": 42,
   "shots": 256
@@ -229,7 +229,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.statevector_oracle::NumpyStatevectorOracle",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "12d8ce10a8af9db3d5f134b6aa5544e462fb0e0fb794a565b5365d91bb77f540",
+            "9e82878a51140fe987bfa345f7562d2a7b9155ba32365d133a4fe6e9ceae54af",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_statevector_oracle",
@@ -258,13 +258,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "12d8ce10a8af9db3d5f134b6aa5544e462fb0e0fb794a565b5365d91bb77f540",
-    "signature_hex": "12d8ce10a8af9db3d5f134b6aa5544e462fb0e0fb794a565b5365d91bb77f540",
+    "payload_sha256": "9e82878a51140fe987bfa345f7562d2a7b9155ba32365d133a4fe6e9ceae54af",
+    "signature_hex": "9e82878a51140fe987bfa345f7562d2a7b9155ba32365d133a4fe6e9ceae54af",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-statevector-oracle"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.5.5",
   "seed": 42,
   "shots": 128
@@ -274,7 +274,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.circuit_513_encoding::build_513_execution_envelope",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "ff808c8afaa1753f29083a30f89b287cd520f63eeecb3ae5b99ddf9dcec37edc",
+            "8d95c3ca8b38422a4abe19822e8d61029f8b9b4f548dd5326b6054b7b4fc80f3",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "qiskit_statevector_513_verifier",
@@ -292,13 +292,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "ff808c8afaa1753f29083a30f89b287cd520f63eeecb3ae5b99ddf9dcec37edc",
-    "signature_hex": "ff808c8afaa1753f29083a30f89b287cd520f63eeecb3ae5b99ddf9dcec37edc",
+    "payload_sha256": "8d95c3ca8b38422a4abe19822e8d61029f8b9b4f548dd5326b6054b7b4fc80f3",
+    "signature_hex": "8d95c3ca8b38422a4abe19822e8d61029f8b9b4f548dd5326b6054b7b4fc80f3",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-qec-513"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3",
   "seed": 42,
   "shots": 1
@@ -308,7 +308,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.estimator_s2_brydges_elben::estimate_s2_with_envelope",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "20479ac161ce5403c5a89806674553753be8f0f39ea7d9e599c2f1d75be69cfc",
+            "043b8bea6a8e823a1499e3bb4479daa901607cb660f19d9d974daf0c0608f477",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "aer_simulator",
@@ -328,13 +328,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "20479ac161ce5403c5a89806674553753be8f0f39ea7d9e599c2f1d75be69cfc",
-    "signature_hex": "20479ac161ce5403c5a89806674553753be8f0f39ea7d9e599c2f1d75be69cfc",
+    "payload_sha256": "043b8bea6a8e823a1499e3bb4479daa901607cb660f19d9d974daf0c0608f477",
+    "signature_hex": "043b8bea6a8e823a1499e3bb4479daa901607cb660f19d9d974daf0c0608f477",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-s2-estimator"
   },
   "provider": "qiskit_aer_simulator",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3;numpy==2.5.5",
   "seed": 42,
   "shots": 16
@@ -344,7 +344,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.emulator_s2_validation::run_emulator_s2_validation (local_aer_ideal)",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "3dc08e0f7fccf16de4fcccbdc5295b513b3b06bba0e52561ba64f654e8b1a174",
+            "f02a214ff3dbfa50df27b42a2696e6c6caa2adb5b712489883eb74ad82be1af6",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_513_s2_emulator",
@@ -364,13 +364,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "3dc08e0f7fccf16de4fcccbdc5295b513b3b06bba0e52561ba64f654e8b1a174",
-    "signature_hex": "3dc08e0f7fccf16de4fcccbdc5295b513b3b06bba0e52561ba64f654e8b1a174",
+    "payload_sha256": "f02a214ff3dbfa50df27b42a2696e6c6caa2adb5b712489883eb74ad82be1af6",
+    "signature_hex": "f02a214ff3dbfa50df27b42a2696e6c6caa2adb5b712489883eb74ad82be1af6",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-s2-emulator"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "arkhe-numpy-513-emulator==0.1.0;numpy==2.5.5",
   "seed": 42,
   "shots": 160
@@ -380,7 +380,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.emulator_s2_validation::run_emulator_s2_validation (local_aer_noisy)",
         expected_regime: QuantumExecutionRegime::LocalAerNoisy,
         expected_payload_sha256:
-            "c7e34f09328a5172e9ee085312be9dcb2a3397661b8d3cae4de170d2c81371b1",
+            "ebaab4fd30f89979d11cebe811d5e48048dfc245d29b27ad935b678e4852510f",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_513_s2_emulator",
@@ -400,13 +400,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "c7e34f09328a5172e9ee085312be9dcb2a3397661b8d3cae4de170d2c81371b1",
-    "signature_hex": "c7e34f09328a5172e9ee085312be9dcb2a3397661b8d3cae4de170d2c81371b1",
+    "payload_sha256": "ebaab4fd30f89979d11cebe811d5e48048dfc245d29b27ad935b678e4852510f",
+    "signature_hex": "ebaab4fd30f89979d11cebe811d5e48048dfc245d29b27ad935b678e4852510f",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-s2-emulator"
   },
   "provider": "qiskit_aer_simulator",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "arkhe-numpy-513-emulator==0.1.0;numpy==2.5.5",
   "seed": 42,
   "shots": 160
@@ -416,7 +416,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.variational_benchmarks::run_vqe_benchmark",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "1a3eddb6cd0d0874834c777a6cfca1d5aa688f210f44fdd593cd72b7869a312c",
+            "ce851764b8f63611d69168db3839235f663a819a6e9f5066d155e078741ae0fe",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_statevector_oracle",
@@ -435,13 +435,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "1a3eddb6cd0d0874834c777a6cfca1d5aa688f210f44fdd593cd72b7869a312c",
-    "signature_hex": "1a3eddb6cd0d0874834c777a6cfca1d5aa688f210f44fdd593cd72b7869a312c",
+    "payload_sha256": "ce851764b8f63611d69168db3839235f663a819a6e9f5066d155e078741ae0fe",
+    "signature_hex": "ce851764b8f63611d69168db3839235f663a819a6e9f5066d155e078741ae0fe",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-statevector-oracle"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.5.5",
   "seed": 42,
   "shots": 4096
@@ -451,7 +451,7 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
         module: "arkhe_quantum_validator.variational_benchmarks::run_qaoa_maxcut_benchmark",
         expected_regime: QuantumExecutionRegime::LocalAerIdeal,
         expected_payload_sha256:
-            "37c23e10a7a5d03dbac86ec1a76721535a8f25c7b03f7845860be6599c66dc1d",
+            "1f4faa09a41377c8ef0a1d97ab57e771d2fcb5021eb0dbf2b97901b9657e38d8",
         raw_json: r#"{
   "authority_eligible": false,
   "backend_name": "arkhe_numpy_statevector_oracle",
@@ -470,13 +470,13 @@ const PYTHON_GOLDEN_VECTORS: &[GoldenVector] = &[
   },
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "37c23e10a7a5d03dbac86ec1a76721535a8f25c7b03f7845860be6599c66dc1d",
-    "signature_hex": "37c23e10a7a5d03dbac86ec1a76721535a8f25c7b03f7845860be6599c66dc1d",
+    "payload_sha256": "1f4faa09a41377c8ef0a1d97ab57e771d2fcb5021eb0dbf2b97901b9657e38d8",
+    "signature_hex": "1f4faa09a41377c8ef0a1d97ab57e771d2fcb5021eb0dbf2b97901b9657e38d8",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-quantum-validator-statevector-oracle"
   },
   "provider": "qiskit_statevector_sampler",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "arkhe-numpy-statevector-oracle==0.1.0;numpy==2.5.5",
   "seed": 42,
   "shots": 4096
@@ -598,7 +598,7 @@ fn rejects_tampered_payload_sha256_duplicate_keys_and_regime_mismatches() {
         .expect_err("payload_sha256 divergente deve falhar fechado");
     assert!(matches!(
         err,
-        QuantumEnvelopeError::InvalidProvenanceSignature(_)
+        QuantumEnvelopeError::PayloadIntegrityMismatch { .. }
     ));
 
     // 2. Contrabando de chave duplicada em JSON.
@@ -651,4 +651,299 @@ fn enforces_independent_verification_barrier_on_real_python_envelope() {
     let accepted = require_independent_verification_for_authority(&envelope, Some(&receipt))
         .expect("recibo independente vinculado ao digest Python deve ser aceito");
     assert_eq!(accepted.verifier_id, receipt.verifier_id);
+}
+
+#[test]
+fn test_rejects_tampered_payload_without_resign() {
+    // Mutar payload.fidelity e injetar payload.fake_claim sem re-assinar deve falhar fechado.
+    let mut val: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[4].raw_json).expect("JSON válido");
+    let payload = val["payload"].as_object_mut().expect("objeto payload");
+    payload.insert("fidelity".to_string(), serde_json::json!(0.999999));
+    payload.insert("fake_claim".to_string(), serde_json::json!("forged_qpu"));
+
+    let err = parse_and_validate_quantum_envelope(val.to_string().as_bytes())
+        .expect_err("mutação de payload sem re-assinar deve ser rejeitada");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::PayloadIntegrityMismatch { .. }
+    ));
+}
+
+#[test]
+fn test_rejects_plasma_noise_in_ideal_regime() {
+    // Injetar plasma_noise=true em local_aer_ideal deve ser rejeitado fail-closed.
+    let mut with_plasma: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    with_plasma["payload"]
+        .as_object_mut()
+        .expect("objeto payload")
+        .insert("plasma_noise".to_string(), serde_json::Value::Bool(true));
+    let err = parse_and_validate_quantum_envelope(with_plasma.to_string().as_bytes())
+        .expect_err("plasma_noise=true em local_aer_ideal deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::PlasmaNoiseRegimeMismatch(_)
+    ));
+
+    // Injetar density_perturb=0.25 em local_aer_ideal também deve ser rejeitado fail-closed.
+    let mut with_density: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    with_density["payload"]
+        .as_object_mut()
+        .expect("objeto payload")
+        .insert("density_perturb".to_string(), serde_json::json!(0.25));
+    let err = parse_and_validate_quantum_envelope(with_density.to_string().as_bytes())
+        .expect_err("density_perturb > 0 em local_aer_ideal deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::PlasmaNoiseRegimeMismatch(_)
+    ));
+}
+
+#[test]
+fn test_rejects_tampered_historical_circuit_source_and_forbidden_patterns() {
+    let historical_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../python/packages/arkhe-quantum-validator/historical");
+    for name in [
+        "circuit_513_encoding.envelope.json",
+        "grover_6_011001.envelope.json",
+        "grover_6_011001_nisq_noisy_archive.envelope.json",
+    ] {
+        let raw = std::fs::read(historical_dir.join(name))
+            .unwrap_or_else(|e| panic!("falha ao ler {name}: {e}"));
+        let parsed = parse_and_validate_quantum_envelope(&raw)
+            .unwrap_or_else(|e| panic!("envelope histórico {name} v1.1.0 deve passar: {e}"));
+        assert_eq!(parsed.schema_version, QUANTUM_ENVELOPE_SCHEMA_VERSION);
+        assert!(!parsed.authority_eligible);
+    }
+
+    // Adulteração de payload.circuit_source em envelope histórico -> HistoricalCircuitHashMismatch.
+    let raw = std::fs::read_to_string(historical_dir.join("circuit_513_encoding.envelope.json"))
+        .expect("leitura do envelope histórico");
+    let mut tampered: serde_json::Value = serde_json::from_str(&raw).expect("JSON válido");
+    tampered["payload"]["circuit_source"] =
+        serde_json::Value::String("OPENQASM 2.0;\nqreg q[1];\nx q[0];\n".to_string());
+    let err = parse_and_validate_quantum_envelope(tampered.to_string().as_bytes())
+        .expect_err("adulteração de circuit_source em arquivo histórico deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::HistoricalCircuitHashMismatch(_)
+    ));
+
+    // Padrão proibido (puzzle 71) em envelope histórico re-selado -> HistoricalCircuitHashMismatch.
+    let mut with_forbidden: serde_json::Value = serde_json::from_str(&raw).expect("JSON válido");
+    with_forbidden["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert("note".to_string(), serde_json::json!("ref Puzzle 71"));
+    let err = parse_and_validate_quantum_envelope(with_forbidden.to_string().as_bytes())
+        .expect_err("padrão proibido em arquivo histórico deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::HistoricalCircuitHashMismatch(_)
+    ));
+}
+
+#[test]
+fn test_rejects_legacy_v1_0_0_envelope_fail_closed() {
+    let mut legacy: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    legacy
+        .as_object_mut()
+        .expect("objeto raiz")
+        .insert("schema_version".to_string(), serde_json::json!("1.0.0"));
+    let err = parse_and_validate_quantum_envelope(legacy.to_string().as_bytes())
+        .expect_err("schema_version 1.0.0 sem vínculo de payload deve ser rejeitada");
+    assert_eq!(
+        err,
+        QuantumEnvelopeError::UnsupportedSchemaVersion("1.0.0".to_string())
+    );
+}
+
+const PYTHON_513_TIMING_AND_CODESIGN_VECTOR: &str = r#"{
+  "authority_eligible": false,
+  "backend_name": "qiskit_statevector_513_verifier",
+  "calibration_timestamp": null,
+  "circuit_hash": "5faf5e3299eba97134a8c4df7c3809b34ca03843a5ddfbb4f372f74a0e5878c6",
+  "circuit_ir_format": "openqasm3",
+  "execution_regime": "local_aer_ideal",
+  "noise_model_applied": false,
+  "payload": {
+    "all_stabilizers_pass": true,
+    "code": "[[5,1,3]]",
+    "codesign_budget": {
+      "code_distance": 3,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 1,
+      "physical_qubits": 5
+    },
+    "gate_count": 32,
+    "logical_bit": 0,
+    "num_qubits": 5,
+    "timing_breakdown": {
+      "T_codificação": 0.0008,
+      "T_execução": 0.0045,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0012,
+      "T_pós-processamento": 0.0005,
+      "T_total": 0.007
+    }
+  },
+  "provenance_signature": {
+    "algorithm": "sha256-envelope-digest-v1",
+    "payload_sha256": "cd29a86b1c2cfc57eebbf81142c4b4261ec9ffe5bc806f02c0ad88d5a9bc2366",
+    "signature_hex": "cd29a86b1c2cfc57eebbf81142c4b4261ec9ffe5bc806f02c0ad88d5a9bc2366",
+    "signed_at": "2026-12-30T12:00:00Z",
+    "signer_id": "arkhe-quantum-validator-qec-513"
+  },
+  "provider": "qiskit_statevector_sampler",
+  "schema_version": "1.1.0",
+  "sdk_version": "qiskit==2.6.3",
+  "seed": 42,
+  "shots": 1
+}"#;
+
+#[test]
+fn python_rust_parity_accepts_timing_breakdown_and_codesign_budget() {
+    let env = parse_and_validate_quantum_envelope(PYTHON_513_TIMING_AND_CODESIGN_VECTOR.as_bytes())
+        .expect("envelope com timing_breakdown (QNT-08) e codesign_budget válidos deve passar");
+    assert_eq!(
+        compute_provenance_payload_sha256(&env),
+        "cd29a86b1c2cfc57eebbf81142c4b4261ec9ffe5bc806f02c0ad88d5a9bc2366"
+    );
+    assert!(!env.authority_eligible);
+}
+
+#[test]
+fn rejects_invalid_timing_breakdown_vectors_fail_closed() {
+    let base: serde_json::Value =
+        serde_json::from_str(PYTHON_513_TIMING_AND_CODESIGN_VECTOR).expect("JSON válido");
+
+    // 1. Parcela obrigatória ausente (T_mitigação)
+    let mut missing = base.clone();
+    missing["payload"]["timing_breakdown"]
+        .as_object_mut()
+        .expect("timing_breakdown")
+        .remove("T_mitigação");
+    let err = parse_and_validate_quantum_envelope(missing.to_string().as_bytes())
+        .expect_err("omissão de T_mitigação deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 2. Campo desconhecido em timing_breakdown
+    let mut extra = base.clone();
+    extra["payload"]["timing_breakdown"]
+        .as_object_mut()
+        .expect("timing_breakdown")
+        .insert("T_extra".to_string(), serde_json::json!(0.0));
+    let err = parse_and_validate_quantum_envelope(extra.to_string().as_bytes())
+        .expect_err("campo extra em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 3. Parcela negativa
+    let mut negative = base.clone();
+    negative["payload"]["timing_breakdown"]["T_execução"] = serde_json::json!(-0.001);
+    let err = parse_and_validate_quantum_envelope(negative.to_string().as_bytes())
+        .expect_err("parcela negativa em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 4. T_total divergente da soma das 5 parcelas
+    let mut mismatch = base.clone();
+    mismatch["payload"]["timing_breakdown"]["T_total"] = serde_json::json!(0.005);
+    let err = parse_and_validate_quantum_envelope(mismatch.to_string().as_bytes())
+        .expect_err("T_total divergente da soma das parcelas deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+}
+
+#[test]
+fn rejects_invalid_codesign_budget_vectors_fail_closed() {
+    let base: serde_json::Value =
+        serde_json::from_str(PYTHON_513_TIMING_AND_CODESIGN_VECTOR).expect("JSON válido");
+
+    // 1. Campo obrigatório ausente (code_distance)
+    let mut missing = base.clone();
+    missing["payload"]["codesign_budget"]
+        .as_object_mut()
+        .expect("codesign_budget")
+        .remove("code_distance");
+    let err = parse_and_validate_quantum_envelope(missing.to_string().as_bytes())
+        .expect_err("ausência de code_distance deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 2. physical_qubits < logical_qubits
+    let mut bad_qubits = base.clone();
+    bad_qubits["payload"]["codesign_budget"]["physical_qubits"] = serde_json::json!(1);
+    bad_qubits["payload"]["codesign_budget"]["logical_qubits"] = serde_json::json!(2);
+    let err = parse_and_validate_quantum_envelope(bad_qubits.to_string().as_bytes())
+        .expect_err("physical_qubits < logical_qubits deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 3. decoder_latency_budget_us > logical_cycle_budget_us
+    let mut bad_decoder = base.clone();
+    bad_decoder["payload"]["codesign_budget"]["decoder_latency_budget_us"] =
+        serde_json::json!(12.0);
+    let err = parse_and_validate_quantum_envelope(bad_decoder.to_string().as_bytes())
+        .expect_err("decoder_latency_budget_us > logical_cycle_budget_us deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 4. erasure_model='none' com erasure_conversion_fraction > 0
+    let mut bad_erasure_none = base.clone();
+    bad_erasure_none["payload"]["codesign_budget"]["erasure_conversion_fraction"] =
+        serde_json::json!(0.2);
+    let err = parse_and_validate_quantum_envelope(bad_erasure_none.to_string().as_bytes())
+        .expect_err("erasure_model='none' com fração > 0 deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 5. erasure_model != 'none' com erasure_conversion_fraction == 0
+    let mut bad_erasure_heralded = base.clone();
+    bad_erasure_heralded["payload"]["codesign_budget"]["erasure_model"] =
+        serde_json::json!("dual_rail_heralded");
+    bad_erasure_heralded["payload"]["codesign_budget"]["erasure_conversion_fraction"] =
+        serde_json::json!(0.0);
+    let err = parse_and_validate_quantum_envelope(bad_erasure_heralded.to_string().as_bytes())
+        .expect_err("erasure_model != 'none' com fração 0 deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 6. Campo desconhecido em codesign_budget
+    let mut extra = base.clone();
+    extra["payload"]["codesign_budget"]
+        .as_object_mut()
+        .expect("codesign_budget")
+        .insert("unexpected".to_string(), serde_json::json!(true));
+    let err = parse_and_validate_quantum_envelope(extra.to_string().as_bytes())
+        .expect_err("campo extra em codesign_budget deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
 }

@@ -91,8 +91,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 # ===========================================================================
 
 POLICY_VERSION = "ocrh-policy-v0.6.17"
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z", re.ASCII)
 
 AUTHORITY_SCOPE = "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM"
 ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_WITH_DISJOINT_LOCAL_WITNESS_NOT_REMOTE_BFT_OR_TPM"
@@ -193,11 +193,11 @@ def is_pos_int(v) -> bool:
 
 
 def is_hex64(v) -> bool:
-    return isinstance(v, str) and bool(HEX64_RE.match(v))
+    return isinstance(v, str) and bool(HEX64_RE.fullmatch(v))
 
 
 def validate_identifier(val: object, field_name: str = "id") -> str:
-    if not isinstance(val, str) or not SAFE_ID_RE.match(val):
+    if not isinstance(val, str) or not SAFE_ID_RE.fullmatch(val):
         raise IntegrityError(f"INVALID_IDENTIFIER ({field_name}={val!r})")
     return val
 
@@ -295,7 +295,7 @@ class AuthorityTrustStore:
         active: bool = True,
     ) -> None:
         validate_identifier(principal_id, "principal_id")
-        if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
+        if not isinstance(public_key_hex, str) or not HEX64_RE.fullmatch(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
         if not role_set or any(r not in VALID_ROLES for r in role_set):

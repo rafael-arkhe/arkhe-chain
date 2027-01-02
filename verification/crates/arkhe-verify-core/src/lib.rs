@@ -135,7 +135,23 @@ pub mod verification;
 #[cfg(feature = "full")]
 pub mod zkagent;
 
-/// Erro retornado pelo parser JSON estrito sem chaves duplicadas.
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier",
+    feature = "f02-verifier"
+))]
+pub use arkhe_strict_json as strict_json;
+
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier",
+    feature = "f02-verifier"
+))]
+pub use arkhe_strict_json::{StrictJsonError, DEFAULT_MAX_JSON_DEPTH};
+
+/// Erro retornado pelo parser JSON estrito sem chaves duplicadas (AACA-F0.1).
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",
@@ -144,6 +160,8 @@ pub mod zkagent;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StrictJsonParseError {
     DuplicateKey(String),
+    MaxDepthExceeded { max_depth: usize },
+    TrailingData(String),
     Syntax(String),
 }
 
@@ -156,6 +174,10 @@ impl std::fmt::Display for StrictJsonParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DuplicateKey(msg) | Self::Syntax(msg) => f.write_str(msg),
+            Self::MaxDepthExceeded { max_depth } => {
+                write!(f, "JSON nesting depth exceeds maximum of {max_depth}")
+            }
+            Self::TrailingData(msg) => write!(f, "trailing data after JSON value: {msg}"),
         }
     }
 }
@@ -167,8 +189,33 @@ impl std::fmt::Display for StrictJsonParseError {
 ))]
 impl std::error::Error for StrictJsonParseError {}
 
-/// Faz parsing estrito de bytes JSON em `serde_json::Value`, rejeitando
-/// qualquer objeto com chaves duplicadas em qualquer profundidade (V-01 / RFC 7515 §4).
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+fn map_strict_json_error(err: arkhe_strict_json::StrictJsonError) -> StrictJsonParseError {
+    match err {
+        arkhe_strict_json::StrictJsonError::DuplicateKey { key } => {
+            StrictJsonParseError::DuplicateKey(format!("duplicate JSON object key {key:?}"))
+        }
+        arkhe_strict_json::StrictJsonError::MaxDepthExceeded { max_depth } => {
+            StrictJsonParseError::MaxDepthExceeded { max_depth }
+        }
+        arkhe_strict_json::StrictJsonError::TrailingData(msg) => {
+            StrictJsonParseError::TrailingData(msg)
+        }
+        arkhe_strict_json::StrictJsonError::Syntax(msg)
+        | arkhe_strict_json::StrictJsonError::Deserialization(msg) => {
+            StrictJsonParseError::Syntax(msg)
+        }
+    }
+}
+
+/// Faz parsing estrito de bytes JSON em `serde_json::Value` usando
+/// [`DEFAULT_MAX_JSON_DEPTH`], rejeitando chaves duplicadas (incluindo colisões
+/// Unicode NFC), profundidade acima do limite e dados remanescentes
+/// (AACA-F0.1 / V-01 / RFC 7515 §4), delegando ao crate SSOT `arkhe-strict-json`.
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",
@@ -177,99 +224,24 @@ impl std::error::Error for StrictJsonParseError {}
 pub fn parse_json_value_no_duplicate_keys(
     bytes: &[u8],
 ) -> Result<serde_json::Value, StrictJsonParseError> {
-    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-    use std::fmt;
+    parse_json_value_no_duplicate_keys_with_depth(bytes, DEFAULT_MAX_JSON_DEPTH)
+}
 
-    const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
-
-    struct NoDuplicateKeysValue(serde_json::Value);
-
-    impl<'de> Deserialize<'de> for NoDuplicateKeysValue {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct StrictValueVisitor;
-
-            impl<'de> Visitor<'de> for StrictValueVisitor {
-                type Value = NoDuplicateKeysValue;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a valid JSON value without duplicate object keys")
-                }
-
-                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Bool(v)))
-                }
-
-                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Number(v.into())))
-                }
-
-                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Number(v.into())))
-                }
-
-                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                    serde_json::Number::from_f64(v)
-                        .map(|n| NoDuplicateKeysValue(serde_json::Value::Number(n)))
-                        .ok_or_else(|| E::custom("non-finite floating point number"))
-                }
-
-                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::String(
-                        v.to_owned(),
-                    )))
-                }
-
-                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::String(v)))
-                }
-
-                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Null))
-                }
-
-                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Null))
-                }
-
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut items = Vec::new();
-                    while let Some(item) = seq.next_element::<NoDuplicateKeysValue>()? {
-                        items.push(item.0);
-                    }
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Array(items)))
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = serde_json::Map::new();
-                    while let Some((key, value)) =
-                        map.next_entry::<String, NoDuplicateKeysValue>()?
-                    {
-                        if out.contains_key(&key) {
-                            return Err(de::Error::custom(format!(
-                                "{DUPLICATE_KEY_SENTINEL}duplicate JSON object key {key:?}"
-                            )));
-                        }
-                        out.insert(key, value.0);
-                    }
-                    Ok(NoDuplicateKeysValue(serde_json::Value::Object(out)))
-                }
-            }
-
-            deserializer.deserialize_any(StrictValueVisitor)
-        }
-    }
-
-    serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
-        .map(|wrapped| wrapped.0)
-        .map_err(|e| {
-            let msg = e.to_string();
-            if e.is_data() {
-                if let Some(stripped) = msg.strip_prefix(DUPLICATE_KEY_SENTINEL) {
-                    return StrictJsonParseError::DuplicateKey(stripped.to_owned());
-                }
-            }
-            StrictJsonParseError::Syntax(msg)
-        })
+/// Faz parsing estrito de bytes JSON em `serde_json::Value` com limite explícito
+/// de profundidade `max_depth`, rejeitando chaves duplicadas (incluindo colisões
+/// Unicode NFC) e tokens remanescentes (AACA-F0.1 / V-01 / RFC 7515 §4),
+/// delegando ao crate SSOT `arkhe-strict-json`.
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn parse_json_value_no_duplicate_keys_with_depth(
+    bytes: &[u8],
+    max_depth: usize,
+) -> Result<serde_json::Value, StrictJsonParseError> {
+    arkhe_strict_json::parse_json_value_no_duplicate_keys(bytes, max_depth)
+        .map_err(map_strict_json_error)
 }
 
 /// Wrapper `&str` para [`parse_json_value_no_duplicate_keys`].
@@ -294,8 +266,8 @@ pub fn parse_json_str_no_duplicate_keys(
 pub fn from_json_slice_strict<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, StrictJsonParseError> {
-    let value = parse_json_value_no_duplicate_keys(bytes)?;
-    serde_json::from_value(value).map_err(|e| StrictJsonParseError::Syntax(e.to_string()))
+    arkhe_strict_json::from_slice_strict(bytes, DEFAULT_MAX_JSON_DEPTH)
+        .map_err(map_strict_json_error)
 }
 
 /// Wrapper `&str` para [`from_json_slice_strict`].
@@ -308,6 +280,20 @@ pub fn from_json_str_strict<T: serde::de::DeserializeOwned>(
     s: &str,
 ) -> Result<T, StrictJsonParseError> {
     from_json_slice_strict(s.as_bytes())
+}
+
+/// Decodifica hexadecimal minúsculo estrito (`0-9`, `a-f`), rejeitando
+/// maiúsculas (`A-F`), prefixo `0x`, whitespace nas bordas ou interno e
+/// comprimento ímpar.
+#[cfg(feature = "full")]
+pub(crate) fn decode_strict_lower_hex(input: &str) -> Result<Vec<u8>, &'static str> {
+    if !input
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid strict lowercase hex");
+    }
+    hex::decode(input).map_err(|_| "invalid strict lowercase hex")
 }
 
 #[cfg(all(
@@ -367,5 +353,114 @@ mod strict_json_tests {
             .expect_err("campo desconhecido deve falhar fechado");
         assert!(matches!(err, StrictJsonParseError::Syntax(_)));
         assert!(err.to_string().contains("unknown field"));
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "full",
+        feature = "wasm-verifier",
+        feature = "kernel-verifier"
+    )
+))]
+mod tests {
+    use super::*;
+
+    fn nested_objects(depth: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..depth {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    }
+
+    fn nested_arrays(depth: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..depth {
+            s.push('[');
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push(']');
+        }
+        s
+    }
+
+    #[test]
+    fn strict_json_rejects_nfc_collision_and_depth_over_32() {
+        // Colisão Unicode NFC: "é" (U+00E9) vs "e\u{0301}" (U+0065 U+0301).
+        let nfc_collision = "{\"é\":1,\"e\u{0301}\":2}";
+        let err = parse_json_str_no_duplicate_keys(nfc_collision)
+            .expect_err("colisão Unicode NFC deve falhar fechado");
+        assert!(
+            matches!(err, StrictJsonParseError::DuplicateKey(_)),
+            "esperava DuplicateKey para colisão NFC, obtido: {err:?}"
+        );
+        assert!(err.to_string().contains("duplicate JSON object key"));
+
+        // Colisão NFC em objeto aninhado e escape Unicode.
+        let nested_nfc = "{\"outer\":{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}}";
+        let err = parse_json_value_no_duplicate_keys(nested_nfc.as_bytes())
+            .expect_err("colisão NFC aninhada deve falhar fechado");
+        assert!(matches!(err, StrictJsonParseError::DuplicateKey(_)));
+
+        let escaped_dup = br#"{"a":1,"\u0061":2}"#;
+        let err = parse_json_value_no_duplicate_keys(escaped_dup)
+            .expect_err("colisão por escape Unicode deve falhar fechado");
+        assert!(matches!(err, StrictJsonParseError::DuplicateKey(_)));
+
+        // Limite exato de profundidade DEFAULT_MAX_JSON_DEPTH = 32.
+        assert_eq!(DEFAULT_MAX_JSON_DEPTH, 32);
+        let obj_32 = nested_objects(DEFAULT_MAX_JSON_DEPTH);
+        assert!(
+            parse_json_str_no_duplicate_keys(&obj_32).is_ok(),
+            "profundidade exata 32 em objetos deve ser aceita"
+        );
+        let obj_33 = nested_objects(DEFAULT_MAX_JSON_DEPTH + 1);
+        let err = parse_json_str_no_duplicate_keys(&obj_33)
+            .expect_err("profundidade 33 em objetos deve falhar fechado");
+        assert_eq!(
+            err,
+            StrictJsonParseError::MaxDepthExceeded {
+                max_depth: DEFAULT_MAX_JSON_DEPTH
+            }
+        );
+
+        let arr_32 = nested_arrays(DEFAULT_MAX_JSON_DEPTH);
+        assert!(
+            parse_json_str_no_duplicate_keys(&arr_32).is_ok(),
+            "profundidade exata 32 em arrays deve ser aceita"
+        );
+        let arr_33 = nested_arrays(DEFAULT_MAX_JSON_DEPTH + 1);
+        let err = parse_json_str_no_duplicate_keys(&arr_33)
+            .expect_err("profundidade 33 em arrays deve falhar fechado");
+        assert_eq!(
+            err,
+            StrictJsonParseError::MaxDepthExceeded {
+                max_depth: DEFAULT_MAX_JSON_DEPTH
+            }
+        );
+
+        // Limite explícito via parse_json_value_no_duplicate_keys_with_depth.
+        let depth_two = br#"{"a":{"b":1}}"#;
+        assert!(parse_json_value_no_duplicate_keys_with_depth(depth_two, 2).is_ok());
+        let err = parse_json_value_no_duplicate_keys_with_depth(depth_two, 1)
+            .expect_err("profundidade acima do limite explícito deve falhar fechado");
+        assert_eq!(err, StrictJsonParseError::MaxDepthExceeded { max_depth: 1 });
+
+        // Dados remanescentes (trailing data) após o valor JSON raiz.
+        let trailing = br#"{"a":1}{"b":2}"#;
+        let err = parse_json_value_no_duplicate_keys(trailing)
+            .expect_err("tokens remanescentes devem falhar fechado");
+        assert!(
+            matches!(err, StrictJsonParseError::TrailingData(_)),
+            "esperava TrailingData, obtido: {err:?}"
+        );
+        assert!(err.to_string().contains("trailing data"));
     }
 }

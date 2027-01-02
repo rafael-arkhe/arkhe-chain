@@ -5,8 +5,38 @@
     "repository": "rafael-arkhe/arkhe-os",
     "crate": "arkhe-fpv-gate",
     "source_file": "crates/arkhe-fpv-gate/src/betaflight_elrs.rs",
-    "pinned_commit": "3bd17674b19bca559a95190f75d56c90d8dc3d7a"
+    "pinned_commit": "cd805df053dc9a5b1576838542b06705cb620407"
   },
+  "canonical_rule_ids": [
+    "BF_AUX_ANGLE_MODE",
+    "BF_AUX_ARM_ALWAYS_ARMED",
+    "BF_AUX_ARM_AUX1",
+    "BF_AUX_ARM_INVERTED_LOGIC",
+    "BF_AUX_ARM_MULTIPLE_SLOTS",
+    "BF_CHANNEL_MAP",
+    "BF_DSHOT_BIDIR",
+    "BF_FAILSAFE_PROCEDURE",
+    "BF_FEATURE_RX_SERIAL",
+    "BF_MOTOR_PWM_PROTOCOL",
+    "BF_PROPS_OFF_FAILSAFE_TEST",
+    "BF_SERIALRX_PROVIDER",
+    "BF_SERIAL_RX_UART",
+    "BF_VBAT_CELL_LIMITS",
+    "CROSS_CHANNEL_MAP_CONSISTENCY",
+    "ELRS_AUX1_ALL_PACKETS",
+    "ELRS_BINDING_PHRASE",
+    "ELRS_BINDING_PHRASE_NO_PLAINTEXT",
+    "ELRS_CHANNEL_ORDER",
+    "ELRS_INTERNAL_RF",
+    "ELRS_MAJOR_VERSION_MATCH",
+    "ELRS_PACKET_RATE_HZ"
+  ],
+  "canonical_error_codes": [
+    "BF_PARSE_ERROR",
+    "ELRS_DUPLICATE_KEY",
+    "ELRS_STRICT_PARSE_ERROR",
+    "IO_ERROR"
+  ],
   "policy": {
     "min_elrs_major_version": 3,
     "aux_conflict_resolution": "last_write_wins_by_slot_index",
@@ -124,6 +154,102 @@
       "append_lines": ["# perfil-e\u0301-nfd"],
       "expected": "parse_error",
       "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_aux_arm_inverted_dir1",
+      "description": "Inversão Betaflight (dir=1) na diretiva aux de ARM deve falhar fechado em ambos os repositórios.",
+      "append_lines": ["aux 0 0 0 1700 2100 1 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_INVERTED_LOGIC"
+    },
+    {
+      "id": "bf_bypass_aux_arm_always_armed_900_2100",
+      "description": "Faixa ARM always-armed 900..2100 cobrindo [1000, 2000] deve falhar fechado inclusive em perfil FC isolado.",
+      "append_lines": ["aux 0 0 0 900 2100 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_always_armed_1000_2000",
+      "description": "Faixa ARM always-armed exata 1000..2000 cobrindo [1000, 2000] deve falhar fechado inclusive em perfil FC isolado.",
+      "append_lines": ["aux 0 0 0 1000 2000 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_no_margin_900_1999",
+      "description": "Faixa ARM 900..1999 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 900 1999 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_no_margin_1001_2100",
+      "description": "Faixa ARM 1001..2100 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 1001 2100 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_no_margin_1100_1800",
+      "description": "Faixa ARM 1100..1800 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 1100 1800 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_missing_disarmed_margin_1100_1900",
+      "description": "Faixa ARM 1100..1900 sem margem desarmada obrigatória (start >= 1300 ou end <= 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 1100 1900 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_multiple_slots_same_aux1",
+      "description": "Múltiplos slots ativos de ARM (slot 0 e slot 3 em AUX1) devem falhar fechado.",
+      "append_lines": ["aux 3 0 0 1300 1600 0 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_MULTIPLE_SLOTS"
+    },
+    {
+      "id": "bf_bypass_aux_arm_secondary_channel_aux2",
+      "description": "Slot secundário de ARM em AUX2 coexistindo com AUX1 deve falhar fechado.",
+      "append_lines": ["aux 3 0 1 1700 2100 0 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_MULTIPLE_SLOTS"
+    },
+    {
+      "id": "bf_bypass_vbat_min_cell_voltage_too_low",
+      "description": "vbat_min_cell_voltage abaixo de 3.0 V/célula (280 -> 2.80 V) deve falhar fechado.",
+      "append_lines": ["set vbat_min_cell_voltage = 280"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_vbat_warning_cell_voltage_too_low",
+      "description": "vbat_warning_cell_voltage abaixo de 3.3 V/célula (310 -> 3.10 V) deve falhar fechado.",
+      "append_lines": ["set vbat_warning_cell_voltage = 310"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.warning_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_vbat_warning_below_min",
+      "description": "vbat_warning_cell_voltage menor que vbat_min_cell_voltage (330 < 370) deve falhar fechado.",
+      "append_lines": [
+        "set vbat_min_cell_voltage = 370",
+        "set vbat_warning_cell_voltage = 330"
+      ],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.warning_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
     }
   ],
   "radio_profile_vectors": [

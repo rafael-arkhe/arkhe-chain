@@ -133,14 +133,7 @@ impl BaselineCalibrationConfig {
                 "salience_bps deve estar em 0..=10_000".into(),
             ));
         }
-        if !self.criteria.max_p_value.is_finite()
-            || self.criteria.max_p_value <= 0.0
-            || self.criteria.max_p_value >= 1.0
-        {
-            return Err(BaselineCalibrationError::InvalidConfig(
-                "criteria.max_p_value deve estar no intervalo aberto (0.0, 1.0)".into(),
-            ));
-        }
+        self.criteria.validate()?;
         Ok(())
     }
 
@@ -275,14 +268,7 @@ impl NoiseThresholdBaselineReport {
                 required,
             });
         }
-        if !criteria.max_p_value.is_finite()
-            || criteria.max_p_value <= 0.0
-            || criteria.max_p_value >= 1.0
-        {
-            return Err(BaselineCalibrationError::InvalidConfig(
-                "criteria.max_p_value deve estar em (0.0, 1.0)".into(),
-            ));
-        }
+        criteria.validate()?;
 
         let coupled = compute_regime_stats(coupled_samples, "acoplado")?;
         let lesioned = compute_regime_stats(lesioned_samples, "lesionado")?;
@@ -400,6 +386,16 @@ pub struct FalsificationCriteria {
     /// Exige margem estritamente positiva sem sobreposição entre os regimes
     /// (`coupled.max < derived_threshold < lesioned.min`).
     pub require_non_overlapping_margin: bool,
+}
+
+impl FalsificationCriteria {
+    /// Valida em modo fail-closed os limiares `f64` dos critérios de
+    /// falsificação pré-registrados.
+    pub fn validate(&self) -> Result<(), BaselineCalibrationError> {
+        crate::validate_p_value_threshold(self.max_p_value, "criteria.max_p_value")
+            .map_err(BaselineCalibrationError::InvalidConfig)?;
+        Ok(())
+    }
 }
 
 impl Default for FalsificationCriteria {

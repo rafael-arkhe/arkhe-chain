@@ -1,7 +1,13 @@
-//! Offline Ed25519 entitlement tokens for paid Arkhe kits. An issuer exchanges
-//! a checkout-provider license key for a signed token; verification needs no
-//! network. A token proves issuance by a trusted key, not payment or identity.
-use arkhe_core::Digest32;
+//! Tokens offline de entitlement cripto-ágeis (`ML-DSA-65`, `Ed25519+ML-DSA-65` e
+//! `Ed25519` legado pré-2028) para kits Arkhe. A verificação não requer rede.
+use arkhe_core::{
+    pqc_auth::{
+        sign_hybrid_ed25519_ml_dsa_65, sign_ml_dsa_65 as pqc_sign_ml_dsa_65,
+        verify_hybrid_ed25519_ml_dsa_65, verify_ml_dsa_65, PqcAuthProfile, TokenAlg,
+        FIPS204_CTX_AUTH_ENTITLEMENT_V1, MLDSA65_PK_LEN, MLDSA65_SK_LEN,
+    },
+    Digest32,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +29,8 @@ pub struct Entitlement {
     pub instance_id: String,
     pub issued_at: u64,
     pub expires_at: Option<u64>,
-    /// Hex Ed25519 public key of the issuer.
+    /// Identificador hexadecimal de 32 bytes da chave do emissor (chave pública Ed25519
+    /// para perfis Ed25519/híbrido ou digest BLAKE3 da chave pública ML-DSA-65).
     pub key_id: String,
 }
 
@@ -33,6 +40,34 @@ pub struct Entitlement {
 pub struct Token {
     pub payload: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<TokenAlg>,
+}
+
+/// Chave confiável de emissor de entitlement para verificação cripto-ágil.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrustedEntitlementKey {
+    Ed25519([u8; 32]),
+    MlDsa65(Vec<u8>),
+    HybridEd25519MlDsa65 {
+        ed25519: [u8; 32],
+        ml_dsa_65: Vec<u8>,
+    },
+}
+
+impl TrustedEntitlementKey {
+    /// Calcula o `key_id` hexadecimal canônico (64 chars) vinculado à chave pública.
+    pub fn key_id_hex(&self) -> String {
+        match self {
+            Self::Ed25519(pk) | Self::HybridEd25519MlDsa65 { ed25519: pk, .. } => hex::encode(pk),
+            Self::MlDsa65(pk) => ml_dsa_65_key_id_hex(pk),
+        }
+    }
+}
+
+/// Calcula o `key_id` hexadecimal canônico (64 chars) de uma chave pública ML-DSA-65.
+pub fn ml_dsa_65_key_id_hex(pk_bytes: &[u8]) -> String {
+    hex::encode(Digest32::blake3(b"AKG:ENTITLEMENT-PK:MLDSA65:v1\0", pk_bytes).0)
 }
 
 pub fn digest(payload: &[u8]) -> Digest32 {
@@ -51,7 +86,7 @@ pub fn well_formed(e: &Entitlement) -> bool {
         && e.key_id.len() == 64
 }
 
-/// Verifies `raw` against `trusted` issuer keys at unix time `now`.
+/// Verifies `raw` against `trusted` Ed25519 issuer keys at unix time `now` (modo transicional pré-2028).
 /// Test-mode tokens are accepted only when `allow_test` is set.
 pub fn verify(
     raw: &[u8],
@@ -59,30 +94,108 @@ pub fn verify(
     now: u64,
     allow_test: bool,
 ) -> Result<Entitlement, &'static str> {
+    let keys: Vec<TrustedEntitlementKey> = trusted
+        .iter()
+        .copied()
+        .map(TrustedEntitlementKey::Ed25519)
+        .collect();
+    verify_with_profile(raw, &keys, &PqcAuthProfile::transitional(), now, allow_test)
+}
+
+/// Verifica `raw` contra chaves confiáveis cripto-ágeis sob [`PqcAuthProfile`] em modo fail-closed.
+pub fn verify_with_profile(
+    raw: &[u8],
+    trusted: &[TrustedEntitlementKey],
+    profile: &PqcAuthProfile,
+    now: u64,
+    allow_test: bool,
+) -> Result<Entitlement, &'static str> {
     if raw.len() > MAX_TOKEN {
         return Err("entitlement token exceeds size limit");
     }
-    let token: Token = serde_json::from_slice(raw).map_err(|_| "malformed entitlement token")?;
+    let token: Token =
+        crate::from_json_slice_strict(raw).map_err(|_| "malformed entitlement token")?;
     let e: Entitlement =
-        serde_json::from_str(&token.payload).map_err(|_| "malformed entitlement payload")?;
+        crate::from_json_str_strict(&token.payload).map_err(|_| "malformed entitlement payload")?;
     if !well_formed(&e) {
         return Err("entitlement payload violates profile");
     }
-    let key: [u8; 32] = hex::decode(&e.key_id)
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .ok_or("invalid entitlement key id")?;
-    if !trusted.contains(&key) {
-        return Err("entitlement issuer is not trusted");
+    let alg = token.alg.unwrap_or(TokenAlg::ED25519_LEGACY_PRE_2028);
+    let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+    profile
+        .enforce_algorithm(alg, None, now_i64)
+        .map_err(|_| "entitlement algorithm rejected by pqc_strict policy")?;
+
+    let sig_bytes = crate::decode_strict_lower_hex(&token.signature)
+        .map_err(|_| "invalid entitlement signature encoding")?;
+    let msg = digest(token.payload.as_bytes()).0;
+
+    match alg {
+        TokenAlg::ED25519_LEGACY_PRE_2028 => {
+            let key: [u8; 32] = crate::decode_strict_lower_hex(&e.key_id)
+                .ok()
+                .and_then(|k| k.try_into().ok())
+                .ok_or("invalid entitlement key id")?;
+            let matched = trusted.iter().any(|k| match k {
+                TrustedEntitlementKey::Ed25519(pk)
+                | TrustedEntitlementKey::HybridEd25519MlDsa65 { ed25519: pk, .. } => *pk == key,
+                TrustedEntitlementKey::MlDsa65(_) => false,
+            });
+            if !matched {
+                return Err("entitlement issuer is not trusted");
+            }
+            let sig = Signature::from_slice(&sig_bytes)
+                .map_err(|_| "invalid entitlement signature encoding")?;
+            VerifyingKey::from_bytes(&key)
+                .map_err(|_| "invalid entitlement issuer key")?
+                .verify_strict(&msg, &sig)
+                .map_err(|_| "entitlement signature rejected")?;
+        }
+        TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+            let matched = trusted.iter().find_map(|k| match k {
+                TrustedEntitlementKey::HybridEd25519MlDsa65 { ed25519, ml_dsa_65 }
+                    if hex::encode(ed25519) == e.key_id =>
+                {
+                    Some((ed25519, ml_dsa_65.as_slice()))
+                }
+                _ => None,
+            });
+            let Some((ed_pk, pqc_pk)) = matched else {
+                return Err("entitlement issuer is not trusted");
+            };
+            if pqc_pk.len() != MLDSA65_PK_LEN {
+                return Err("invalid entitlement issuer key");
+            }
+            verify_hybrid_ed25519_ml_dsa_65(
+                ed_pk,
+                pqc_pk,
+                &msg,
+                &sig_bytes,
+                FIPS204_CTX_AUTH_ENTITLEMENT_V1,
+            )
+            .map_err(|_| "entitlement signature rejected")?;
+        }
+        TokenAlg::ML_DSA_65 => {
+            let matched = trusted.iter().find_map(|k| match k {
+                TrustedEntitlementKey::MlDsa65(pk) if ml_dsa_65_key_id_hex(pk) == e.key_id => {
+                    Some(pk.as_slice())
+                }
+                _ => None,
+            });
+            let Some(pqc_pk) = matched else {
+                return Err("entitlement issuer is not trusted");
+            };
+            if pqc_pk.len() != MLDSA65_PK_LEN {
+                return Err("invalid entitlement issuer key");
+            }
+            verify_ml_dsa_65(pqc_pk, &msg, &sig_bytes, FIPS204_CTX_AUTH_ENTITLEMENT_V1)
+                .map_err(|_| "entitlement signature rejected")?;
+        }
+        TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL => {
+            return Err("entitlement algorithm rejected by pqc_strict policy");
+        }
     }
-    let sig = hex::decode(&token.signature)
-        .ok()
-        .and_then(|s| Signature::from_slice(&s).ok())
-        .ok_or("invalid entitlement signature encoding")?;
-    VerifyingKey::from_bytes(&key)
-        .map_err(|_| "invalid entitlement issuer key")?
-        .verify_strict(&digest(token.payload.as_bytes()).0, &sig)
-        .map_err(|_| "entitlement signature rejected")?;
+
     if e.mode == "test" && !allow_test {
         return Err("test-mode entitlement not accepted by this build");
     }
@@ -95,7 +208,7 @@ pub fn verify(
     Ok(e)
 }
 
-/// Issuer side: serializes and signs `e`. Rejects payloads verification would reject.
+/// Issuer side: serializes and signs `e` with Ed25519 (legado pré-2028).
 pub fn sign(e: &Entitlement, key: &ed25519_dalek::SigningKey) -> Result<Token, &'static str> {
     if !well_formed(e) || e.key_id != hex::encode(key.verifying_key().to_bytes()) {
         return Err("entitlement payload violates profile");
@@ -103,5 +216,63 @@ pub fn sign(e: &Entitlement, key: &ed25519_dalek::SigningKey) -> Result<Token, &
     let payload = serde_json::to_string(e).map_err(|_| "entitlement serialization failed")?;
     use ed25519_dalek::Signer as _;
     let signature = hex::encode(key.sign(&digest(payload.as_bytes()).0).to_bytes());
-    Ok(Token { payload, signature })
+    Ok(Token {
+        payload,
+        signature,
+        alg: None,
+    })
+}
+
+/// Emite um token de entitlement assinado no perfil híbrido `Ed25519+ML-DSA-65`.
+pub fn sign_hybrid(
+    e: &Entitlement,
+    ed25519_key: &ed25519_dalek::SigningKey,
+    mldsa65_sk: &[u8],
+) -> Result<Token, &'static str> {
+    if !well_formed(e)
+        || e.key_id != hex::encode(ed25519_key.verifying_key().to_bytes())
+        || mldsa65_sk.len() != MLDSA65_SK_LEN
+    {
+        return Err("entitlement payload violates profile");
+    }
+    let payload = serde_json::to_string(e).map_err(|_| "entitlement serialization failed")?;
+    let sig = sign_hybrid_ed25519_ml_dsa_65(
+        &ed25519_key.to_bytes(),
+        mldsa65_sk,
+        &digest(payload.as_bytes()).0,
+        FIPS204_CTX_AUTH_ENTITLEMENT_V1,
+    )
+    .map_err(|_| "entitlement signing failed")?;
+    Ok(Token {
+        payload,
+        signature: hex::encode(sig),
+        alg: Some(TokenAlg::HYBRID_ED25519_ML_DSA_65),
+    })
+}
+
+/// Emite um token de entitlement assinado em `ML-DSA-65` puro (FIPS 204).
+pub fn sign_ml_dsa_65(
+    e: &Entitlement,
+    mldsa65_pk: &[u8],
+    mldsa65_sk: &[u8],
+) -> Result<Token, &'static str> {
+    if !well_formed(e)
+        || mldsa65_pk.len() != MLDSA65_PK_LEN
+        || mldsa65_sk.len() != MLDSA65_SK_LEN
+        || e.key_id != ml_dsa_65_key_id_hex(mldsa65_pk)
+    {
+        return Err("entitlement payload violates profile");
+    }
+    let payload = serde_json::to_string(e).map_err(|_| "entitlement serialization failed")?;
+    let sig = pqc_sign_ml_dsa_65(
+        mldsa65_sk,
+        &digest(payload.as_bytes()).0,
+        FIPS204_CTX_AUTH_ENTITLEMENT_V1,
+    )
+    .map_err(|_| "entitlement signing failed")?;
+    Ok(Token {
+        payload,
+        signature: hex::encode(sig),
+        alg: Some(TokenAlg::ML_DSA_65),
+    })
 }

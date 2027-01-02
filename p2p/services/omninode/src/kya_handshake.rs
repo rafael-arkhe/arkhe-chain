@@ -19,6 +19,11 @@ use libp2p_identity::PeerId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::pqc_transport::{
+    HybridIdentityProof, HybridKemCiphertextBundle, HybridKemHandshake, HybridKemKeyPair,
+    PqcTransportPolicy, ENV_OMNINODE_PQC_STRICT, HYBRID_IDENTITY_ML_DSA_CONTEXT,
+};
+
 const SAFE_UNIX_TIMESTAMP: u64 = 9_007_199_254_740_991;
 const MAX_MANDATE_TTL_SECS: u64 = 86_400;
 
@@ -151,6 +156,12 @@ pub enum PeerHandshakeError {
         expired_at: u64,
         now: u64,
     },
+    #[error(
+        "downgrade clássico rejeitado no handshake KYA sob pqc_strict (fail-closed): {reason}"
+    )]
+    PqcDowngradeRejected { reason: String },
+    #[error("falha criptográfica no handshake PQC híbrido (fail-closed): {reason}")]
+    InvalidPqcHandshake { reason: String },
 }
 
 /// Mandato KYA acompanhado de sua assinatura Ed25519 pelo `principal_did`.
@@ -214,6 +225,28 @@ pub struct VerifiedPeerAdmission {
     pub expires_at_unix_secs: u64,
 }
 
+/// Envelope de credenciais KYA estendido com KEM híbrido (`X25519 + ML-KEM-1024`)
+/// e prova de identidade híbrida (`Ed25519 + ML-DSA-65`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridPeerHandshakeCredentials {
+    pub credentials: PeerHandshakeCredentials,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_exchange: Option<HybridKemCiphertextBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_proof: Option<HybridIdentityProof>,
+}
+
+/// Comprovante de admissão KYA híbrido com metadados auditáveis da negociação PQC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedHybridPeerAdmission {
+    pub admission: VerifiedPeerAdmission,
+    pub pqc_hybrid_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key_digest_hex: Option<String>,
+}
+
 /// Política externa e independente do verificador de handshake KYA/BSL.
 ///
 /// Nunca deve ser populada a partir das credenciais apresentadas pelo peer.
@@ -227,6 +260,7 @@ pub struct KyaHandshakePolicy {
     pub max_status_age_seconds: u32,
     pub max_handshake_age_seconds: u64,
     pub require_suspension_check: bool,
+    pub pqc_policy: PqcTransportPolicy,
 }
 
 impl KyaHandshakePolicy {
@@ -244,7 +278,15 @@ impl KyaHandshakePolicy {
             max_status_age_seconds: DEFAULT_MAX_STATUS_AGE_SECS,
             max_handshake_age_seconds: DEFAULT_MAX_HANDSHAKE_AGE_SECS,
             require_suspension_check: false,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         }
+    }
+
+    /// Define a política PQC híbrida (`HybridPreferred` ou `PqcStrict`) aplicada ao handshake KYA.
+    #[must_use]
+    pub fn with_pqc_policy(mut self, pqc_policy: PqcTransportPolicy) -> Self {
+        self.pqc_policy = pqc_policy;
+        self
     }
 
     /// Carrega e valida fail-closed a política de handshake KYA/BSL a partir das variáveis
@@ -367,6 +409,12 @@ impl KyaHandshakePolicy {
 
         let require_suspension_check =
             parse_optional_bool_var(ENV_KYA_REQUIRE_SUSPENSION_CHECK, lookup)?.unwrap_or(false);
+        let pqc_strict = parse_optional_bool_var(ENV_OMNINODE_PQC_STRICT, lookup)?.unwrap_or(false);
+        let pqc_policy = if pqc_strict {
+            PqcTransportPolicy::pqc_strict()
+        } else {
+            PqcTransportPolicy::hybrid_preferred()
+        };
 
         Ok(Self {
             trusted_principals,
@@ -377,6 +425,7 @@ impl KyaHandshakePolicy {
             max_status_age_seconds,
             max_handshake_age_seconds,
             require_suspension_check,
+            pqc_policy,
         })
     }
 }
@@ -956,14 +1005,12 @@ impl KyaStatusAdmissionVerifier {
 
         Ok(observation)
     }
-}
 
-impl PeerAdmissionVerifier for KyaStatusAdmissionVerifier {
-    fn verify_peer_handshake(
+    fn verify_classical_kya_core(
         &self,
         peer_id: &PeerId,
         credentials: &PeerHandshakeCredentials,
-    ) -> Result<VerifiedPeerAdmission, PeerHandshakeError> {
+    ) -> Result<(VerifiedPeerAdmission, [u8; 32], Vec<u8>), PeerHandshakeError> {
         let now = (self.clock)();
         if now > SAFE_UNIX_TIMESTAMP {
             return Err(PeerHandshakeError::InvalidHandshakeTimestamp {
@@ -1129,7 +1176,7 @@ impl PeerAdmissionVerifier for KyaStatusAdmissionVerifier {
             return Err(PeerHandshakeError::MissingStatusList);
         }
 
-        Ok(VerifiedPeerAdmission {
+        let admission = VerifiedPeerAdmission {
             peer_id: peer_id.to_string(),
             agent_did: credentials.agent_did.clone(),
             root_principal_did: root_principal_did.to_string(),
@@ -1138,7 +1185,96 @@ impl PeerAdmissionVerifier for KyaStatusAdmissionVerifier {
             status_list_credential: revocation_obs.status_list_credential,
             admitted_at_unix_secs: now,
             expires_at_unix_secs: effective_expires_at,
+        };
+        Ok((admission, agent_pubkey, hs_payload))
+    }
+
+    /// Verifica o handshake P0 KYA/BSL estendido com encapsulamento híbrido
+    /// `X25519 + ML-KEM-1024` e prova de identidade híbrida `Ed25519 + ML-DSA-65`.
+    ///
+    /// Sob `pqc_strict`, qualquer ausência de KEM híbrido ou prova híbrida é rejeitada
+    /// *fail-closed* com [`PeerHandshakeError::PqcDowngradeRejected`].
+    pub fn verify_hybrid_peer_handshake(
+        &self,
+        peer_id: &PeerId,
+        hybrid: &HybridPeerHandshakeCredentials,
+        responder_kem_keypair: Option<&HybridKemKeyPair>,
+    ) -> Result<VerifiedHybridPeerAdmission, PeerHandshakeError> {
+        let require_kem =
+            self.policy.pqc_policy.is_pqc_strict() || self.policy.pqc_policy.require_kya_hybrid_kem;
+        let require_proof = self.policy.pqc_policy.is_pqc_strict()
+            || self.policy.pqc_policy.require_hybrid_identity_proof;
+
+        if require_proof && hybrid.identity_proof.is_none() {
+            return Err(PeerHandshakeError::PqcDowngradeRejected {
+                reason: "prova de identidade híbrida Ed25519+ML-DSA-65 ausente sob pqc_strict"
+                    .to_string(),
+            });
+        }
+        if require_kem && hybrid.kem_exchange.is_none() {
+            return Err(PeerHandshakeError::PqcDowngradeRejected {
+                reason: "encapsulamento KEM híbrido X25519+ML-KEM-1024 ausente sob pqc_strict"
+                    .to_string(),
+            });
+        }
+
+        let (admission, agent_pubkey, hs_payload) =
+            self.verify_classical_kya_core(peer_id, &hybrid.credentials)?;
+
+        let mut proof_verified = false;
+        if let Some(proof) = &hybrid.identity_proof {
+            proof
+                .verify(
+                    &hs_payload,
+                    HYBRID_IDENTITY_ML_DSA_CONTEXT,
+                    Some(&agent_pubkey),
+                )
+                .map_err(|err| PeerHandshakeError::InvalidPqcHandshake {
+                    reason: err.to_string(),
+                })?;
+            proof_verified = true;
+        }
+
+        let mut session_key_digest_hex = None;
+        if let Some(kem_bundle) = &hybrid.kem_exchange {
+            let kem_kp =
+                responder_kem_keypair.ok_or_else(|| PeerHandshakeError::InvalidPqcHandshake {
+                    reason: "par de chaves KEM híbrido do servidor não configurado (fail-closed)"
+                        .to_string(),
+                })?;
+            let shared = HybridKemHandshake::decapsulate(kem_kp, kem_bundle, &hs_payload).map_err(
+                |err| PeerHandshakeError::InvalidPqcHandshake {
+                    reason: err.to_string(),
+                },
+            )?;
+            session_key_digest_hex = Some(shared.session_key_digest_hex());
+        }
+
+        let pqc_hybrid_verified = proof_verified && session_key_digest_hex.is_some();
+        Ok(VerifiedHybridPeerAdmission {
+            admission,
+            pqc_hybrid_verified,
+            session_key_digest_hex,
         })
+    }
+}
+
+impl PeerAdmissionVerifier for KyaStatusAdmissionVerifier {
+    fn verify_peer_handshake(
+        &self,
+        peer_id: &PeerId,
+        credentials: &PeerHandshakeCredentials,
+    ) -> Result<VerifiedPeerAdmission, PeerHandshakeError> {
+        if self.policy.pqc_policy.is_pqc_strict()
+            || self.policy.pqc_policy.require_kya_hybrid_kem
+            || self.policy.pqc_policy.require_hybrid_identity_proof
+        {
+            return Err(PeerHandshakeError::PqcDowngradeRejected {
+                reason: "handshake KYA clássico sem X25519+ML-KEM-1024 e Ed25519+ML-DSA-65 rejeitado sob pqc_strict".to_string(),
+            });
+        }
+        let (admission, _, _) = self.verify_classical_kya_core(peer_id, credentials)?;
+        Ok(admission)
     }
 
     fn current_unix_secs(&self) -> u64 {

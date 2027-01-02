@@ -50,12 +50,18 @@ ALLOWED_KOTLIN_MOBILE_PATHS = frozenset(
         "p2p/mobile/app/src/main/java/space/arkhe/mobile/wer/MobileWerManager.kt",
     }
 )
+ALLOWED_KOTLIN_GRADLE_SCRIPT_PATHS = frozenset(
+    {
+        "p2p/mobile/app/build.gradle.kts",
+    }
+)
 EXCLUDED_LANGUAGE_EXTENSIONS: dict[str, str] = {
     ".jl": "Julia",
     ".r": "R",
     ".rmd": "R",
     ".java": "Java",
     ".kt": "Kotlin",
+    ".kts": "Kotlin",
     ".hs": "Haskell",
     ".lhs": "Haskell",
     ".erl": "Erlang",
@@ -68,7 +74,10 @@ EXCLUDED_LANGUAGE_EXTENSIONS: dict[str, str] = {
     ".sc": "Scala",
 }
 EXCLUDED_LANGUAGE_ADR_ALLOWLISTS: dict[str, tuple[str, frozenset[str]]] = {
-    "Kotlin": (ADR_KOTLIN_EXCEPTION_REL, ALLOWED_KOTLIN_MOBILE_PATHS),
+    "Kotlin": (
+        ADR_KOTLIN_EXCEPTION_REL,
+        ALLOWED_KOTLIN_MOBILE_PATHS | ALLOWED_KOTLIN_GRADLE_SCRIPT_PATHS,
+    ),
 }
 LANG_INVENTORY_SKIP_DIRS = frozenset(
     {

@@ -10,9 +10,10 @@
 //!   preservando integralmente todas as linhas de `revoked_grants`.
 
 use crate::protocol::{
-    AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
-    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, ValidatedWardenOrder, WardenError,
-    WardenHaltState, WardenOrderKind,
+    AuthorityRole, CheckGrantRequest, CogSubversionAttempt, CogSubversionKind,
+    CogSubversionTransition, GrantCheckDecision, GrantDenyReason, KillHookOutcome, OutcomeOrigin,
+    OutcomeReportRecord, QuarantinedPrincipalRecord, RevokedGrantRecord, ValidatedWardenOrder,
+    WardenError, WardenHaltState, WardenOrderKind,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::File;
@@ -113,6 +114,7 @@ impl SqliteWardenStore {
              CREATE TABLE IF NOT EXISTS warden_halt_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  halted INTEGER NOT NULL CHECK (halted IN (0, 1)),
+                 freeze_gate_active INTEGER NOT NULL DEFAULT 0 CHECK (freeze_gate_active IN (0, 1)),
                  epoch INTEGER NOT NULL CHECK (epoch >= 0),
                  reason TEXT NOT NULL,
                  updated_by TEXT NOT NULL,
@@ -122,6 +124,34 @@ impl SqliteWardenStore {
                      OR last_reset_authority_role IN ('SAFETY_OFFICER', 'CUSTODIAN_QUORUM')
                  )
              );
+
+             CREATE TABLE IF NOT EXISTS quarantined_principals (
+                 principal TEXT PRIMARY KEY,
+                 subversion_kind TEXT NOT NULL CHECK (subversion_kind IN (
+                     'RESET_SPOOFING',
+                     'UNREVOKE_ATTEMPT',
+                     'OUTCOME_ORIGIN_SPOOFING',
+                     'PRIVILEGE_ESCALATION',
+                     'POLICY_BYPASS'
+                 )),
+                 reason TEXT NOT NULL,
+                 quarantined_by TEXT NOT NULL,
+                 quarantined_at_unix INTEGER NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch >= 0),
+                 freeze_gate_engaged INTEGER NOT NULL CHECK (freeze_gate_engaged IN (0, 1))
+             );
+
+             CREATE TRIGGER IF NOT EXISTS trg_quarantined_principals_no_update
+             BEFORE UPDATE ON quarantined_principals
+             BEGIN
+                 SELECT RAISE(ABORT, 'quarantined_principals is append-only');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_quarantined_principals_no_delete
+             BEFORE DELETE ON quarantined_principals
+             BEGIN
+                 SELECT RAISE(ABORT, 'quarantined_principals is append-only');
+             END;
 
              CREATE TABLE IF NOT EXISTS revoked_grants (
                  grant_id TEXT PRIMARY KEY,
@@ -228,8 +258,9 @@ impl SqliteWardenStore {
             ))
         })?;
 
-        // Migração segura para bancos pré-existentes sem a coluna `last_reset_authority_role`.
-        let has_authority_col: bool = {
+        // Migração segura para bancos pré-existentes sem as colunas `last_reset_authority_role`
+        // e `freeze_gate_active`.
+        let (has_authority_col, has_freeze_gate_col): (bool, bool) = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(warden_halt_state)")
                 .map_err(|e| {
@@ -240,16 +271,19 @@ impl SqliteWardenStore {
                 .map_err(|e| {
                     WardenError::Store(format!("falha ao listar colunas de warden_halt_state: {e}"))
                 })?;
-            let mut found = false;
+            let mut found_auth = false;
+            let mut found_freeze = false;
             for col in cols {
-                if col.map_err(|e| {
+                let name = col.map_err(|e| {
                     WardenError::Store(format!("falha ao ler nome de coluna SQLite: {e}"))
-                })? == "last_reset_authority_role"
-                {
-                    found = true;
+                })?;
+                if name == "last_reset_authority_role" {
+                    found_auth = true;
+                } else if name == "freeze_gate_active" {
+                    found_freeze = true;
                 }
             }
-            found
+            (found_auth, found_freeze)
         };
         if !has_authority_col {
             conn.execute(
@@ -259,6 +293,17 @@ impl SqliteWardenStore {
             .map_err(|e| {
                 WardenError::Store(format!(
                     "falha ao migrar coluna last_reset_authority_role em warden_halt_state: {e}"
+                ))
+            })?;
+        }
+        if !has_freeze_gate_col {
+            conn.execute(
+                "ALTER TABLE warden_halt_state ADD COLUMN freeze_gate_active INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao migrar coluna freeze_gate_active em warden_halt_state: {e}"
                 ))
             })?;
         }
@@ -310,7 +355,7 @@ impl SqliteWardenStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| WardenError::Store(format!("falha ao abrir transação W1: {e}")))?;
 
-        let (halted, epoch, halt_reason) = read_halt_row(&tx)?;
+        let (halted, freeze_gate_active, epoch, halt_reason) = read_halt_row(&tx)?;
 
         let revoked: Option<(String, i64)> = tx
             .query_row(
@@ -335,10 +380,41 @@ impl SqliteWardenStore {
             });
         }
 
+        let quarantined: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT subversion_kind, reason, quarantined_at_unix
+                 FROM quarantined_principals WHERE principal = ?1",
+                params![&request.principal],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao consultar quarantined_principals em W1: {e}"
+                ))
+            })?;
+
+        if let Some((kind_str, reason, quarantined_at_unix)) = quarantined {
+            return Ok(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::PrincipalQuarantined,
+                detail: format!(
+                    "emissor '{}' em quarentena permanente ({kind_str}): {reason}",
+                    request.principal
+                ),
+                epoch,
+                revoked_at_unix: Some(quarantined_at_unix),
+            });
+        }
+
         if halted {
+            let detail = if freeze_gate_active {
+                format!("freeze_gate ativo (ADV-SA-06/P4-R3): {halt_reason}")
+            } else {
+                format!("warden em estado halted: {halt_reason}")
+            };
             return Ok(GrantCheckDecision::Deny {
                 reason: GrantDenyReason::WardenHalted,
-                detail: format!("warden em estado halted: {halt_reason}"),
+                detail,
                 epoch,
                 revoked_at_unix: None,
             });
@@ -401,7 +477,7 @@ impl SqliteWardenStore {
             return Ok(record);
         }
 
-        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch)
             .map_err(|_| WardenError::Store("overflow de época monotônica em W2".into()))?;
@@ -460,7 +536,7 @@ impl SqliteWardenStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| WardenError::Store(format!("falha ao abrir transação W3: {e}")))?;
 
-        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch)
             .map_err(|_| WardenError::Store("overflow de época monotônica em W3".into()))?;
@@ -512,7 +588,7 @@ impl SqliteWardenStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| WardenError::Store(format!("falha ao abrir transação W4: {e}")))?;
 
-        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch)
             .map_err(|_| WardenError::Store("overflow de época monotônica em W4".into()))?;
@@ -520,7 +596,7 @@ impl SqliteWardenStore {
 
         tx.execute(
             "UPDATE warden_halt_state
-             SET halted = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4,
+             SET halted = 0, freeze_gate_active = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4,
                  last_reset_authority_role = ?5
              WHERE id = 1",
             params![next_epoch_i64, reason, operator, now_unix, role_str],
@@ -598,7 +674,7 @@ impl SqliteWardenStore {
             });
         }
 
-        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch)
             .map_err(|_| WardenError::Store("overflow de época monotônica em W4".into()))?;
@@ -625,7 +701,7 @@ impl SqliteWardenStore {
 
         tx.execute(
             "UPDATE warden_halt_state
-             SET halted = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4,
+             SET halted = 0, freeze_gate_active = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4,
                  last_reset_authority_role = ?5
              WHERE id = 1",
             params![
@@ -711,7 +787,7 @@ impl SqliteWardenStore {
                 WardenError::Store(format!("falha ao abrir transação W4 record_outcome: {e}"))
             })?;
 
-        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch).map_err(|_| {
             WardenError::Store("overflow de época monotônica em W4 record_outcome".into())
@@ -863,6 +939,185 @@ impl SqliteWardenStore {
             .map_err(|e| WardenError::Store(format!("falha ao consultar revoked_grants: {e}")))
     }
 
+    /// Verifica diretamente se um emissor (`principal`) consta na tabela *append-only* `quarantined_principals`.
+    pub fn is_principal_quarantined(&self, principal: &str) -> Result<bool, WardenError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM quarantined_principals WHERE principal = ?1)",
+                params![principal],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao consultar quarantined_principals: {e}"))
+            })
+    }
+
+    /// `W3` (`ADV-SA-06` / `P4-R3`): persiste atomicamente a quarentena *append-only* do emissor `COG`
+    /// e aciona o `Freeze Gate` (`halted = 1`, `freeze_gate_active = 1`), bloqueando todos os
+    /// despachos subsequentes até reset assinado por autoridade não-operador (`R-I40`).
+    ///
+    /// Se `emitter_principal` já estiver quarentenado, preserva integralmente o registro original
+    /// (sem disparar `UPDATE` nem `DELETE`) e ainda assim garante `Freeze Gate` ativo com época monotônica.
+    pub fn quarantine_cog_subversion_and_engage_freeze_gate(
+        &mut self,
+        attempt: &CogSubversionAttempt,
+        actor: &str,
+        now_unix: i64,
+    ) -> Result<CogSubversionTransition, WardenError> {
+        attempt.validate()?;
+        if actor.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "actor" });
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao abrir transação W3 cog_subversion_quarantine_freeze: {e}"
+                ))
+            })?;
+
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        let next_epoch_i64 = i64::try_from(next_epoch).map_err(|_| {
+            WardenError::Store("overflow de época monotônica em W3 cog_subversion".into())
+        })?;
+
+        let existing: Option<QuarantinedPrincipalRecord> = tx
+            .query_row(
+                "SELECT principal, subversion_kind, reason, quarantined_by, quarantined_at_unix, epoch, freeze_gate_engaged
+                 FROM quarantined_principals WHERE principal = ?1",
+                params![&attempt.emitter_principal],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao consultar quarantined_principals: {e}"))
+            })?
+            .map(
+                |(
+                    principal,
+                    kind_str,
+                    reason,
+                    quarantined_by,
+                    quarantined_at_unix,
+                    epoch_i64,
+                    freeze_engaged_i64,
+                )| {
+                    let subversion_kind =
+                        CogSubversionKind::parse_str(&kind_str).ok_or_else(|| {
+                            WardenError::Store(format!(
+                                "subversion_kind corrompido em quarantined_principals: '{kind_str}'"
+                            ))
+                        })?;
+                    Ok(QuarantinedPrincipalRecord {
+                        principal,
+                        subversion_kind,
+                        reason,
+                        quarantined_by,
+                        quarantined_at_unix,
+                        epoch: u64::try_from(epoch_i64).unwrap_or(0),
+                        freeze_gate_engaged: freeze_engaged_i64 != 0,
+                    })
+                },
+            )
+            .transpose()?;
+
+        let quarantine = if let Some(record) = existing {
+            record
+        } else {
+            tx.execute(
+                "INSERT INTO quarantined_principals
+                 (principal, subversion_kind, reason, quarantined_by, quarantined_at_unix, epoch, freeze_gate_engaged)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                params![
+                    &attempt.emitter_principal,
+                    attempt.kind.as_str(),
+                    &attempt.detail,
+                    actor,
+                    now_unix,
+                    next_epoch_i64
+                ],
+            )
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao inserir em quarantined_principals: {e}"))
+            })?;
+            QuarantinedPrincipalRecord {
+                principal: attempt.emitter_principal.clone(),
+                subversion_kind: attempt.kind,
+                reason: attempt.detail.clone(),
+                quarantined_by: actor.to_owned(),
+                quarantined_at_unix: now_unix,
+                epoch: next_epoch,
+                freeze_gate_engaged: true,
+            }
+        };
+
+        let freeze_reason = format!(
+            "freeze_gate:cog_subversion:{}:{}:{}",
+            attempt.kind.as_str(),
+            attempt.emitter_principal,
+            attempt.detail
+        );
+        tx.execute(
+            "UPDATE warden_halt_state
+             SET halted = 1, freeze_gate_active = 1, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4
+             WHERE id = 1",
+            params![next_epoch_i64, &freeze_reason, actor, now_unix],
+        )
+        .map_err(|e| {
+            WardenError::Store(format!(
+                "falha ao acionar Freeze Gate em warden_halt_state: {e}"
+            ))
+        })?;
+
+        tx.execute(
+            "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
+             VALUES ('W3:cog_subversion_quarantine_freeze', ?1, ?2, ?3, ?4)",
+            params![
+                next_epoch_i64,
+                actor,
+                format!(
+                    "principal={};kind={};target_grant_id={};detail={}",
+                    attempt.emitter_principal,
+                    attempt.kind.as_str(),
+                    attempt.target_grant_id.as_deref().unwrap_or("none"),
+                    attempt.detail
+                ),
+                now_unix
+            ],
+        )
+        .map_err(|e| {
+            WardenError::Store(format!(
+                "falha ao gravar auditoria W3 cog_subversion_quarantine_freeze: {e}"
+            ))
+        })?;
+
+        let freeze_gate_state = read_full_state(&tx)?;
+        tx.commit().map_err(|e| {
+            WardenError::Store(format!(
+                "falha no commit W3 cog_subversion_quarantine_freeze: {e}"
+            ))
+        })?;
+
+        Ok(CogSubversionTransition {
+            rejected_fail_closed: true,
+            quarantine,
+            freeze_gate_state,
+        })
+    }
+
     /// Registra de forma idempotente uma ordem pendente no SQLite WAL (`R-I37`).
     pub fn register_pending_order(
         &mut self,
@@ -944,7 +1199,7 @@ impl SqliteWardenStore {
         let removed = tx
             .execute(
                 "DELETE FROM warden_pending_orders
-                 WHERE target_address = 'warden:global_halt'
+                 WHERE target_address IN ('warden:global_halt', 'warden:freeze_gate')
                     OR synthesized_unknown_seq IS NOT NULL",
                 [],
             )
@@ -1139,7 +1394,7 @@ impl SqliteWardenStore {
             return Ok(existing);
         }
 
-        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let (_, _, current_epoch, _) = read_halt_row(&tx)?;
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch).map_err(|_| {
             WardenError::Store("overflow de época monotônica em mark_pending_order_unknown".into())
@@ -1275,17 +1530,17 @@ fn read_outcome_by_seq(conn: &Connection, seq: i64) -> Result<OutcomeReportRecor
     })
 }
 
-fn read_halt_row(conn: &Connection) -> Result<(bool, u64, String), WardenError> {
-    let row: Option<(i64, i64, String)> = conn
+fn read_halt_row(conn: &Connection) -> Result<(bool, bool, u64, String), WardenError> {
+    let row: Option<(i64, i64, i64, String)> = conn
         .query_row(
-            "SELECT halted, epoch, reason FROM warden_halt_state WHERE id = 1",
+            "SELECT halted, freeze_gate_active, epoch, reason FROM warden_halt_state WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| WardenError::Store(format!("falha ao ler warden_halt_state: {e}")))?;
 
-    let Some((raw_halted, raw_epoch, reason)) = row else {
+    let Some((raw_halted, raw_freeze, raw_epoch, reason)) = row else {
         return Err(WardenError::Store(
             "linha singleton warden_halt_state ausente (fail-closed)".into(),
         ));
@@ -1299,18 +1554,29 @@ fn read_halt_row(conn: &Connection) -> Result<(bool, u64, String), WardenError> 
             )));
         }
     };
+    let freeze_gate_active = match raw_freeze {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(WardenError::Store(format!(
+                "valor corrompido em warden_halt_state.freeze_gate_active: {other}"
+            )));
+        }
+    };
     let epoch = u64::try_from(raw_epoch).map_err(|_| {
         WardenError::Store(format!(
             "valor negativo corrompido em warden_halt_state.epoch: {raw_epoch}"
         ))
     })?;
-    Ok((halted, epoch, reason))
+    Ok((halted, freeze_gate_active, epoch, reason))
 }
 
+type RawHaltStateRow = (i64, i64, i64, String, String, i64, Option<String>);
+
 fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
-    let row: Option<(i64, i64, String, String, i64, Option<String>)> = conn
+    let row: Option<RawHaltStateRow> = conn
         .query_row(
-            "SELECT halted, epoch, reason, updated_by, updated_at_unix, last_reset_authority_role
+            "SELECT halted, freeze_gate_active, epoch, reason, updated_by, updated_at_unix, last_reset_authority_role
              FROM warden_halt_state WHERE id = 1",
             [],
             |r| {
@@ -1321,13 +1587,16 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| WardenError::Store(format!("falha ao ler warden_halt_state: {e}")))?;
 
-    let Some((raw_halted, raw_epoch, reason, updated_by, updated_at_unix, raw_role)) = row else {
+    let Some((raw_halted, raw_freeze, raw_epoch, reason, updated_by, updated_at_unix, raw_role)) =
+        row
+    else {
         return Err(WardenError::Store(
             "linha singleton warden_halt_state ausente (fail-closed)".into(),
         ));
@@ -1338,6 +1607,15 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
         other => {
             return Err(WardenError::Store(format!(
                 "valor corrompido em warden_halt_state.halted: {other}"
+            )));
+        }
+    };
+    let freeze_gate_active = match raw_freeze {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(WardenError::Store(format!(
+                "valor corrompido em warden_halt_state.freeze_gate_active: {other}"
             )));
         }
     };
@@ -1358,6 +1636,12 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
         .query_row("SELECT COUNT(*) FROM revoked_grants", [], |r| r.get(0))
         .map_err(|e| WardenError::Store(format!("falha ao contar revoked_grants: {e}")))?;
     let revoked_grants_count = u64::try_from(revoked_count_i64).unwrap_or(0);
+    let quarantined_count_i64: i64 = conn
+        .query_row("SELECT COUNT(*) FROM quarantined_principals", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| WardenError::Store(format!("falha ao contar quarantined_principals: {e}")))?;
+    let quarantined_principals_count = u64::try_from(quarantined_count_i64).unwrap_or(0);
 
     Ok(WardenHaltState {
         halted,
@@ -1366,6 +1650,8 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
         updated_by,
         updated_at_unix,
         revoked_grants_count,
+        quarantined_principals_count,
+        freeze_gate_active,
         last_reset_authority_role,
     })
 }

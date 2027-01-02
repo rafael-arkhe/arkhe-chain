@@ -9,6 +9,7 @@ arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"], optional = true }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval", optional = true }
+arkhe-strict-json = { workspace = true, optional = true }
 arkhe-tee = { workspace = true, optional = true, features = ["tdx"] }
 arkhe-verify-primitives = { workspace = true, features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
@@ -24,18 +25,18 @@ p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha
 postcard = { workspace = true, optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
 sha2 = { workspace = true, optional = true }
 sha3 = { version = "=0.10.8", optional = true }
 spki = { version = "0.7.3", optional = true }
 subtle = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 spdx = { version = "=0.13.8", default-features = false, optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
-unicode-normalization = { version = "0.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
@@ -53,6 +54,7 @@ default = ["full", "tee-tdx"]
 dev-simulated-zk = []
 belief-state = ["dep:arkhe-core"]
 f02-verifier = [
+    "dep:arkhe-strict-json",
     "dep:hex",
     "dep:serde",
     "dep:serde_json",
@@ -61,6 +63,7 @@ f02-verifier = [
 ]
 wasm-verifier = [
     "dep:arkhe-mmr",
+    "dep:arkhe-strict-json",
     "dep:blake3",
     "dep:ed25519-dalek",
     "dep:hex",
@@ -70,6 +73,7 @@ wasm-verifier = [
     "dep:thiserror",
 ]
 c2pa-standard = [
+    "dep:arkhe-pqc-core",
     "dep:const-oid",
     "dep:der",
     "dep:p256",
@@ -82,6 +86,7 @@ kernel-verifier = [
     "dep:arkhe-core",
     "dep:arkhe-mmr",
     "dep:arkhe-spdx-eval",
+    "dep:arkhe-strict-json",
     "dep:blake3",
     "dep:ed25519-dalek",
     "dep:hex",
@@ -98,6 +103,7 @@ full = [
     "wasm-verifier",
     "kernel-verifier",
     "c2pa-standard",
+    "arkhe-core?/pqc-auth",
     "dep:arkhe-verify-primitives",
     "dep:arkhe-pqc-core",
     "dep:getrandom",

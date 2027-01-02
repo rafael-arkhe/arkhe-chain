@@ -24,6 +24,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from placeholder_markers import (  # noqa: E402
+    is_placeholder_identifier as _is_placeholder_identifier,
+)
+from placeholder_markers import (  # noqa: E402
+    is_placeholder_text as _is_placeholder_text,
+)
+
 # Códigos determinísticos de rejeição fail-closed.
 E01_INVALID_SCHEMA = "E01_INVALID_SCHEMA"
 E01_MISSING_REQUIRED_FIELDS = "E01_MISSING_REQUIRED_FIELDS"
@@ -97,34 +108,8 @@ REQUIRED_FIELDS: tuple[str, ...] = (
 
 MIN_OBSERVATIONS_LENGTH = 20
 
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
-    {
-        "todo",
-        "tbd",
-        "n/a",
-        "na",
-        "ok",
-        "lgtm",
-        "none",
-        "null",
-        "placeholder",
-        "sem observações",
-        "sem observacoes",
-        "nenhuma",
-        "nenhum",
-        "a definir",
-        "pendente",
-        "teste",
-        "test",
-        "...",
-        "---",
-    }
-)
-_PLACEHOLDER_PREFIX_RE = re.compile(
-    r"^(?:todo|tbd|placeholder|wip|preencher|a\s+definir)\b",
-    re.IGNORECASE,
-)
+_SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+_SHA256_SENTINEL_PREFIXES: tuple[str, ...] = ("deadbeef", "cafebabe", "feedface", "baadf00d")
 _FAVORABLE_SUBTEXT_RE = re.compile(
     r"\b(?:"
     r"favor[áa]vel|parece\s+(?:bom|[óo]timo|correto|adequado)|"
@@ -189,16 +174,21 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _is_placeholder_text(value: str) -> bool:
-    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
-    if not stripped:
+def is_placeholder_sha256_hex(value: Any) -> bool:
+    """Retorna True quando um digest SHA-256 hexadecimal é placeholder ou degenerado."""
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        return False
+    normalized = value.casefold()
+    if len(set(normalized)) <= 3:
         return True
-    if stripped in _PLACEHOLDER_EXACT:
+    if any(
+        normalized == (normalized[:period] * ((64 // period) + 1))[:64]
+        for period in (*range(1, 17), 32)
+    ):
         return True
-    if _PLACEHOLDER_PREFIX_RE.search(stripped):
-        return True
-    compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) <= 3:
+    if normalized.startswith(_SHA256_SENTINEL_PREFIXES) and (
+        len(set(normalized[8:])) <= 2 or normalized.endswith(_SHA256_SENTINEL_PREFIXES)
+    ):
         return True
     return False
 
@@ -294,13 +284,22 @@ def validate_operator_review(
         )
 
     for str_field in ("cohort", "operator", "observer", "reviewer", "kit_version"):
-        if str_field in record and not _is_non_empty_str(record.get(str_field)):
-            _record_issue(
-                codes,
-                errors,
-                E01_INVALID_SCHEMA,
-                f"O campo '{str_field}' deve ser uma string não vazia.",
-            )
+        if str_field in record:
+            raw_str = record.get(str_field)
+            if not _is_non_empty_str(raw_str):
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_INVALID_SCHEMA,
+                    f"O campo '{str_field}' deve ser uma string não vazia.",
+                )
+            elif _is_placeholder_identifier(raw_str):
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_INVALID_SCHEMA,
+                    f"O campo '{str_field}' não pode conter valor placeholder ({raw_str!r}).",
+                )
 
     if "kit_revision" in record and (
         not _is_strict_int(record.get("kit_revision")) or record["kit_revision"] < 1
@@ -313,12 +312,21 @@ def validate_operator_review(
         )
 
     kit_sha256 = record.get("kit_sha256")
-    if not isinstance(kit_sha256, str) or not _SHA256_RE.match(kit_sha256):
+    if not isinstance(kit_sha256, str) or not _SHA256_RE.fullmatch(kit_sha256):
         _record_issue(
             codes,
             errors,
             E01_INVALID_KIT_SHA256,
-            "O campo 'kit_sha256' deve conter exatamente 64 caracteres hexadecimais.",
+            "O campo 'kit_sha256' deve conter um digest SHA-256 válido de 64 caracteres "
+            "hexadecimais (sem placeholders triviais ou padrões periódicos).",
+        )
+    elif is_placeholder_sha256_hex(kit_sha256):
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_KIT_SHA256,
+            "O campo 'kit_sha256' contém um valor placeholder ou degenerado e não pode "
+            "substituir um digest SHA-256 real do kit.",
         )
 
     independent_review = record.get("independent_review")
@@ -333,6 +341,23 @@ def validate_operator_review(
         operator = record.get("operator")
         observer = record.get("observer")
         reviewer = record.get("reviewer")
+        placeholder_roles = [
+            role_name
+            for role_name, role_val in (
+                ("operator", operator),
+                ("observer", observer),
+                ("reviewer", reviewer),
+            )
+            if not _is_non_empty_str(role_val) or _is_placeholder_identifier(role_val)
+        ]
+        if placeholder_roles:
+            _record_issue(
+                codes,
+                errors,
+                E01_SPOOFED_INDEPENDENT_REVIEW,
+                "Falsa declaração de independência ('independent_review=true') com "
+                f"papéis ausentes ou placeholder: {', '.join(placeholder_roles)}.",
+            )
         if _is_non_empty_str(reviewer):
             norm_reviewer = _normalize_role(reviewer)
             conflicts: list[str] = []

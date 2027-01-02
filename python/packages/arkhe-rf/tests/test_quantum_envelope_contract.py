@@ -19,22 +19,9 @@ def _load_schema() -> dict:
 
 
 def _canonical_provenance_sha256(envelope: dict) -> str:
-    metadata = {
-        "authority_eligible": envelope["authority_eligible"],
-        "backend_name": envelope["backend_name"],
-        "calibration_timestamp": envelope["calibration_timestamp"],
-        "circuit_hash": envelope["circuit_hash"],
-        "circuit_ir_format": envelope["circuit_ir_format"],
-        "execution_regime": envelope["execution_regime"],
-        "noise_model_applied": envelope["noise_model_applied"],
-        "provider": envelope["provider"],
-        "schema_version": envelope["schema_version"],
-        "sdk_version": envelope["sdk_version"],
-        "seed": envelope["seed"],
-        "shots": envelope["shots"],
-    }
-    raw = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    from arkhe_rf.quantum_envelope import compute_provenance_payload_sha256
+
+    return compute_provenance_payload_sha256(envelope)
 
 
 def _valid_envelope(
@@ -46,7 +33,7 @@ def _valid_envelope(
 ) -> dict:
     circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[1] q; h q[0];").hexdigest()
     env = {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "execution_regime": execution_regime,
         "provider": provider,
         "backend_name": "statevector_sampler",
@@ -442,27 +429,58 @@ def test_historical_envelope_validator_rejects_unsanitized_btc_and_puzzle71_refe
     )
 
     circuit_src = f"// {forbidden_snippet}\nOPENQASM 2.0;\nqreg q[1];\nh q[0];\n"
-    env = build_quantum_execution_envelope(
-        execution_regime="local_aer_noisy",
-        provider="qiskit_aer_simulator",
-        backend_name="historical_nisq_noisy_archive",
-        sdk_version="openqasm2-historical-archive",
-        circuit_ir_format="openqasm3",
-        circuit_hash=compute_circuit_ir_hash(circuit_src),
-        seed=None,
-        shots=128,
-        calibration_timestamp="2026-12-30T00:00:00Z",
-        noise_model_applied=True,
-        authority_eligible=False,
-        signer_id="arkhe-historical-quantum-archive",
-        signed_at="2026-12-30T00:00:00Z",
-        payload={
+    circuit_hash = compute_circuit_ir_hash(circuit_src)
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        build_quantum_execution_envelope(
+            execution_regime="local_aer_noisy",
+            provider="qiskit_aer_simulator",
+            backend_name="historical_nisq_noisy_archive",
+            sdk_version="openqasm2-historical-archive",
+            circuit_ir_format="openqasm3",
+            circuit_hash=circuit_hash,
+            seed=None,
+            shots=128,
+            calibration_timestamp="2026-12-30T00:00:00Z",
+            noise_model_applied=True,
+            authority_eligible=False,
+            signer_id="arkhe-historical-quantum-archive",
+            signed_at="2026-12-30T00:00:00Z",
+            payload={
+                "historical_archive": True,
+                "circuit_source": circuit_src,
+            },
+        )
+
+    raw_env = {
+        "schema_version": "1.1.0",
+        "execution_regime": "local_aer_noisy",
+        "provider": "qiskit_aer_simulator",
+        "backend_name": "historical_nisq_noisy_archive",
+        "sdk_version": "openqasm2-historical-archive",
+        "circuit_ir_format": "openqasm3",
+        "circuit_hash": circuit_hash,
+        "seed": None,
+        "shots": 128,
+        "calibration_timestamp": "2026-12-30T00:00:00Z",
+        "noise_model_applied": True,
+        "authority_eligible": False,
+        "provenance_signature": {
+            "algorithm": "sha256-envelope-digest-v1",
+            "payload_sha256": "",
+            "signature_hex": "",
+            "signer_id": "arkhe-historical-quantum-archive",
+            "signed_at": "2026-12-30T00:00:00Z",
+        },
+        "payload": {
             "historical_archive": True,
             "circuit_source": circuit_src,
         },
-    )
+    }
+    digest = _canonical_provenance_sha256(raw_env)
+    raw_env["provenance_signature"]["payload_sha256"] = digest
+    raw_env["provenance_signature"]["signature_hex"] = digest
     with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
-        validate_historical_quantum_envelope(json.dumps(env), schema_path=SCHEMA_PATH)
+        validate_historical_quantum_envelope(json.dumps(raw_env), schema_path=SCHEMA_PATH)
 
 
 def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_flag() -> None:
@@ -501,6 +519,9 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
 
     missing_flag = copy.deepcopy(env)
     missing_flag["payload"]["historical_archive"] = False
+    resigned_digest = _canonical_provenance_sha256(missing_flag)
+    missing_flag["provenance_signature"]["payload_sha256"] = resigned_digest
+    missing_flag["provenance_signature"]["signature_hex"] = resigned_digest
     with pytest.raises(QuantumEnvelopeError, match="historical_archive"):
         validate_historical_quantum_envelope(json.dumps(missing_flag), schema_path=SCHEMA_PATH)
 
@@ -541,3 +562,313 @@ def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
     assert noisy_archive["shots"] == 128
     assert noisy_archive["payload"]["sanitized"] is True
     assert sum(noisy_archive["payload"]["counts"].values()) == 128
+
+
+def test_payload_tampering_breaks_provenance_sha256() -> None:
+    """Teste consumidor fail-closed: mutação de payload sem re-assinar é rejeitada em v1.1.0."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        compute_provenance_payload_sha256,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    env = _valid_envelope()
+    validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+    tampered_fidelity = copy.deepcopy(env)
+    tampered_fidelity["payload"]["fidelity"] = 0.999999
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256 divergente"):
+        validate_quantum_execution_envelope(tampered_fidelity, schema_path=SCHEMA_PATH)
+
+    injected_claim = copy.deepcopy(env)
+    injected_claim["payload"]["fake_claim"] = "forged_qpu_advantage"
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256 divergente"):
+        parse_quantum_envelope_json(json.dumps(injected_claim), schema_path=SCHEMA_PATH)
+
+    # Rejeição fail-closed de NaN/Inf na canonicalização de payload.
+    nan_env = copy.deepcopy(env)
+    nan_env["payload"]["bad_metric"] = float("nan")
+    with pytest.raises(QuantumEnvelopeError, match="não finito"):
+        compute_provenance_payload_sha256(nan_env)
+
+    # Rejeição fail-closed de schema_version 1.0.0 legado.
+    legacy_env = copy.deepcopy(env)
+    legacy_env["schema_version"] = "1.0.0"
+    with pytest.raises(QuantumEnvelopeError, match="schema_version não suportada"):
+        validate_quantum_execution_envelope(legacy_env, schema_path=SCHEMA_PATH)
+
+
+def test_schema_and_python_reject_plasma_noise_in_ideal_and_empty_historical_source() -> None:
+    """Garante paridade entre JSON Schema v1.1.0 e Python para plasma_noise, density_perturb e histórico."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+
+    plasma_ideal = _valid_envelope(execution_regime="local_aer_ideal")
+    plasma_ideal["payload"]["plasma_noise"] = True
+    digest = _canonical_provenance_sha256(plasma_ideal)
+    plasma_ideal["provenance_signature"]["payload_sha256"] = digest
+    plasma_ideal["provenance_signature"]["signature_hex"] = digest
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(plasma_ideal)
+    with pytest.raises(QuantumEnvelopeError, match="local_aer_noisy"):
+        validate_quantum_execution_envelope(plasma_ideal, schema_path=SCHEMA_PATH)
+
+    density_ideal = _valid_envelope(execution_regime="local_aer_ideal")
+    density_ideal["payload"]["density_perturb"] = 0.25
+    digest = _canonical_provenance_sha256(density_ideal)
+    density_ideal["provenance_signature"]["payload_sha256"] = digest
+    density_ideal["provenance_signature"]["signature_hex"] = digest
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(density_ideal)
+    with pytest.raises(QuantumEnvelopeError, match="local_aer_noisy"):
+        validate_quantum_execution_envelope(density_ideal, schema_path=SCHEMA_PATH)
+
+    empty_hist = _valid_envelope(execution_regime="local_aer_ideal")
+    empty_hist["payload"]["historical_archive"] = True
+    empty_hist["payload"]["circuit_source"] = "   "
+    digest = _canonical_provenance_sha256(empty_hist)
+    empty_hist["provenance_signature"]["payload_sha256"] = digest
+    empty_hist["provenance_signature"]["signature_hex"] = digest
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(empty_hist)
+    with pytest.raises(QuantumEnvelopeError, match="circuit_source"):
+        validate_quantum_execution_envelope(empty_hist, schema_path=SCHEMA_PATH)
+
+
+@pytest.mark.parametrize(
+    "forbidden_note",
+    [
+        "contains forbidden krackpot marker",
+        "bc1p69jvvzlf0fcfnceh67s6v3ctcdgcdydy6hl6fermqf7f0r8y0pyq5efn47",
+        "bc1q5n4c8ey736k72e8jhd5uyuaquzte7ze0en04wj",
+        "Puzzle 71",
+    ],
+)
+def test_validate_quantum_execution_envelope_rejects_forbidden_historical_patterns(
+    forbidden_note: str,
+) -> None:
+    """Paridade fail-closed Python↔Rust: historical_archive=True rejeita padrões proibidos em validate_quantum_execution_envelope."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    artifact = (
+        REPO_ROOT
+        / "python"
+        / "packages"
+        / "arkhe-quantum-validator"
+        / "historical"
+        / "circuit_513_encoding.envelope.json"
+    )
+    env = json.loads(artifact.read_text(encoding="utf-8"))
+    validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+    tampered = copy.deepcopy(env)
+    tampered["payload"]["note"] = forbidden_note
+    digest = _canonical_provenance_sha256(tampered)
+    tampered["provenance_signature"]["payload_sha256"] = digest
+    tampered["provenance_signature"]["signature_hex"] = digest
+
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        validate_quantum_execution_envelope(tampered, schema_path=SCHEMA_PATH)
+
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        parse_quantum_envelope_json(json.dumps(tampered), schema_path=SCHEMA_PATH)
+
+
+# --------------------- timing_breakdown (QNT-08) e codesign_budget --------
+
+
+def _valid_timing_breakdown() -> dict[str, float]:
+    return {
+        "T_preparação": 0.0012,
+        "T_codificação": 0.0008,
+        "T_execução": 0.0045,
+        "T_mitigação": 0.0,
+        "T_pós-processamento": 0.0005,
+        "T_total": 0.007,
+    }
+
+
+def _valid_codesign_budget() -> dict[str, object]:
+    return {
+        "physical_qubits": 5,
+        "logical_qubits": 1,
+        "code_distance": 3,
+        "logical_cycle_budget_us": 10.0,
+        "decoder_latency_budget_us": 2.0,
+        "erasure_model": "none",
+        "erasure_conversion_fraction": 0.0,
+    }
+
+
+def _resign(env: dict) -> dict:
+    digest = _canonical_provenance_sha256(env)
+    env["provenance_signature"]["payload_sha256"] = digest
+    env["provenance_signature"]["signature_hex"] = digest
+    return env
+
+
+def test_timing_breakdown_and_codesign_budget_valid_envelopes_pass_schema_and_python() -> None:
+    from arkhe_rf.quantum_envelope import (
+        build_quantum_execution_envelope,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[5] q;").hexdigest()
+
+    env_none = build_quantum_execution_envelope(
+        execution_regime="local_aer_ideal",
+        provider="qiskit_statevector_sampler",
+        backend_name="qiskit_statevector_513_verifier",
+        sdk_version="qiskit==2.6.3",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=42,
+        shots=1,
+        calibration_timestamp=None,
+        noise_model_applied=False,
+        authority_eligible=False,
+        signed_at="2026-12-30T12:00:00Z",
+        timing_breakdown=_valid_timing_breakdown(),
+        codesign_budget=_valid_codesign_budget(),
+    )
+    schema_validator.validate(env_none)
+    validate_quantum_execution_envelope(env_none, schema_path=SCHEMA_PATH)
+
+    erasure_budget = _valid_codesign_budget()
+    erasure_budget["erasure_model"] = "dual_rail_heralded"
+    erasure_budget["erasure_conversion_fraction"] = 0.85
+    env_erasure = build_quantum_execution_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        backend_name="aer_simulator",
+        sdk_version="qiskit==2.6.3",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=42,
+        shots=256,
+        calibration_timestamp="2026-12-30T12:00:00Z",
+        noise_model_applied=True,
+        authority_eligible=False,
+        signed_at="2026-12-30T12:00:00Z",
+        timing_breakdown=_valid_timing_breakdown(),
+        codesign_budget=erasure_budget,
+    )
+    schema_validator.validate(env_erasure)
+    validate_quantum_execution_envelope(env_erasure, schema_path=SCHEMA_PATH)
+
+
+@pytest.mark.parametrize(
+    ("mutator_name", "mutator", "schema_must_reject"),
+    [
+        ("not_object", lambda tb: "invalid", True),
+        ("missing_component", lambda tb: {k: v for k, v in tb.items() if k != "T_mitigação"}, True),
+        ("missing_total", lambda tb: {k: v for k, v in tb.items() if k != "T_total"}, True),
+        ("extra_field", lambda tb: {**tb, "T_extra": 0.0}, True),
+        ("negative_component", lambda tb: {**tb, "T_execução": -0.001}, True),
+        ("bool_component", lambda tb: {**tb, "T_preparação": True}, True),
+        ("t_total_mismatch", lambda tb: {**tb, "T_total": 0.005}, False),
+    ],
+)
+def test_timing_breakdown_negative_vectors_fail_closed(
+    mutator_name: str,
+    mutator,
+    schema_must_reject: bool,
+) -> None:
+    """Vetores negativos QNT-08: qualquer omissão, campo extra, negativo ou soma divergente falha fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    env = _valid_envelope()
+    env["payload"]["timing_breakdown"] = mutator(_valid_timing_breakdown())
+    _resign(env)
+
+    if schema_must_reject:
+        with pytest.raises(jsonschema.ValidationError):
+            schema_validator.validate(env)
+    with pytest.raises(QuantumEnvelopeError, match="QNT-08"):
+        validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+
+def test_timing_breakdown_rejects_non_finite_values() -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    for bad_val in (float("nan"), float("inf")):
+        env = _valid_envelope()
+        tb = _valid_timing_breakdown()
+        tb["T_execução"] = bad_val
+        env["payload"]["timing_breakdown"] = tb
+        with pytest.raises(QuantumEnvelopeError, match="QNT-08"):
+            validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+
+@pytest.mark.parametrize(
+    ("mutator_name", "mutator", "schema_must_reject"),
+    [
+        ("not_object", lambda b: ["invalid"], True),
+        ("missing_code_distance", lambda b: {k: v for k, v in b.items() if k != "code_distance"}, True),
+        ("extra_field", lambda b: {**b, "unexpected": 1}, True),
+        ("physical_lt_logical", lambda b: {**b, "physical_qubits": 1, "logical_qubits": 2}, False),
+        ("zero_code_distance", lambda b: {**b, "code_distance": 0}, True),
+        ("bool_physical_qubits", lambda b: {**b, "physical_qubits": True}, True),
+        ("non_positive_cycle", lambda b: {**b, "logical_cycle_budget_us": 0.0}, True),
+        ("non_positive_decoder", lambda b: {**b, "decoder_latency_budget_us": -1.0}, True),
+        (
+            "decoder_exceeds_cycle",
+            lambda b: {**b, "logical_cycle_budget_us": 5.0, "decoder_latency_budget_us": 5.5},
+            False,
+        ),
+        ("invalid_erasure_model", lambda b: {**b, "erasure_model": "unknown_erasure"}, True),
+        (
+            "none_with_nonzero_fraction",
+            lambda b: {**b, "erasure_model": "none", "erasure_conversion_fraction": 0.1},
+            True,
+        ),
+        (
+            "heralded_with_zero_fraction",
+            lambda b: {**b, "erasure_model": "dual_rail_heralded", "erasure_conversion_fraction": 0.0},
+            True,
+        ),
+        (
+            "fraction_above_one",
+            lambda b: {**b, "erasure_model": "photonic_loss", "erasure_conversion_fraction": 1.2},
+            True,
+        ),
+    ],
+)
+def test_codesign_budget_negative_vectors_fail_closed(
+    mutator_name: str,
+    mutator,
+    schema_must_reject: bool,
+) -> None:
+    """Vetores negativos de codesign_budget: violações estruturais ou físicas falham fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    env = _valid_envelope()
+    env["payload"]["codesign_budget"] = mutator(_valid_codesign_budget())
+    _resign(env)
+
+    if schema_must_reject:
+        with pytest.raises(jsonschema.ValidationError):
+            schema_validator.validate(env)
+    with pytest.raises(QuantumEnvelopeError, match="codesign_budget"):
+        validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)

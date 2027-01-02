@@ -162,22 +162,22 @@
           "const": "NOT_COMPUTED"
         },
         "DEEPVARIANT_OCI_DIGEST": {
-          "const": "DOCUMENTED"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "GATK_OCI_DIGEST": {
-          "const": "INCOMPLETE"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "BWA_MEM2_OCI_DIGEST": {
-          "const": "NOT_PINNED"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "SAMTOOLS_OCI_DIGEST": {
           "const": "REGISTRY_API_VERIFIED"
         },
         "BCFTOOLS_OCI_DIGEST": {
-          "const": "NOT_PINNED"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "HTSLIB_OCI_DIGEST": {
-          "const": "NOT_PINNED"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "MODEL_SHA256": {
           "const": "NOT_COMPUTED"
@@ -660,7 +660,12 @@
             "platform",
             "oci_manifest_digest",
             "registry_source",
-            "documentary_digest",
+            "digest_evidence",
+            "direct_registry_verification",
+            "docker_hub_api_full_size_bytes",
+            "docker_hub_api_last_updated",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
             "local_pull",
             "local_digest_verification",
             "model_sha256"
@@ -676,13 +681,29 @@
               "const": "linux/amd64"
             },
             "oci_manifest_digest": {
-              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
+              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6",
+              "description": "Digest OCI verificado via API direta do Docker Hub na allowlist estrita (Nível 2; sem pull local)."
             },
             "registry_source": {
               "const": "DOCKER_HUB"
             },
-            "documentary_digest": {
-              "const": "AVAILABLE"
+            "digest_evidence": {
+              "const": "DOCKER_HUB_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_DOCKER_HUB_API"
+            },
+            "docker_hub_api_full_size_bytes": {
+              "const": 2105718981
+            },
+            "docker_hub_api_last_updated": {
+              "const": "2026-03-02T18:07:12.956633Z"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 3056
             },
             "local_pull": {
               "const": "NOT_PERFORMED"
@@ -701,9 +722,18 @@
           "required": [
             "version",
             "image",
+            "platform",
             "components",
             "oci_digest",
-            "local_pull"
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "docker_hub_api_full_size_bytes",
+            "docker_hub_api_last_updated",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
           ],
           "properties": {
             "version": {
@@ -711,6 +741,9 @@
             },
             "image": {
               "const": "broadinstitute/gatk:4.7.0.0"
+            },
+            "platform": {
+              "const": "linux/amd64"
             },
             "components": {
               "type": "array",
@@ -728,9 +761,34 @@
               "items": false
             },
             "oci_digest": {
-              "const": "INCOMPLETE_IN_AVAILABLE_DOCUMENTATION"
+              "const": "sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
+              "description": "Digest OCI verificado via API direta do Docker Hub na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "DOCKER_HUB"
+            },
+            "digest_evidence": {
+              "const": "DOCKER_HUB_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_DOCKER_HUB_API"
+            },
+            "docker_hub_api_full_size_bytes": {
+              "const": 2490266320
+            },
+            "docker_hub_api_last_updated": {
+              "const": "2026-08-18T03:53:09.193585Z"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 2618
             },
             "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
               "const": "NOT_PERFORMED"
             }
           }
@@ -748,6 +806,16 @@
             "release_asset_size_bytes",
             "oci_image",
             "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification",
             "executable_sha256"
           ],
           "properties": {
@@ -773,10 +841,41 @@
               "const": 3707862
             },
             "oci_image": {
-              "const": "NOT_SELECTED"
+              "const": "quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0"
             },
             "oci_digest": {
-              "const": "NOT_PINNED"
+              "const": "sha256:374f4b910b4b04d32772fccd4cab1cdcd0758356856a960cfa8b1edebfd38c9f",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 14778650
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Wed, 02 Jul 2025 22:15:36 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
             },
             "executable_sha256": {
               "const": "NOT_COMPUTED"
@@ -850,17 +949,58 @@
           "required": [
             "version",
             "oci_image",
-            "oci_digest"
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
           ],
           "properties": {
             "version": {
               "const": "1.25"
             },
             "oci_image": {
-              "const": "NOT_SELECTED"
+              "const": "quay.io/biocontainers/bcftools:1.25--h118bc1c_1"
             },
             "oci_digest": {
-              "const": "NOT_PINNED"
+              "const": "sha256:8c35865074cbcbeb59217e9cf1f7819ccc12301811bf0c086d57b364f3fa175b",
+              "description": "Digest OCI (linux/amd64) verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 89101012
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Wed, 28 Oct 2026 02:03:02 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
             }
           }
         },
@@ -870,17 +1010,58 @@
           "required": [
             "version",
             "oci_image",
-            "oci_digest"
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
           ],
           "properties": {
             "version": {
               "const": "1.25"
             },
             "oci_image": {
-              "const": "NOT_SELECTED"
+              "const": "quay.io/biocontainers/htslib:1.25--ha79157c_0"
             },
             "oci_digest": {
-              "const": "NOT_PINNED"
+              "const": "sha256:23684fce065fca67fbfd8bba5c0cb8a8efa21cdb2035d6d13c1097bd94be55f7",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 50109908
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Tue, 27 Oct 2026 13:15:44 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
             }
           }
         },
@@ -890,7 +1071,18 @@
           "required": [
             "version",
             "som_py",
-            "oci_digest"
+            "oci_image",
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
           ],
           "properties": {
             "version": {
@@ -899,8 +1091,42 @@
             "som_py": {
               "const": "OUT_OF_SCOPE"
             },
+            "oci_image": {
+              "const": "quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0"
+            },
             "oci_digest": {
-              "const": "NOT_PINNED"
+              "const": "sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 233568516
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Tue, 23 May 2023 12:52:25 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 947
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
             }
           }
         }

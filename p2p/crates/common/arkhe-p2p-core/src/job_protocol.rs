@@ -23,6 +23,9 @@ pub const JOB_RECEIPT_SIGNING_DOMAIN: &str = "ARKHE:JOB-PROTOCOL:v0.1:JOB_RECEIP
 /// Domínio criptográfico canônico para assinatura de prova de término do worker (`STOPPED`).
 pub const WORKER_TERMINATION_SIGNING_DOMAIN: &str = "ARKHE:JOB-PROTOCOL:v0.1:WORKER_TERMINATION";
 
+/// Código canônico fail-closed para revogação detectada no momento do aceite (`ADV-SA-04`).
+pub const ERR_REVOKED_AT_USE: &str = "REVOKED_AT_USE";
+
 /// Estados normativos da máquina de estados `ARKHE-JOB-PROTOCOL-v0.1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -301,6 +304,9 @@ pub enum JobProtocolError {
     #[error("FAIL_CLOSED: call_token '{token_id}' revogado no WAL (revoked_grants) (I-15)")]
     TokenRevoked { token_id: String },
 
+    #[error("FAIL_CLOSED: REVOKED_AT_USE: credencial '{subject}' revogada na W3C Bitstring Status List no momento do aceite ({reason}) (ADV-SA-04)")]
+    RevokedAtUse { subject: String, reason: String },
+
     #[error("FAIL_CLOSED: Warden em estado halted=1 bloqueia emissão/despacho: {reason} (I-12)")]
     WardenHalted { reason: String },
 
@@ -338,7 +344,9 @@ pub trait AddressChecker: Send + Sync {
 /// (`I-12`, `I-15`).
 pub trait WardenGate: Send + Sync {
     /// Consulta `W1` (`CheckGrant`): falha fechado com [`JobProtocolError::WardenHalted`],
-    /// [`JobProtocolError::WardenUnavailable`] ou [`JobProtocolError::TokenRevoked`].
+    /// [`JobProtocolError::WardenUnavailable`], [`JobProtocolError::TokenRevoked`] ou
+    /// [`JobProtocolError::ProviderQuarantined`] quando o `principal` estiver em quarentena no
+    /// `arkhe-warden` (`P4-R3` / `ADV-SA-06`).
     fn check_warden_allowance(
         &self,
         grant_id: &str,

@@ -312,6 +312,48 @@ pub enum IpcResponse {
     },
 }
 
+impl IpcResponse {
+    /// Constrói `IpcResponse::Error` preservando o código canônico literal de P2 no prefixo `[<CODE>]`.
+    pub fn error_with_p2_code(
+        code: crate::quorum::P2CanonicalErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let msg = message.into();
+        let prefix = format!("[{}]", code.as_str());
+        if msg.starts_with(&prefix) {
+            Self::Error { message: msg }
+        } else {
+            Self::Error {
+                message: format!("{prefix} {msg}"),
+            }
+        }
+    }
+
+    /// Constrói `IpcResponse::Error` a partir de um `GovernanceError` com seu código canônico literal P2.
+    pub fn from_governance_error(err: &crate::quorum::GovernanceError) -> Self {
+        use crate::quorum::P2CanonicalError as _;
+        Self::error_with_p2_code(err.p2_canonical_code(), err.to_string())
+    }
+
+    /// Extrai o código canônico literal de P2 de uma resposta `IpcResponse::Error`, quando presente.
+    pub fn p2_canonical_code(&self) -> Option<crate::quorum::P2CanonicalErrorCode> {
+        let Self::Error { message } = self else {
+            return None;
+        };
+        if let Some(rest) = message.strip_prefix('[') {
+            if let Some((candidate, _)) = rest.split_once(']') {
+                if let Some(code) = crate::quorum::P2CanonicalErrorCode::from_code(candidate) {
+                    return Some(code);
+                }
+            }
+        }
+        crate::quorum::P2_CANONICAL_ERROR_CODES
+            .iter()
+            .find(|literal| message.contains(**literal))
+            .and_then(|literal| crate::quorum::P2CanonicalErrorCode::from_code(literal))
+    }
+}
+
 /// Metadados imutáveis do motor e receptor `watch` para responder `IpcRequest::Health` em O(1)
 /// sem adquirir o bloqueio de `GovernanceEngine`.
 #[derive(Clone)]
@@ -522,9 +564,7 @@ async fn dispatch_request_with_health(
             let guard = engine.read().await;
             match guard.weight_gate_state(&gate_id) {
                 Ok(state) => IpcResponse::WeightGateState { state },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
+                Err(err) => IpcResponse::from_governance_error(&err),
             }
         }
         IpcRequest::GetAuditLedger {
@@ -696,9 +736,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             };
             match result {
                 Ok(lease) => IpcResponse::GateLease { lease },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
+                Err(err) => IpcResponse::from_governance_error(&err),
             }
         }
         IpcRequest::RecordRollback {
@@ -709,9 +747,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
         } => {
             match guard.record_rollback(&runtime_id, &checkpoint_id, &checkpoint_digest, &reason) {
                 Ok(ledger_entry_hash) => IpcResponse::RollbackRecorded { ledger_entry_hash },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
+                Err(err) => IpcResponse::from_governance_error(&err),
             }
         }
         IpcRequest::SubmitProposal {
@@ -731,9 +767,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             bft_votes,
         ) {
             Ok(result) => IpcResponse::ProposalEvaluated { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::SubmitHumanQuorumSignatures {
             runtime_id,
@@ -741,9 +775,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             attestations,
         } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, attestations) {
             Ok(result) => IpcResponse::ProposalEvaluated { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::UploadWeightChunk {
             upload_id,
@@ -762,15 +794,11 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
                 upload_id,
                 complete,
             },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::EvaluatePromotion { request } => match guard.evaluate_promotion(*request) {
             Ok((lease, metrics)) => IpcResponse::PromotionEvaluated { lease, metrics },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::VerifyEvidenceBundle {
             runtime_id,
@@ -782,9 +810,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             evidence_bundle.as_ref(),
         ) {
             Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::VerifyConstitutionalUpdate {
             runtime_id,
@@ -796,9 +822,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             &package,
         ) {
             Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::InitWeightGate {
             runtime_id: _,
@@ -813,9 +837,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             initial_model_hash,
         ) {
             Ok(state) => IpcResponse::WeightGateInitialized { state },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::EvaluateWeightProposal {
             runtime_id,
@@ -823,9 +845,7 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             proposal,
         } => match guard.evaluate_weight_proposal(&runtime_id, &gate_id, &proposal) {
             Ok(result) => IpcResponse::WeightGateDecision { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
+            Err(err) => IpcResponse::from_governance_error(&err),
         },
         IpcRequest::Health
         | IpcRequest::GetPolicyManifest
@@ -2113,6 +2133,7 @@ mod tests {
                 allowed_peer_uids: vec![unauthorized_uid],
                 max_concurrent_connections: 4,
                 read_timeout: Duration::from_millis(150),
+                ..HardenedUnixListenerConfig::default()
             },
         )
         .expect("vincular SidecarServer endurecido para teste de UID");
@@ -2163,6 +2184,7 @@ mod tests {
                 allowed_peer_uids: vec![my_uid],
                 max_concurrent_connections: 1,
                 read_timeout: Duration::from_millis(120),
+                ..HardenedUnixListenerConfig::default()
             },
         )
         .expect("vincular SidecarServer endurecido para teste de cliente lento");

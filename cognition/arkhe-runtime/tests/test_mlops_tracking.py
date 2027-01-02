@@ -3275,17 +3275,94 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
     assert "FAIL_CLOSED:" in proc_unknown.stderr
 
 
+def _load_record_mlops_eval_module() -> Any:
+    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    spec = importlib.util.spec_from_file_location("record_mlops_eval_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_record_mlops_eval_strict_json_loads_rejects_f01_violations(tmp_path: Path) -> None:
+    """`_read_json_object` usa `f01_jcs_core.strict_json_loads` e rejeita duplicatas, NFC, NaN/overflow e surrogates."""
+    mod = _load_record_mlops_eval_module()
+    bad_payloads = (
+        '{"max_latency_p99_ms": 95.0, "max_latency_p99_ms": 100.0}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"max_latency_p99_ms": NaN}',
+        '{"max_latency_p99_ms": Infinity}',
+        '{"max_latency_p99_ms": 1e309}',
+        '{"label": "\\ud800"}',
+    )
+    for idx, raw_payload in enumerate(bad_payloads):
+        bad_file = tmp_path / f"bad_envelope_{idx}.json"
+        bad_file.write_text(raw_payload, encoding="utf-8")
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            mod._read_json_object(bad_file, label="envelope")
+        assert exc_info.value.reason == "invalid_envelope_json"
+
+
+def test_record_mlops_eval_null_calibration_scores_raise_mlops_error_even_under_optimize(
+    tmp_path: Path,
+) -> None:
+    """Substitui `assert` por `MlopsTrackingError` para `calibration_nonconformity_scores`/`eval_nonconformity_scores` nulos."""
+    import subprocess
+
+    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+    assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_nodes == [], (
+        f"scripts/record_mlops_eval.py não pode conter assert (strippable com -O): "
+        f"linhas {[n.lineno for n in assert_nodes]}"
+    )
+
+    mod = _load_record_mlops_eval_module()
+    envelope = DriftEnvelope(max_latency_p99_ms=95.0, max_embedding_drift_psi=0.20)
+    for field in ("calibration_nonconformity_scores", "eval_nonconformity_scores"):
+        evidence_path = tmp_path / f"null_{field}.json"
+        payload = {
+            "confidences": [0.9, 0.8, 0.7, 0.6, 0.5],
+            "outcomes": [1, 1, 1, 0, 0],
+            "calibration_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+            "eval_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+        }
+        payload[field] = None
+        evidence_path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(MlopsTrackingError):
+            mod._load_and_audit_calibration_evidence(evidence_path, envelope=envelope)
+
+    # Verifica que sob `python -O` (PYTHONOPTIMIZE=1) o comportamento fail-closed é idêntico.
+    null_cal_path = tmp_path / "null_calibration_nonconformity_scores.json"
+    probe = (
+        "import importlib.util, pathlib, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'cognition' / 'arkhe-runtime')!r})\n"
+        "from arkhe_runtime.mlops_tracking import DriftEnvelope, MlopsTrackingError\n"
+        f"spec = importlib.util.spec_from_file_location('rme', {str(script_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "env = DriftEnvelope(max_latency_p99_ms=95.0, max_embedding_drift_psi=0.20)\n"
+        "try:\n"
+        f"    mod._load_and_audit_calibration_evidence(pathlib.Path({str(null_cal_path)!r}), envelope=env)\n"
+        "except MlopsTrackingError:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Falha sob -O: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
 def test_record_mlops_eval_read_json_object_and_conformal_scores_fail_closed(
     tmp_path: Path,
 ) -> None:
     """Rejeita JSON frouxo em `_read_json_object` e scores conformais nulos mesmo sob `python -O`."""
-    import importlib.util
-
-    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
-    spec = importlib.util.spec_from_file_location("record_mlops_eval_under_test", script_path)
-    assert spec is not None and spec.loader is not None
-    record_mlops_eval = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(record_mlops_eval)
+    record_mlops_eval = _load_record_mlops_eval_module()
 
     # 1. `_read_json_object` deve rejeitar chaves duplicadas, colisão NFC, overflow 1e309 e lone surrogate.
     bad_json_cases = (
@@ -4417,3 +4494,851 @@ def test_mlflow_or_local_tracker_log_to_mlflow_fails_closed_under_python_o(
         check=False,
     )
     assert proc.returncode == 0, f"python -O falhou: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório (Eixo 4): DriftEnvelope e record_mlops_eval.py bloqueiam FLOPs-only e sync-drop."""
+    python_root = str(REPO_ROOT / "python")
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
+
+    from arkhe_runtime.eval_receipt import (
+        ConstitutionalEnvelopeSummary,
+        GuardrailPolicyDeltaSummary,
+        StepMetricsSummary,
+        generate_evaluator_keypair,
+        sign_evaluation_receipt,
+    )
+    from arkhe_runtime.mlops_tracking import (
+        MetricComparabilityVerdict,
+        evaluate_drift_envelope,
+    )
+    from reality_compiler.metric_comparability_contract import (
+        REASON_C1_FLOPS_ONLY,
+        REASON_C2_SYNC_DROP,
+        ComputeTelemetryProfile,
+        EvaluationProtocolProfile,
+        MetricAggregationMode,
+        RunComparabilityProfile,
+        SubgroupStratumMetric,
+        SyncRegime,
+        audit_metric_comparability,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+    tracker = MlflowOrLocalTracker(tmp_path / "axis4_ledger.jsonl")
+
+    base_profile = RunComparabilityProfile(
+        run_id="baseline-sync-eixo4",
+        compute=ComputeTelemetryProfile(
+            theoretical_flops=1.0e15,
+            wall_clock_seconds=100.0,
+            hardware_profile="A100-80GB-SXM4",
+            precision_dtype="bf16",
+            batch_size=32,
+            sequence_length=2048,
+            sync_regime=SyncRegime.SYNCHRONOUS,
+            sync_barrier_dropped=False,
+            sync_interval_steps=1,
+            effective_batch_size=32,
+        ),
+        protocol=EvaluationProtocolProfile(
+            metric_name="macro_f1",
+            aggregation_mode=MetricAggregationMode.MACRO,
+            dataset_split="heldout_test",
+            dataset_digest_sha256=_hex64("a"),
+            harness_digest_sha256=_hex64("b"),
+            decision_threshold=0.5,
+            seeds=(1, 2, 3),
+            eval_sample_count=200,
+            point_estimate=0.88,
+            ci_lower=0.86,
+            ci_upper=0.90,
+        ),
+        subgroup_strata=(
+            SubgroupStratumMetric("majority", 0.90, 150, False),
+            SubgroupStratumMetric("minority", 0.84, 50, True),
+        ),
+    )
+
+    # 1. Comparação válida -> PASS com comparability_audit_receipt_digest acoplado ao DriftEnvelope
+    valid_cand = replace(
+        base_profile,
+        run_id="cand-valid-eixo4",
+        compute=replace(base_profile.compute, theoretical_flops=9.0e14, wall_clock_seconds=92.0),
+        protocol=replace(base_profile.protocol, point_estimate=0.90, ci_lower=0.88, ci_upper=0.92),
+    )
+    valid_receipt = audit_metric_comparability(base_profile, valid_cand)
+    assert valid_receipt.passed is True
+    assert isinstance(valid_receipt, MetricComparabilityVerdict)
+
+    envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=valid_receipt.receipt_digest,
+    )
+    valid_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-axis4-valid",
+        experiment_name="axis4-comparability",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"suite": "axis4"},
+        metrics={
+            "latency_p99_ms": 50.0,
+            "embedding_drift_psi": 0.05,
+            "comparability_audit_passed": 1.0,
+        },
+        recorded_at=RECORDED_AT,
+        comparability_audit_receipt_digest=valid_receipt.receipt_digest,
+        artifact_digests={"comparability_audit_receipt_sha256": valid_receipt.receipt_digest},
+    )
+    tracker.log_run(valid_record)
+    verdict_ok = tracker.evaluate_drift(
+        valid_record,
+        envelope,
+        checked_at=RECORDED_AT + 10,
+        comparability_verdict=valid_receipt,
+    )
+    assert verdict_ok.passed is True
+    assert verdict_ok.status is DriftVerdictStatus.PASS
+    assert (
+        tracker.read_records()[0].comparability_audit_receipt_digest == valid_receipt.receipt_digest
+    )
+
+    # 2. FLOPs-only (sem wall_clock_seconds) -> bloqueado fail-closed pelo DriftEnvelope
+    flops_only_cand = replace(
+        valid_cand,
+        run_id="cand-flops-only",
+        compute=replace(valid_cand.compute, wall_clock_seconds=None),
+    )
+    flops_only_receipt = audit_metric_comparability(base_profile, flops_only_cand)
+    assert flops_only_receipt.passed is False
+    assert REASON_C1_FLOPS_ONLY in flops_only_receipt.reasons
+
+    flops_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=flops_only_receipt.receipt_digest,
+    )
+    flops_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-axis4-flops-only",
+        experiment_name="axis4-comparability",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"suite": "axis4"},
+        metrics={
+            "latency_p99_ms": 50.0,
+            "embedding_drift_psi": 0.05,
+            "comparability_audit_passed": 0.0,
+        },
+        recorded_at=RECORDED_AT + 20,
+        comparability_audit_receipt_digest=flops_only_receipt.receipt_digest,
+    )
+    verdict_flops = evaluate_drift_envelope(
+        flops_record,
+        flops_envelope,
+        checked_at=RECORDED_AT + 25,
+        comparability_verdict=flops_only_receipt,
+    )
+    assert verdict_flops.passed is False
+    assert verdict_flops.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert REASON_C1_FLOPS_ONLY in verdict_flops.reasons
+
+    # 3. Sync-drop (barreira de sincronização removida) -> bloqueado fail-closed pelo DriftEnvelope
+    sync_drop_cand = replace(
+        valid_cand,
+        run_id="cand-sync-drop",
+        compute=replace(
+            valid_cand.compute,
+            sync_regime=SyncRegime.SYNC_DROPPED,
+            sync_barrier_dropped=True,
+        ),
+    )
+    sync_drop_receipt = audit_metric_comparability(base_profile, sync_drop_cand)
+    assert sync_drop_receipt.passed is False
+    assert REASON_C2_SYNC_DROP in sync_drop_receipt.reasons
+
+    sync_drop_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=sync_drop_receipt.receipt_digest,
+    )
+    sync_drop_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-axis4-sync-drop",
+        experiment_name="axis4-comparability",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"suite": "axis4"},
+        metrics={
+            "latency_p99_ms": 50.0,
+            "embedding_drift_psi": 0.05,
+            "comparability_audit_passed": 0.0,
+        },
+        recorded_at=RECORDED_AT + 30,
+        comparability_audit_receipt_digest=sync_drop_receipt.receipt_digest,
+    )
+    verdict_sync_drop = evaluate_drift_envelope(
+        sync_drop_record,
+        sync_drop_envelope,
+        checked_at=RECORDED_AT + 35,
+        comparability_verdict=sync_drop_receipt,
+    )
+    assert verdict_sync_drop.passed is False
+    assert verdict_sync_drop.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert REASON_C2_SYNC_DROP in verdict_sync_drop.reasons
+
+    # 4. Divergência de comparability_audit_receipt_digest entre registro e envelope -> bloqueado
+    mismatched_record = replace(valid_record, comparability_audit_receipt_digest=_hex64("e"))
+    verdict_mismatch = evaluate_drift_envelope(
+        mismatched_record,
+        envelope,
+        checked_at=RECORDED_AT + 40,
+    )
+    assert verdict_mismatch.passed is False
+    assert verdict_mismatch.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons
+
+    # 5. Acoplamento ponta a ponta no CLI `scripts/record_mlops_eval.py` (--comparability-audit-json)
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import record_mlops_eval
+
+    priv_hex, _ = generate_evaluator_keypair()
+    signed_receipt = sign_evaluation_receipt(
+        receipt_id="eval-axis4-cli-001",
+        checkpoint_digest=_hex64("7"),
+        parent_digest=_hex64("6"),
+        delta_norm_e6=20_000,
+        budget_ratio_e6=100_000,
+        forgetting_estimate_e6=10_000,
+        step_metrics=StepMetricsSummary(
+            loss_before_e6=500_000,
+            loss_after_e6=450_000,
+            loss_delta_e6=-50_000,
+            entropy_e6=250_000,
+            weight_norm_e6=1_000_000,
+        ),
+        metacognitive_profile={
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        constraint_outcomes={"non_degradation": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("INV-ARKHE-MLOPS-01",),
+            proposed_required_invariants=("INV-ARKHE-MLOPS-01",),
+            previous_min_quorum=1,
+            proposed_min_quorum=1,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=500,
+            observed_weight_delta_bps=50,
+            allowed_capability_scope=("eval",),
+            requested_capability_scope=("eval",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=_hex64("9"),
+        evaluator_key_id="eval-kms-axis4-cli",
+        private_key_hex=priv_hex,
+        issued_at=RECORDED_AT,
+    )
+    receipt_file = tmp_path / "eval_receipt.json"
+    receipt_file.write_text(json.dumps(signed_receipt.to_dict()), encoding="utf-8")
+
+    def _run_dict(
+        run_id: str,
+        *,
+        wall_clock: float | None,
+        sync_regime: str = "synchronous",
+        sync_barrier_dropped: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "compute": {
+                "theoretical_flops": 9.0e14 if run_id != "cli-base" else 1.0e15,
+                "wall_clock_seconds": wall_clock,
+                "hardware_profile": "A100-80GB-SXM4",
+                "precision_dtype": "bf16",
+                "batch_size": 32,
+                "sequence_length": 2048,
+                "sync_regime": sync_regime,
+                "sync_barrier_dropped": sync_barrier_dropped,
+                "sync_interval_steps": 1,
+                "effective_batch_size": 32,
+            },
+            "protocol": {
+                "metric_name": "macro_f1",
+                "aggregation_mode": "macro",
+                "dataset_split": "heldout_test",
+                "dataset_digest_sha256": _hex64("a"),
+                "harness_digest_sha256": _hex64("b"),
+                "decision_threshold": 0.5,
+                "seeds": [1, 2, 3],
+                "eval_sample_count": 200,
+                "point_estimate": 0.89,
+                "ci_lower": 0.87,
+                "ci_upper": 0.91,
+            },
+            "subgroup_strata": [
+                {
+                    "stratum_id": "majority",
+                    "score": 0.90,
+                    "support": 150,
+                    "is_minority_or_protected": False,
+                },
+                {
+                    "stratum_id": "minority",
+                    "score": 0.85,
+                    "support": 50,
+                    "is_minority_or_protected": True,
+                },
+            ],
+        }
+
+    cli_sync_drop_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict(
+            "cli-sync-drop",
+            wall_clock=80.0,
+            sync_regime="sync_dropped",
+            sync_barrier_dropped=True,
+        ),
+    }
+    comp_drop_file = tmp_path / "comp_sync_drop.json"
+    comp_drop_file.write_text(json.dumps(cli_sync_drop_payload), encoding="utf-8")
+    env_cli_file = tmp_path / "env_cli.json"
+    env_cli_file.write_text(
+        json.dumps({"max_latency_p99_ms": 100.0, "max_embedding_drift_psi": 0.20}),
+        encoding="utf-8",
+    )
+    rc_drop = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_drop_file),
+        ]
+    )
+    assert rc_drop == record_mlops_eval.EXIT_DRIFT_REJECTED
+
+    cli_valid_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict("cli-valid", wall_clock=90.0),
+    }
+    comp_valid_file = tmp_path / "comp_valid.json"
+    comp_valid_file.write_text(json.dumps(cli_valid_payload), encoding="utf-8")
+    rc_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_valid_file),
+        ]
+    )
+    assert rc_ok == record_mlops_eval.EXIT_OK
+
+    # 6. Acoplamento ponta a ponta no CLI para violações da literatura (7718, 7733/7734, 7729, 7444 §5.2)
+    from reality_compiler.metric_comparability_contract import (
+        REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING,
+        REASON_7718_GRANULARITY_PARITY_MISSING,
+        REASON_7729_GATING_REMOVAL_INFLATION,
+        REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER,
+    )
+
+    def _base_inflation_dict() -> dict[str, Any]:
+        return {
+            "granularity_holdout": {
+                "evaluation_id": "cli-7718",
+                "baseline_granularity": "whole_frames",
+                "candidate_granularity": "whole_frames",
+                "spatial_parity_verified": True,
+                "same_location_temporal_holdout": True,
+                "baseline_score": 0.80,
+                "candidate_score": 0.85,
+            },
+            "domain_barrier_split": {
+                "evaluation_id": "cli-7733",
+                "generalization_claim": "composite_domain_transfer",
+                "domain_barriers": ["sensor_shift", "weather_shift"],
+                "composite_domain_barrier": True,
+                "purged_block_split": True,
+                "identifier_leakage_checked": True,
+                "purge_gap_samples": 32,
+            },
+            "alarm_reliability": {
+                "evaluation_id": "cli-7729",
+                "f1_score": 0.91,
+                "false_alarms_per_hour": 0.25,
+                "gating_enabled": True,
+                "baseline_false_alarms_per_hour": 0.40,
+                "max_false_alarms_per_hour": 0.50,
+            },
+            "sync_subset_ground_truth": {
+                "evaluation_id": "cli-7444",
+                "baseline_evaluated_subset_hash": "sha256:subset-cli",
+                "candidate_evaluated_subset_hash": "sha256:subset-cli",
+                "baseline_sync_drop_rate": 0.01,
+                "candidate_sync_drop_rate": 0.01,
+                "ground_truth_reference_type": "INDEPENDENT_GROUND_TRUTH",
+                "claims_independent_ground_truth": True,
+                "direct_ranking_claimed": True,
+            },
+        }
+
+    literature_cases: list[tuple[str, dict[str, Any], str]] = []
+
+    inf_7718 = _base_inflation_dict()
+    inf_7718["granularity_holdout"]["candidate_granularity"] = "tiles"
+    inf_7718["granularity_holdout"]["spatial_parity_verified"] = False
+    literature_cases.append(("7718", inf_7718, REASON_7718_GRANULARITY_PARITY_MISSING))
+
+    inf_7733 = _base_inflation_dict()
+    inf_7733["domain_barrier_split"]["generalization_claim"] = "zero_shot"
+    literature_cases.append(("7733", inf_7733, REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER))
+
+    inf_7729 = _base_inflation_dict()
+    inf_7729["alarm_reliability"]["gating_enabled"] = False
+    inf_7729["alarm_reliability"]["false_alarms_per_hour"] = 1.8
+    literature_cases.append(("7729", inf_7729, REASON_7729_GATING_REMOVAL_INFLATION))
+
+    inf_7444 = _base_inflation_dict()
+    inf_7444["sync_subset_ground_truth"]["ground_truth_reference_type"] = (
+        "SHARED_MAP_ODOMETRY_AGREEMENT"
+    )
+    inf_7444["sync_subset_ground_truth"]["claims_independent_ground_truth"] = True
+    literature_cases.append(("7444", inf_7444, REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING))
+
+    for tag, inflation_payload, expected_reason in literature_cases:
+        case_file = tmp_path / f"comp_{tag}.json"
+        verdict_out = tmp_path / f"verdict_{tag}.json"
+        case_file.write_text(
+            json.dumps(
+                {
+                    "baseline": _run_dict("cli-base", wall_clock=100.0),
+                    "candidate": _run_dict(f"cli-{tag}", wall_clock=90.0),
+                    "evaluation_inflation": inflation_payload,
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_case = record_mlops_eval.main(
+            [
+                "--receipt",
+                str(receipt_file),
+                "--envelope",
+                str(env_cli_file),
+                "--ledger",
+                str(tmp_path / f"cli_ledger_{tag}.jsonl"),
+                "--commit-sha",
+                COMMIT_SHA,
+                "--metric",
+                "latency_p99_ms=45.0",
+                "--metric",
+                "embedding_drift_psi=0.04",
+                "--comparability-audit-json",
+                str(case_file),
+                "--verdict-out",
+                str(verdict_out),
+            ]
+        )
+        assert rc_case == record_mlops_eval.EXIT_DRIFT_REJECTED
+        verdict_data = json.loads(verdict_out.read_text(encoding="utf-8"))
+        assert verdict_data["status"] == DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION.value
+        assert expected_reason in verdict_data["reasons"]
+
+    # Payload unificado válido com os 4 controles da literatura -> EXIT_OK
+    comp_unified_ok = tmp_path / "comp_unified_ok.json"
+    comp_unified_ok.write_text(
+        json.dumps(
+            {
+                "baseline": _run_dict("cli-base", wall_clock=100.0),
+                "candidate": _run_dict("cli-unified-ok", wall_clock=90.0),
+                "evaluation_inflation": _base_inflation_dict(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_unified_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_unified_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_unified_ok),
+        ]
+    )
+    assert rc_unified_ok == record_mlops_eval.EXIT_OK
+
+    # 7. SSOT unificado: require_literature_controls=True com evaluation_inflation (6/6) e rejeição fail-closed da chave removida literature_controls
+    from reality_compiler.metric_comparability_contract import (
+        ComparabilityPolicy,
+        MetricComparabilityError,
+        audit_metric_comparability_payload,
+    )
+
+    valid_eval_inflation = {
+        **_base_inflation_dict(),
+        "benchmark_runtime": {
+            "evaluation_id": "cli-app16042024",
+            "baseline_epochs": 100,
+            "candidate_epochs": 100,
+            "baseline_augmentations": ["crop"],
+            "candidate_augmentations": ["crop"],
+            "baseline_distillation": "none",
+            "candidate_distillation": "none",
+            "baseline_hardware_profile": "A100-80GB-SXM4",
+            "candidate_hardware_profile": "A100-80GB-SXM4",
+            "compute_reporting_mode": "wall_clock_profile",
+            "wall_clock_latency_ms": 11.2,
+            "throughput_items_per_sec": 310.0,
+            "peak_memory_mb": 4096.0,
+            "direct_table_ranking_claimed": True,
+        },
+        "subgroup_confusion": {
+            "evaluation_id": "cli-s25123762",
+            "subgroup_metrics": {"majority": {"recall": 0.90}, "minority": {"recall": 0.85}},
+            "minority_class_name": "minority",
+            "minority_class_confusion_matrix": {"tp": 40, "fp": 4, "tn": 146, "fn": 10},
+        },
+    }
+    lit_strict_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict("cli-lit-strict-ok", wall_clock=90.0),
+        "policy": {"require_literature_controls": True},
+        "evaluation_inflation": valid_eval_inflation,
+    }
+    lit_strict_receipt = audit_metric_comparability_payload(lit_strict_payload)
+    assert lit_strict_receipt.passed is True
+    assert lit_strict_receipt.reasons == ()
+    assert ComparabilityPolicy(require_literature_controls=True).require_literature_controls is True
+
+    comp_lit_strict_file = tmp_path / "comp_lit_strict_ok.json"
+    comp_lit_strict_file.write_text(json.dumps(lit_strict_payload), encoding="utf-8")
+    rc_lit_strict_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_lit_strict_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_lit_strict_file),
+        ]
+    )
+    assert rc_lit_strict_ok == record_mlops_eval.EXIT_OK
+
+    # Payload legado contendo a chave removida literature_controls -> rejeitado fail-closed
+    legacy_payload = {
+        **lit_strict_payload,
+        "literature_controls": {},
+    }
+    with pytest.raises(MetricComparabilityError) as exc_legacy:
+        audit_metric_comparability_payload(legacy_payload)
+    assert exc_legacy.value.reason == "unknown_comparability_payload_fields"
+
+    comp_legacy_file = tmp_path / "comp_legacy_lit_controls.json"
+    comp_legacy_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    rc_legacy = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_legacy.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_legacy_file),
+        ]
+    )
+    assert rc_legacy == record_mlops_eval.EXIT_CONTRACT_ERROR
+
+
+def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recibos JCS emitidos pelos adaptadores granulares do Eixo 4 são consumidos diretamente por DriftEnvelope."""
+    python_root = str(REPO_ROOT / "python")
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
+
+    from arkhe_runtime.mlops_tracking import (
+        MetricComparabilityVerdict,
+        evaluate_drift_envelope,
+    )
+    from reality_compiler.metric_comparability_contract import (
+        METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
+        AlarmReliabilitySpec,
+        DomainBarrierSplitSpec,
+        DomainGeneralizationClaim,
+        EvaluationGranularity,
+        GranularityHoldoutSpec,
+        MetricComparabilityReceipt,
+        audit_alarm_reliability,
+        audit_domain_barrier_split,
+        audit_granularity_holdout,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+
+    granular_receipts = (
+        audit_granularity_holdout(
+            GranularityHoldoutSpec(
+                evaluation_id="drift-gran-7718",
+                baseline_granularity=EvaluationGranularity.WHOLE_FRAMES,
+                candidate_granularity=EvaluationGranularity.WHOLE_FRAMES,
+                spatial_parity_verified=True,
+                same_location_temporal_holdout=True,
+                baseline_score=0.82,
+                candidate_score=0.87,
+            )
+        ),
+        audit_domain_barrier_split(
+            DomainBarrierSplitSpec(
+                evaluation_id="drift-domain-7733",
+                generalization_claim=DomainGeneralizationClaim.COMPOSITE_DOMAIN_TRANSFER,
+                domain_barriers=("sensor_vendor_shift", "weather_shift"),
+                composite_domain_barrier=True,
+                purged_block_split=True,
+                identifier_leakage_checked=True,
+                purge_gap_samples=32,
+            )
+        ),
+        audit_alarm_reliability(
+            AlarmReliabilitySpec(
+                evaluation_id="drift-alarm-7729",
+                f1_score=0.92,
+                false_alarms_per_hour=0.20,
+                gating_enabled=True,
+                baseline_false_alarms_per_hour=0.35,
+                max_false_alarms_per_hour=0.50,
+            )
+        ),
+    )
+
+    for idx, receipt in enumerate(granular_receipts):
+        assert isinstance(receipt, MetricComparabilityReceipt)
+        assert isinstance(receipt, MetricComparabilityVerdict)
+        assert receipt.schema_version == METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
+        assert receipt.passed is True
+
+        envelope = DriftEnvelope(
+            max_latency_p99_ms=100.0,
+            max_embedding_drift_psi=0.20,
+            comparability_audit_receipt_digest=receipt.receipt_digest,
+        )
+        record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-granular-adapter-{idx}",
+            experiment_name="axis4-granular-adapters",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"adapter_index": str(idx)},
+            metrics={
+                "latency_p99_ms": 42.0,
+                "embedding_drift_psi": 0.04,
+                "comparability_audit_passed": 1.0,
+            },
+            recorded_at=RECORDED_AT + idx,
+            comparability_audit_receipt_digest=receipt.receipt_digest,
+            artifact_digests={"comparability_audit_receipt_sha256": receipt.receipt_digest},
+        )
+        verdict = evaluate_drift_envelope(
+            record,
+            envelope,
+            checked_at=RECORDED_AT + 100 + idx,
+            comparability_verdict=receipt,
+        )
+        assert verdict.passed is True
+        assert verdict.status is DriftVerdictStatus.PASS
+
+    # Adulteração de digest no envelope contra recibo granular -> rejeição fail-closed
+    first_receipt = granular_receipts[0]
+    mismatched_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=_hex64("d"),
+    )
+    record_ok = EvalRunRecord.from_model_manifest(
+        run_id="eval-granular-adapter-mismatch",
+        experiment_name="axis4-granular-adapters",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"adapter_index": "mismatch"},
+        metrics={
+            "latency_p99_ms": 42.0,
+            "embedding_drift_psi": 0.04,
+            "comparability_audit_passed": 1.0,
+        },
+        recorded_at=RECORDED_AT + 50,
+        comparability_audit_receipt_digest=first_receipt.receipt_digest,
+    )
+    verdict_mismatch = evaluate_drift_envelope(
+        record_ok,
+        mismatched_envelope,
+        checked_at=RECORDED_AT + 150,
+        comparability_verdict=first_receipt,
+    )
+    assert verdict_mismatch.passed is False
+    assert verdict_mismatch.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons
+
+
+_MALFORMED_S3_URLS = (
+    "s3://",
+    "s3:///",
+    "s3://bucket\r\nX-Injected: 1",
+    "s3://user:pass@bucket/path",
+    "s3://bucket/path?query=1#frag",
+    "s3://bucket/path with spaces",
+    "s3://INVALID_BUCKET/prefix",
+    "s3://INVALID-BUCKET/prefix",
+    "s3://bucket:9000/path",
+    "s3://bad..bucket/path",
+    "S3://arkhe-mlops/dvc",
+    "s3://a/prefix",
+)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    (*_MALFORMED_S3_URLS, "s3://arkhe-mlops/dvc\n", " s3://arkhe-mlops/dvc "),
+)
+def test_mlflow_tag_schema_rejects_malformed_s3_urls(bad_url: str) -> None:
+    """Teste consumidor fail-closed: MlflowTagSchema rejeita URLs S3 malformadas."""
+    valid_hash = hashlib.sha256(b"manifest-s3-check").hexdigest()
+    with pytest.raises(MlopsConfigError):
+        MlflowTagSchema(
+            repo="arkhe-chain",
+            git_commit="b" * 40,
+            dvc_manifest_sha256=valid_hash,
+            dvc_remote="local-minio",
+            dvc_bucket_url=bad_url,
+            eval_gate_status="pending",
+        )
+
+
+@pytest.mark.parametrize("bad_url", _MALFORMED_S3_URLS)
+def test_load_dvc_remote_config_rejects_malformed_s3_urls(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    """Teste consumidor fail-closed: load_dvc_remote_config rejeita URLs S3 malformadas."""
+    # Em formato INI, linhas de continuação mais indentadas que a chave preservam a quebra de linha no valor.
+    ini_url_value = bad_url.replace("\n", "\n        ")
+    bad_cfg = tmp_path / "config"
+    bad_cfg.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        f"    url = {ini_url_value}\n"
+        "    endpointurl = http://127.0.0.1:9000\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MlopsConfigError):
+        load_dvc_remote_config(bad_cfg)
+
+
+def test_hex_validation_rejects_trailing_newline_and_whitespace() -> None:
+    """Teste fail-closed: validação hex F0.1 rejeita newline, whitespace e maiúsculas sem strip silencioso."""
+    from arkhe_runtime.mlops_tracking import (
+        MlopsTrackingError,
+        _require_non_zero_hex,
+        _validate_hex_digest,
+    )
+
+    valid_64 = "a" * 64
+    valid_40 = "b" * 40
+    assert _require_non_zero_hex(valid_64, "digest") == valid_64
+    assert _validate_hex_digest(valid_64, length=64, field_name="digest") == valid_64
+    assert _validate_hex_digest(valid_40, length=40, field_name="git_commit") == valid_40
+
+    bad_hex_64_cases = (
+        "a" * 64 + "\n",
+        "a" * 64 + "\r",
+        "  " + "a" * 64 + "\t",
+        " " + "a" * 64,
+        "A" * 64,
+    )
+    for bad_hex in bad_hex_64_cases:
+        with pytest.raises(MlopsTrackingError) as exc_req:
+            _require_non_zero_hex(bad_hex, "digest")
+        assert exc_req.value.reason == "invalid_digest"
+
+        with pytest.raises(MlopsConfigError):
+            _validate_hex_digest(bad_hex, length=64, field_name="dvc_manifest_sha256")
+
+        with pytest.raises(MlopsConfigError):
+            MlflowTagSchema(
+                repo="arkhe-chain",
+                git_commit=valid_40,
+                dvc_manifest_sha256=bad_hex,
+                dvc_remote="local-minio",
+                dvc_bucket_url="s3://arkhe-mlops/dvc",
+            )
+
+    bad_hex_40_cases = (
+        "a" * 40 + "\n",
+        "a" * 40 + "\r",
+        "  " + "a" * 40 + "\t",
+        "A" * 40,
+    )
+    for bad_commit in bad_hex_40_cases:
+        with pytest.raises(MlopsConfigError):
+            _validate_hex_digest(bad_commit, length=40, field_name="git_commit")
+
+        with pytest.raises(MlopsConfigError):
+            MlflowTagSchema(
+                repo="arkhe-chain",
+                git_commit=bad_commit,
+                dvc_manifest_sha256=valid_64,
+                dvc_remote="local-minio",
+                dvc_bucket_url="s3://arkhe-mlops/dvc",
+            )

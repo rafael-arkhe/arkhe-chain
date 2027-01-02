@@ -14,6 +14,7 @@ evm-anchor = ["dep:arkhe-telemetry", "dep:reqwest", "dep:sha3", "arkhe-core/egre
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-strict-json = { path = "../../kernel/arkhe-strict-json" }
 arkhe-mmr.workspace = true
 blake3.workspace = true
 async-trait.workspace = true

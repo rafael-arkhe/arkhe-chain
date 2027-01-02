@@ -1,0 +1,122 @@
+{
+  "schema_version": "arkhe.strict_json.f01.golden_vectors.v1",
+  "default_max_json_depth": 32,
+  "vectors": [
+    {
+      "id": "F01-OK-001",
+      "description": "Objeto aninhado válido com escalares heterogêneos dentro do limite de profundidade",
+      "input": "{\"a\":{\"b\":[1,true,null,\"ok\"]}}",
+      "max_depth": 3,
+      "expected": "ok"
+    },
+    {
+      "id": "F01-OK-002",
+      "description": "Escalar na raiz com max_depth=0 é aceito",
+      "input": "\"arkhe\"",
+      "max_depth": 0,
+      "expected": "ok"
+    },
+    {
+      "id": "F01-OK-003",
+      "description": "Profundidade exata no limite padrão (32 níveis de objetos)",
+      "input": "{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+      "max_depth": 32,
+      "expected": "ok"
+    },
+    {
+      "id": "F01-OK-004",
+      "description": "Profundidade exata em arrays aninhados (3 níveis)",
+      "input": "[[[1]]]",
+      "max_depth": 3,
+      "expected": "ok"
+    },
+    {
+      "id": "F01-ERR-DUP-001",
+      "description": "Chave duplicada na raiz do objeto",
+      "input": "{\"a\":1,\"a\":2}",
+      "max_depth": 32,
+      "expected": "duplicate_key",
+      "expected_key": "a"
+    },
+    {
+      "id": "F01-ERR-DUP-002",
+      "description": "Chave duplicada em objeto aninhado dentro de array",
+      "input": "{\"outer\":[{\"x\":1,\"x\":2}]}",
+      "max_depth": 32,
+      "expected": "duplicate_key",
+      "expected_key": "x"
+    },
+    {
+      "id": "F01-ERR-DUP-003",
+      "description": "Chave duplicada via escape Unicode",
+      "input": "{\"a\":1,\"\\u0061\":2}",
+      "max_depth": 32,
+      "expected": "duplicate_key",
+      "expected_key": "a"
+    },
+    {
+      "id": "F01-ERR-NFC-001",
+      "description": "Colisão Unicode NFC entre U+00E9 (pré-composto) e U+0065 U+0301 (decomposto)",
+      "input": "{\"café\":1,\"cafe\u0301\":2}",
+      "max_depth": 32,
+      "expected": "duplicate_key",
+      "expected_key": "café"
+    },
+    {
+      "id": "F01-ERR-DEPTH-001",
+      "description": "Objeto excedendo limite explícito de profundidade (2 > 1)",
+      "input": "{\"a\":{\"b\":1}}",
+      "max_depth": 1,
+      "expected": "max_depth_exceeded"
+    },
+    {
+      "id": "F01-ERR-DEPTH-002",
+      "description": "Array aninhado excedendo limite explícito de profundidade (3 > 2)",
+      "input": "[[[1]]]",
+      "max_depth": 2,
+      "expected": "max_depth_exceeded"
+    },
+    {
+      "id": "F01-ERR-DEPTH-003",
+      "description": "Profundidade 33 excede DEFAULT_MAX_JSON_DEPTH (32)",
+      "input": "{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+      "max_depth": 32,
+      "expected": "max_depth_exceeded"
+    },
+    {
+      "id": "F01-ERR-TRAILING-001",
+      "description": "Tokens JSON concatenados após objeto raiz",
+      "input": "{\"a\":1}{\"b\":2}",
+      "max_depth": 32,
+      "expected": "trailing_data"
+    },
+    {
+      "id": "F01-ERR-TRAILING-002",
+      "description": "Tokens remanescentes após escalar raiz",
+      "input": "1 2",
+      "max_depth": 32,
+      "expected": "trailing_data"
+    },
+    {
+      "id": "F01-ERR-SYNTAX-001",
+      "description": "JSON truncado",
+      "input": "{\"a\":1",
+      "max_depth": 32,
+      "expected": "syntax"
+    },
+    {
+      "id": "F01-ERR-SYNTAX-002",
+      "description": "Número não-finito NaN proibido em RFC 8259",
+      "input": "NaN",
+      "max_depth": 32,
+      "expected": "syntax"
+    },
+    {
+      "id": "F01-ERR-SYNTAX-003",
+      "description": "Entrada vazia",
+      "input": "",
+      "max_depth": 32,
+      "expected": "syntax"
+    }
+  ]
+}

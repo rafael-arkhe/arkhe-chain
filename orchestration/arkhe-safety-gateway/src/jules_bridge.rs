@@ -12,12 +12,12 @@ use crate::jules_wire::{
     read_frame, sign_rejection_receipt, write_frame, ContentHash, SidecarEvalRequest,
     SidecarEvalResponse, MAX_IPC_FRAME_BYTES,
 };
+use arkhe_safety_transport::{HardenedUnixListener, HardenedUnixListenerConfig};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 
 pub const DEFAULT_SIDECAR_FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,7 +147,7 @@ impl JulesBridge {
             .await
             .map_err(|e| format!("sidecar_read_failed:{e}"))?;
 
-        serde_json::from_slice::<SidecarEvalResponse>(&raw_resp)
+        arkhe_core::canonical::from_strict_json_slice::<SidecarEvalResponse>(&raw_resp)
             .map_err(|e| format!("sidecar_invalid_json:{e}"))
     }
 }
@@ -155,33 +155,43 @@ impl JulesBridge {
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Abre o socket Unix (`0o600`) do gateway federado para `arkhe-jules-daemon`.
+/// Abre o socket Unix endurecido (`0o600`, `SO_PEERCRED` obrigatório e semáforo pré-spawn)
+/// do gateway federado para `arkhe-jules-daemon`.
 pub async fn serve_jules_bridge(
     socket_path: &Path,
     bridge: Arc<JulesBridge>,
+    allowed_peer_uids: Vec<u32>,
+    max_concurrent_connections: usize,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
+    let config = HardenedUnixListenerConfig {
+        allowed_peer_uids,
+        max_concurrent_connections,
+        read_timeout: io_timeout,
+        ..HardenedUnixListenerConfig::default()
+    };
+    serve_jules_bridge_with_config(socket_path, bridge, config, shutdown_rx, drain_timeout).await
+}
+
+/// Abre o socket Unix endurecido do gateway federado com configuração explícita de
+/// [`HardenedUnixListenerConfig`].
+pub async fn serve_jules_bridge_with_config(
+    socket_path: &Path,
+    bridge: Arc<JulesBridge>,
+    listener_config: HardenedUnixListenerConfig,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("falha ao criar diretório do socket do gateway: {e}"))?;
-        }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
+    let listener = HardenedUnixListener::bind(socket_path, listener_config).map_err(|e| {
         format!(
-            "falha ao vincular socket Unix do gateway {}: {e}",
+            "falha ao vincular socket Unix endurecido do gateway {}: {e}",
             socket_path.display()
         )
     })?;
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("falha ao restringir permissões do socket do gateway: {e}"))?;
 
     let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
-    let sock_cleanup = socket_path.to_path_buf();
     let handle = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -196,13 +206,15 @@ pub async fn serve_jules_bridge(
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((mut stream, _)) = accepted else {
+                    let Ok(conn) = accepted else {
                         break;
                     };
                     let bridge = Arc::clone(&bridge);
                     tasks.spawn(async move {
                         let started = std::time::Instant::now();
-                        let Ok(raw_req) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await
+                        let (mut reader, mut writer, guard) = conn.into_split();
+                        let read_timeout = guard.read_timeout();
+                        let Ok(raw_req) = read_frame(&mut reader, MAX_IPC_FRAME_BYTES, read_timeout).await
                         else {
                             let elapsed = started.elapsed();
                             arkhe_telemetry::record_rpc_duration("jules_evaluate", "error", elapsed);
@@ -214,7 +226,11 @@ pub async fn serve_jules_bridge(
                             );
                             return;
                         };
-                        let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&raw_req) else {
+                        let Ok(req) =
+                            arkhe_core::canonical::from_strict_json_slice::<SidecarEvalRequest>(
+                                &raw_req,
+                            )
+                        else {
                             let elapsed = started.elapsed();
                             arkhe_telemetry::record_rpc_duration("jules_evaluate", "error", elapsed);
                             arkhe_observability::record_rpc_request(
@@ -233,7 +249,7 @@ pub async fn serve_jules_bridge(
                         };
                         if let Ok(encoded) = serde_json::to_vec(&resp) {
                             let _ =
-                                write_frame(&mut stream, &encoded, MAX_IPC_FRAME_BYTES, io_timeout).await;
+                                write_frame(&mut writer, &encoded, MAX_IPC_FRAME_BYTES, io_timeout).await;
                         }
                         let elapsed = started.elapsed();
                         arkhe_telemetry::record_rpc_duration("jules_evaluate", status, elapsed);
@@ -243,6 +259,7 @@ pub async fn serve_jules_bridge(
                             status,
                             elapsed,
                         );
+                        drop(guard);
                     });
                 }
             }
@@ -254,7 +271,6 @@ pub async fn serve_jules_bridge(
         .await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-        let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)

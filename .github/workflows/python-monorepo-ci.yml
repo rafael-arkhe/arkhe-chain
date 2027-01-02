@@ -26,6 +26,9 @@ jobs:
       stage2_cuda_affected: ${{ steps.detect_stage2_cuda.outputs.affected }}
       fpv_flight_config_affected: ${{ steps.detect_fpv_flight_config.outputs.affected }}
       arkhe_qgen_affected: ${{ steps.detect_arkhe_qgen.outputs.affected }}
+      e01_operator_review_affected: ${{ steps.detect_e01_operator_review.outputs.affected }}
+      external_citation_review_affected: ${{ steps.detect_external_citation_review.outputs.affected }}
+      triage_review_integrity_affected: ${{ steps.detect_triage_review_integrity.outputs.affected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,6 +76,7 @@ jobs:
           extra-paths: |
             schemas/flight-config/**
             scripts/flight_config_normalizer.py
+            scripts/verify_fpv_gate_parity.py
             tests/test_flight_config_schemas.py
             ops/aerial-sim/**
             scripts/tests/test_aerial_sim.py
@@ -84,6 +88,35 @@ jobs:
           extra-paths: |
             docs/contracts/ARKHE-QGEN*
             tests/test_arkhe_qgen_*.py
+            .github/workflows/python-monorepo-ci.yml
+      - name: Detect E01 operator review validator and template affected paths
+        id: detect_e01_operator_review
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          extra-paths: |
+            scripts/placeholder_markers.py
+            scripts/validate_e01_operator_review.py
+            scripts/tests/test_validate_e01_operator_review.py
+            config/e01-operator-review-template.json
+            .github/workflows/python-monorepo-ci.yml
+      - name: Detect external citation review grader and test suite affected paths
+        id: detect_external_citation_review
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          extra-paths: |
+            scripts/grade_external_citation_review.py
+            scripts/prepare_external_citation_review.py
+            scripts/tests/test_external_citation_review.py
+            .github/workflows/python-monorepo-ci.yml
+      - name: Detect triage review integrity scripts, tests and run-01 evidence affected paths
+        id: detect_triage_review_integrity
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          extra-paths: |
+            scripts/prepare_triage_review.py
+            scripts/evaluate_triage.py
+            scripts/tests/test_prepare_triage_review.py
+            docs/evidence/local/2026-10-17/triage-evaluation/run-01/**
             .github/workflows/python-monorepo-ci.yml
 
   stage2-cuda-regression:
@@ -132,7 +165,12 @@ jobs:
       - name: Run FPV flight config schema and aerial-sim pytest suites
         run: |
           uv run --no-project --with pytest==9.2.0 --with jsonschema==4.23.0 \
-            pytest tests/test_flight_config_schemas.py scripts/tests/test_aerial_sim.py -v
+            python -O -m pytest tests/test_flight_config_schemas.py scripts/tests/test_aerial_sim.py -v
+
+      - name: Verify FPV gate rule catalog and differential parity (fail-closed)
+        run: |
+          uv run --no-project --with jsonschema==4.23.0 \
+            python -O scripts/verify_fpv_gate_parity.py
 
   arkhe-qgen-contracts:
     name: ARKHE-QGEN Contract Suites (Fail-Closed)
@@ -154,10 +192,83 @@ jobs:
       - name: Install uv
         run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
 
-      - name: Run ARKHE-QGEN contract pytest suites
+      - name: Run ARKHE-QGEN contract pytest suites (python -O fail-closed)
         run: |
           uv run --no-project --with pytest==9.2.0 --with jsonschema==4.23.0 \
-            pytest tests/test_arkhe_qgen_*.py -v
+            python -O -m pytest tests/test_arkhe_qgen_*.py -v
+
+  e01-operator-review-validator:
+    name: E01 Operator Review Validator & Template Gate
+    needs: changes
+    if: needs.changes.outputs.e01_operator_review_affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned pytest
+        run: python -m pip install --no-cache-dir pytest==9.2.0
+
+      - name: Run E01 operator review validator test suite and template --allow-pending check
+        run: |
+          pytest --noconftest -q scripts/tests/test_validate_e01_operator_review.py
+          python scripts/validate_e01_operator_review.py config/e01-operator-review-template.json --allow-pending
+
+  external-citation-review-grader:
+    name: External Citation Review Grader Gate (Fail-Closed)
+    needs: changes
+    if: needs.changes.outputs.external_citation_review_affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned pytest
+        run: python -m pip install --no-cache-dir pytest==9.2.0
+
+      - name: Run external citation review grader test suite (python -O fail-closed)
+        run: python -O -m pytest --noconftest -q scripts/tests/test_external_citation_review.py
+
+  triage-review-integrity:
+    name: Triage Review Integrity Gate (Fail-Closed)
+    needs: changes
+    if: needs.changes.outputs.triage_review_integrity_affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned pytest
+        run: python -m pip install --no-cache-dir pytest==9.2.0
+
+      - name: Run triage review integrity test suite and --verify (python -O fail-closed)
+        run: |
+          python -O -m pytest --noconftest -q scripts/tests/test_prepare_triage_review.py
+          python -O scripts/prepare_triage_review.py --verify
 
   pretraining-shard-verifier:
     name: Pretraining Shard Verifier & Formal Model Pin Gate
@@ -237,20 +348,8 @@ jobs:
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
-      - name: Run Reality Compiler stdlib-only test suite
-        run: PYTHONPATH=python pytest -v python/reality_compiler/tests
-
-      - name: Run PRESTO anti-leakage and circular ablation consumer suite
-        run: PYTHONPATH=python pytest -v python/reality_compiler/tests/test_presto_anti_leakage_consumer.py
-
-      - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
-
-      - name: Run PdM Industry 4.0 epistemic contract consumer suite (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_pdm_epistemic_contract.py
-
-      - name: Run EMW Fronts 1-7 fail-closed VVUQ and multiscale auditor suites (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py
+      - name: Run Reality Compiler stdlib-only test suite (python -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests
 
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
@@ -544,9 +643,9 @@ jobs:
         run: |
           uv run --frozen --no-sync pytest cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py -v
 
-      - name: Run ARKHE-QGEN fail-closed contract test suites
+      - name: Run ARKHE-QGEN fail-closed contract test suites (python -O)
         run: |
-          uv run --frozen --no-sync pytest tests/test_arkhe_qgen_*.py -v
+          uv run --frozen --no-sync python -O -m pytest tests/test_arkhe_qgen_*.py -v
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:

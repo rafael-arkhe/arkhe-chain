@@ -1727,13 +1727,13 @@ mod tests {
   "payload": {"counts_total": 2},
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
-    "signature_hex": "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
+    "payload_sha256": "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
+    "signature_hex": "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8",
     "signed_at": "2026-12-30T12:00:00Z",
     "signer_id": "arkhe-rf-aer-simulator"
   },
   "provider": "qiskit_aer_simulator",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "sdk_version": "qiskit==2.6.3",
   "seed": 7,
   "shots": 128
@@ -1749,7 +1749,7 @@ mod tests {
         assert_eq!(verdict["authority_proof_granted"], false);
         assert_eq!(
             verdict["payload_sha256"],
-            "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146"
+            "aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8"
         );
 
         // Barreira de autoridade sem recibo deve falhar fechado.
@@ -1761,7 +1761,7 @@ mod tests {
         let receipt_path = dir.join("receipt.json");
         std::fs::write(
             &receipt_path,
-            r#"{"verifier_id":"arkhe-independent-verifier-cli","evidence_digest_sha256":"e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146"}"#,
+            r#"{"verifier_id":"arkhe-independent-verifier-cli","evidence_digest_sha256":"aac6e76672504e5cf567ad4432f9ab3c244f538214fd35d9848c983ceac52ef8"}"#,
         )
         .unwrap();
         let auth_verdict = run_verify_quantum_envelope(
@@ -1799,6 +1799,94 @@ mod tests {
         let err = run_verify_quantum_envelope(no_cal_path.to_str().unwrap(), None, false)
             .expect_err("local_aer_noisy sem calibration_timestamp deve falhar fechado");
         assert!(format!("{err:#}").contains("calibration_timestamp obrigatório"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_verify_quantum_envelope_rejects_tampered_payload_and_plasma_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verify-quantum-envelope-adversarial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ideal_valid_json = r#"{
+  "authority_eligible": false,
+  "backend_name": "statevector_sampler",
+  "calibration_timestamp": null,
+  "circuit_hash": "dd3c9a0f5ca76638791446e5eaea7dd2ebe950aa662d7cc57e7402acb0a5f8aa",
+  "circuit_ir_format": "openqasm3",
+  "execution_regime": "local_aer_ideal",
+  "noise_model_applied": false,
+  "payload": {"counts_total": 2},
+  "provenance_signature": {
+    "algorithm": "sha256-envelope-digest-v1",
+    "payload_sha256": "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
+    "signature_hex": "e82a8591c3cd7be6e2fc6387dfa5c875d19931cf27b9ee397c636c636b62644b",
+    "signed_at": "2026-12-30T12:00:00Z",
+    "signer_id": "arkhe-rf-statevector-sampler"
+  },
+  "provider": "qiskit_statevector_sampler",
+  "schema_version": "1.1.0",
+  "sdk_version": "qiskit==2.6.3",
+  "seed": 7,
+  "shots": 128
+}"#;
+
+        // 1. Mutação de payload sem re-assinar (fidelity + fake_claim) -> rejeitada fail-closed.
+        let mut tampered_payload: serde_json::Value =
+            serde_json::from_str(ideal_valid_json).unwrap();
+        tampered_payload["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("fidelity".to_string(), serde_json::json!(0.999999));
+        tampered_payload["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("fake_claim".to_string(), serde_json::json!("forged"));
+        let tampered_path = dir.join("tampered_payload.json");
+        std::fs::write(&tampered_path, tampered_payload.to_string()).unwrap();
+        let err = run_verify_quantum_envelope(tampered_path.to_str().unwrap(), None, false)
+            .expect_err("mutação de payload sem re-assinar deve falhar fechado");
+        assert!(format!("{err:#}").contains("integridade do payload violada"));
+
+        // 2. plasma_noise=true / density_perturb=0.25 em local_aer_ideal -> rejeitado fail-closed.
+        let mut plasma_ideal: serde_json::Value = serde_json::from_str(ideal_valid_json).unwrap();
+        plasma_ideal["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("plasma_noise".to_string(), serde_json::Value::Bool(true));
+        plasma_ideal["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("density_perturb".to_string(), serde_json::json!(0.25));
+        let plasma_path = dir.join("plasma_ideal.json");
+        std::fs::write(&plasma_path, plasma_ideal.to_string()).unwrap();
+        let err = run_verify_quantum_envelope(plasma_path.to_str().unwrap(), None, false)
+            .expect_err("plasma_noise em local_aer_ideal deve falhar fechado");
+        assert!(format!("{err:#}").contains("perturbação de plasma"));
+
+        // 3. Adulteração de payload.circuit_source em historical_archive=true -> rejeitada fail-closed.
+        let historical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../python/packages/arkhe-quantum-validator/historical/circuit_513_encoding.envelope.json");
+        let historical_raw = std::fs::read_to_string(&historical_path)
+            .expect("envelope histórico circuit_513_encoding.envelope.json presente");
+        let verified_hist =
+            run_verify_quantum_envelope(historical_path.to_str().unwrap(), None, false)
+                .expect("envelope histórico v1.1.0 íntegro deve passar");
+        assert_eq!(verified_hist["schema_version"], "1.1.0");
+
+        let mut tampered_hist: serde_json::Value =
+            serde_json::from_str(&historical_raw).expect("JSON histórico válido");
+        tampered_hist["payload"]["circuit_source"] =
+            serde_json::Value::String("OPENQASM 2.0;\nqreg q[1];\nx q[0];\n".to_string());
+        let tampered_hist_path = dir.join("tampered_historical.json");
+        std::fs::write(&tampered_hist_path, tampered_hist.to_string()).unwrap();
+        let err = run_verify_quantum_envelope(tampered_hist_path.to_str().unwrap(), None, false)
+            .expect_err("adulteração de circuit_source histórico deve falhar fechado");
+        assert!(format!("{err:#}").contains("envelope histórico violada"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

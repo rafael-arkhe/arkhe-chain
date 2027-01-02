@@ -21,7 +21,7 @@ Toda afirmação sobre artefatos, containers, modelos ou integridade neste contr
 | Nível | Identificação Epistêmica (pt-BR / EN) | Significado Normativo | Estado Atual neste Contrato |
 | --- | --- | --- | --- |
 | **Nível 1** | **Identidade selecionada** (*selected identity*) | Identificação nominal de amostra, coleção de leituras, acesso de referência, versão de truth set e ferramentas candidatas escolhidas para o escopo `QGEN-SRQ-001`. | Parcialmente fixado documentalmente |
-| **Nível 2** | **Integridade publicada / evidência documental** (*published documentary evidence*) | Metadados, snapshots de índices oficiais, digests OCI de manifesto ou MD5 secundários reportados em documentação oficial, API direta de registro ou referência secundária **sem** download de dados brutos, `pull` ou recálculo local de FASTQs/containers. Não constitui validação criptográfica local. | Parcialmente disponível (contagem multi-canal dos `sequence.index` e `reads/` reproduzida em 2026-12-31; `SAMtools 1.25` promovido para `REGISTRY_API_VERIFIED` via API direta do Quay; `DeepVariant 1.10.0` OCI documental; release `bwa-mem2/bwa-mem2` `v2.3` verificada documentalmente; Truth VCF MD5 apenas como evidência secundária) |
+| **Nível 2** | **Integridade publicada / evidência documental** (*published documentary evidence*) | Metadados, snapshots de índices oficiais, digests OCI de manifesto ou MD5 secundários reportados em documentação oficial, API direta de registro ou referência secundária **sem** download de dados brutos, `pull` ou recálculo local de FASTQs/containers. Não constitui validação criptográfica local. | Parcialmente disponível (contagem multi-canal dos `sequence.index` e `reads/` reproduzida em 2026-12-31; `DeepVariant 1.10.0` e `GATK 4.7.0.0` via API direta do Docker Hub e `BWA-MEM2 2.3`, `SAMtools 1.25`, `BCFtools 1.25`, `HTSlib 1.25` e `hap.py 0.3.15` via API direta do Quay promovidos para `REGISTRY_API_VERIFIED`; release `bwa-mem2/bwa-mem2` `v2.3` verificada documentalmente; Truth VCF MD5 apenas como evidência secundária) |
 | **Nível 3** | **Integridade verificada localmente** (*locally verified integrity*) | Aquisição local auditada, verificação de tamanho em bytes, conferência de MD5 de origem (quando aplicável) e cálculo local independente de `SHA-256` em disco/runtime isolado. | **Não realizado** (`DATASET_INTEGRITY=NOT_VERIFIED`, `LOCAL_PULL=NOT_PERFORMED`) |
 | **Nível 4** | **Lock criptográfico** (*cryptographic lock*) | Congelamento imutável e assinado de todos os artefatos (`DL-001..DL-013`), containers, pesos de modelo e SBOM no manifesto `qgen_hg002_dataset_lock.json` após aprovação dos portões `DL-G01..DL-G08`, execução de `QGEN-DL-AT-001..022` e encerramento de `DL-B01..DL-B17`. | **Não estabelecido** (`DATASET_LOCK=NOT_ESTABLISHED`, `FREEZE=NOT_AUTHORIZED`) |
 
@@ -48,12 +48,12 @@ Todas as **38 flags de estado final** abaixo são normativas, imutáveis neste r
 - `TRUTH_VCF_SHA256=NOT_COMPUTED`
 - `TRUTH_TBI_SHA256=NOT_COMPUTED`
 - `TRUTH_BED_SHA256=NOT_COMPUTED`
-- `DEEPVARIANT_OCI_DIGEST=DOCUMENTED`
-- `GATK_OCI_DIGEST=INCOMPLETE`
-- `BWA_MEM2_OCI_DIGEST=NOT_PINNED`
+- `DEEPVARIANT_OCI_DIGEST=REGISTRY_API_VERIFIED`
+- `GATK_OCI_DIGEST=REGISTRY_API_VERIFIED`
+- `BWA_MEM2_OCI_DIGEST=REGISTRY_API_VERIFIED`
 - `SAMTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED`
-- `BCFTOOLS_OCI_DIGEST=NOT_PINNED`
-- `HTSLIB_OCI_DIGEST=NOT_PINNED`
+- `BCFTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED`
+- `HTSLIB_OCI_DIGEST=REGISTRY_API_VERIFIED`
 - `MODEL_SHA256=NOT_COMPUTED`
 - `DATASET_ACQUISITION=NOT_AUTHORIZED`
 - `DATASET_INTEGRITY=NOT_VERIFIED`
@@ -74,13 +74,18 @@ Todas as **38 flags de estado final** abaixo são normativas, imutáveis neste r
 ### 1.3 Regra Absoluta de Evidência Documental vs. Verificação Local (Zero Hashes Locais Fabricados)
 
 1. **Zero aquisições locais e zero pulls de imagem:** nenhum arquivo FASTQ, FASTA de referência, VCF/TBI/BED de verdade-base, peso de modelo ou imagem OCI foi baixado ou verificado localmente (`DATASET_ACQUISITION=NOT_AUTHORIZED`, `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`).
-2. **Allowlist estrita de evidência documental/secundária:** os únicos digests externos citados neste documento pertencem estritamente ao **Nível 2 (Integridade publicada / evidência documental)** (4 SHA-256 + 1 MD5):
-   - Digest OCI de manifesto documental do `google/deepvariant:1.10.0` (`linux/amd64`): `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`;
+2. **Allowlist estrita de evidência documental/secundária:** os únicos digests externos citados neste documento pertencem estritamente ao **Nível 2 (Integridade publicada / evidência documental)** (9 SHA-256 + 1 MD5):
+   - Digest OCI verificado via API direta do Docker Hub (`hub.docker.com` v2 + OCI v2) do `google/deepvariant:1.10.0` (`linux/amd64`): `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`;
+   - Digest OCI verificado via API direta do Docker Hub (`hub.docker.com` v2 + OCI v2) do `broadinstitute/gatk:4.7.0.0` (`linux/amd64`): `sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891`;
+   - Digest OCI verificado via API direta do registro Quay (`quay.io` v1 + OCI v2) do `quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0`: `sha256:374f4b910b4b04d32772fccd4cab1cdcd0758356856a960cfa8b1edebfd38c9f`;
    - Digest OCI verificado via API direta do registro Quay (`quay.io` v1 + OCI v2) do `quay.io/biocontainers/samtools:1.25--h9dcdb79_0`: `sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1`;
+   - Digest OCI verificado via API direta do registro Quay (`quay.io` v1 + OCI v2) do `quay.io/biocontainers/bcftools:1.25--h118bc1c_1` (`linux/amd64`): `sha256:8c35865074cbcbeb59217e9cf1f7819ccc12301811bf0c086d57b364f3fa175b`;
+   - Digest OCI verificado via API direta do registro Quay (`quay.io` v1 + OCI v2) do `quay.io/biocontainers/htslib:1.25--ha79157c_0`: `sha256:23684fce065fca67fbfd8bba5c0cb8a8efa21cdb2035d6d13c1097bd94be55f7`;
+   - Digest OCI verificado via API direta do registro Quay (`quay.io` v1 + OCI v2) do `quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0`: `sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0`;
    - SHA-256 do snapshot byte-exato de `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated` (trio completo, `32.571` bytes, verificado em `2026-12-31`): `217cc110c3e1fe5170c8af4c69523fffc75c6745603a717776cba290fe71aee2`;
    - SHA-256 do snapshot byte-exato de `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002` (sub-índice dedicado HG002, `12.643` bytes, verificado em `2026-12-31`): `347040966e16a6c29b07336a8caefd43584fe24c1cee39459bbc9302769d1585`;
    - MD5 reportado em referência secundária para o Truth VCF GIAB v4.2.1: `dc750b3807d4af1f7ffec852e9c2f771`.
-3. **Zero hashes locais fabricados:** qualquer outro digest SHA-256 de 64 hexadecimais (para FASTQ, FASTA, VCF, TBI, BED, pesos de modelo ou imagens GATK/BWA-MEM2/BCFtools/HTSlib) é estritamente proibido neste contrato e deve falhar imediatamente em validação *fail-closed*.
+3. **Zero hashes locais fabricados:** qualquer outro digest SHA-256 de 64 hexadecimais (para FASTQ, FASTA, VCF, TBI, BED, pesos de modelo ou executáveis locais) é estritamente proibido neste contrato e deve falhar imediatamente em validação *fail-closed*.
 
 ---
 
@@ -163,13 +168,13 @@ Nenhuma imagem OCI foi baixada ou verificada localmente (`LOCAL_PULL=NOT_PERFORM
 
 | Ferramenta | Imagem / Candidata | Evidência Documental de Digest OCI (Nível 2) | Estado de Verificação Local (Nível 3) e Flag |
 | --- | --- | --- | --- |
-| **DeepVariant 1.10.0** (`WGS`) | `google/deepvariant:1.10.0` (`linux/amd64`) | `OCI_MANIFEST_DIGEST=sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`, `REGISTRY_SOURCE=DOCKER_HUB`, `DOCUMENTARY_DIGEST=AVAILABLE` | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, hashes individuais de pesos do modelo não extraídos (`MODEL_SHA256=NOT_COMPUTED`), `DEEPVARIANT_OCI_DIGEST=DOCUMENTED` |
-| **GATK 4.7.0.0** (HTSJDK 5.0.0 / Picard 3.5.0) | `broadinstitute/gatk:4.7.0.0` | `OCI_DIGEST=INCOMPLETE_IN_AVAILABLE_DOCUMENTATION` | `LOCAL_PULL=NOT_PERFORMED`, `GATK_OCI_DIGEST=INCOMPLETE` |
-| **BWA-MEM2 2.3** | `OCI_IMAGE=NOT_SELECTED` (release oficial `bwa-mem2/bwa-mem2` `v2.3` / `Bwa-mem2-v2.3` verificada em `2025-06-30T08:18:36Z`, `https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3`, asset `bwa-mem2-2.3_x64-linux.tar.bz2` de `3707862` bytes) | `OCI_DIGEST=NOT_PINNED` | `EXECUTABLE_SHA256=NOT_COMPUTED`, `BWA_MEM2_OCI_DIGEST=NOT_PINNED` |
+| **DeepVariant 1.10.0** (`WGS`) | `google/deepvariant:1.10.0` (`linux/amd64`) | `OCI_MANIFEST_DIGEST=sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`, `REGISTRY_SOURCE=DOCKER_HUB`, `DIGEST_EVIDENCE=DOCKER_HUB_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_DOCKER_HUB_API` (Docker Hub v2 `GET https://hub.docker.com/v2/repositories/google/deepvariant/tags/1.10.0`, `full_size=2105718981`, `last_updated="2026-03-02T18:07:12.956633Z"`; OCI v2 `GET https://registry-1.docker.io/v2/google/deepvariant/manifests/1.10.0`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 3056`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, hashes individuais de pesos do modelo não extraídos (`MODEL_SHA256=NOT_COMPUTED`), `DEEPVARIANT_OCI_DIGEST=REGISTRY_API_VERIFIED` |
+| **GATK 4.7.0.0** (HTSJDK 5.0.0 / Picard 3.5.0) | `broadinstitute/gatk:4.7.0.0` (`linux/amd64`) | `OCI_DIGEST=sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891`, `DIGEST_EVIDENCE=DOCKER_HUB_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_DOCKER_HUB_API` (Docker Hub v2 `GET https://hub.docker.com/v2/repositories/broadinstitute/gatk/tags/4.7.0.0`, `full_size=2490266320`, `last_updated="2026-08-18T03:53:09.193585Z"`; OCI v2 `GET https://registry-1.docker.io/v2/broadinstitute/gatk/manifests/4.7.0.0`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 2618`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, `GATK_OCI_DIGEST=REGISTRY_API_VERIFIED` |
+| **BWA-MEM2 2.3** | `quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0` (release oficial `bwa-mem2/bwa-mem2` `v2.3` / `Bwa-mem2-v2.3` verificada em `2025-06-30T08:18:36Z`, `https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3`, asset `bwa-mem2-2.3_x64-linux.tar.bz2` de `3707862` bytes) | `OCI_DIGEST=sha256:374f4b910b4b04d32772fccd4cab1cdcd0758356856a960cfa8b1edebfd38c9f`, `DIGEST_EVIDENCE=QUAY_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_QUAY_API` (Quay v1 `GET https://quay.io/api/v1/repository/biocontainers/bwa-mem2/tag/?specificTag=2.3--he70b90d_0`, `size=14778650`, `is_manifest_list=false`, `last_modified="Wed, 02 Jul 2025 22:15:36 -0000"`; OCI v2 `GET https://quay.io/v2/biocontainers/bwa-mem2/manifests/2.3--he70b90d_0`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 752`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, `EXECUTABLE_SHA256=NOT_COMPUTED`, `BWA_MEM2_OCI_DIGEST=REGISTRY_API_VERIFIED` |
 | **SAMtools 1.25** | `CANDIDATE_IMAGE=quay.io/biocontainers/samtools:1.25--h9dcdb79_0` | `CANDIDATE_DIGEST=sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1`, `DIGEST_EVIDENCE=QUAY_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_QUAY_API` (Quay v1 `GET https://quay.io/api/v1/repository/biocontainers/samtools/tag/?specificTag=1.25--h9dcdb79_0`, `size=50790766`, `is_manifest_list=false`, `last_modified="Tue, 27 Oct 2026 20:43:22 -0000"`; OCI v2 `GET https://quay.io/v2/biocontainers/samtools/manifests/1.25--h9dcdb79_0`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 752`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, `SAMTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED` |
-| **BCFtools 1.25** | `OCI_IMAGE=NOT_SELECTED` | `OCI_DIGEST=NOT_PINNED` | `LOCAL_PULL=NOT_PERFORMED`, `BCFTOOLS_OCI_DIGEST=NOT_PINNED` |
-| **HTSlib 1.25** | `OCI_IMAGE=NOT_SELECTED` | `OCI_DIGEST=NOT_PINNED` | `LOCAL_PULL=NOT_PERFORMED`, `HTSLIB_OCI_DIGEST=NOT_PINNED` |
-| **hap.py 0.3.15** | Avaliação germinativa contra `GIAB_V4.2.1` | `SOM_PY=OUT_OF_SCOPE` (avaliação somática via `som.py` estritamente fora de escopo) | `LOCAL_PULL=NOT_PERFORMED`, `FORMAT_COMPATIBILITY=NOT_TESTED` |
+| **BCFtools 1.25** | `quay.io/biocontainers/bcftools:1.25--h118bc1c_1` (`linux/amd64`) | `OCI_DIGEST=sha256:8c35865074cbcbeb59217e9cf1f7819ccc12301811bf0c086d57b364f3fa175b`, `DIGEST_EVIDENCE=QUAY_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_QUAY_API` (Quay v1 `GET https://quay.io/api/v1/repository/biocontainers/bcftools/tag/?specificTag=1.25--h118bc1c_1`, `size=89101012`, `is_manifest_list=false`, `last_modified="Wed, 28 Oct 2026 02:03:02 -0000"`; OCI v2 `GET https://quay.io/v2/biocontainers/bcftools/manifests/1.25--h118bc1c_1`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 752`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, `BCFTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED` |
+| **HTSlib 1.25** | `quay.io/biocontainers/htslib:1.25--ha79157c_0` | `OCI_DIGEST=sha256:23684fce065fca67fbfd8bba5c0cb8a8efa21cdb2035d6d13c1097bd94be55f7`, `DIGEST_EVIDENCE=QUAY_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_QUAY_API` (Quay v1 `GET https://quay.io/api/v1/repository/biocontainers/htslib/tag/?specificTag=1.25--ha79157c_0`, `size=50109908`, `is_manifest_list=false`, `last_modified="Tue, 27 Oct 2026 13:15:44 -0000"`; OCI v2 `GET https://quay.io/v2/biocontainers/htslib/manifests/1.25--ha79157c_0`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 752`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, `HTSLIB_OCI_DIGEST=REGISTRY_API_VERIFIED` |
+| **hap.py 0.3.15** | `quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0` (avaliação germinativa contra `GIAB_V4.2.1`) | `OCI_DIGEST=sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0`, `DIGEST_EVIDENCE=QUAY_REGISTRY_API_DIRECT`, `DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_QUAY_API` (Quay v1 `GET https://quay.io/api/v1/repository/biocontainers/hap.py/tag/?specificTag=0.3.15--py27hcb73b3d_0`, `size=233568516`, `is_manifest_list=false`, `last_modified="Tue, 23 May 2023 12:52:25 -0000"`; OCI v2 `GET https://quay.io/v2/biocontainers/hap.py/manifests/0.3.15--py27hcb73b3d_0`, HTTP 200, `application/vnd.docker.distribution.manifest.v2+json`, `Content-Length: 947`, `Docker-Content-Digest` idêntico a `sha256(manifest_body)`); `SOM_PY=OUT_OF_SCOPE` (avaliação somática via `som.py` estritamente fora de escopo) | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, `FORMAT_COMPATIBILITY=NOT_TESTED` |
 
 ---
 
@@ -186,7 +191,7 @@ Para eliminar contaminação cruzada de dependências, cabeçalhos e parâmetros
 | --- | --- | --- | --- | --- |
 | Reads FASTQ -> `BWA-MEM2 2.3` | 34 pares / 68 FASTQs `ILLUMINA_WGS_2X250` | 34 pares / 68 FASTQs `ILLUMINA_WGS_2X250` | Suportada documentalmente | `FORMAT_COMPATIBILITY=NOT_TESTED` |
 | Referência `GRCh38` (`NO_ALT_ANALYSIS_SET`) -> Índices | `.fai` (`SAMtools 1.25`) + índice `BWA-MEM2 2.3` | `.fai` + `.dict` (`GATK 4.7.0.0` / Picard 3.5.0) + índice `BWA-MEM2 2.3` | Suportada documentalmente | `ASSEMBLY_COMPATIBILITY=NOT_VERIFIED` |
-| BAM/CRAM -> Chamador de Variantes | `DeepVariant 1.10.0` (`linux/amd64`) | `GATK 4.7.0.0` (HTSJDK 5.0.0 / Picard 3.5.0) | Parcialmente suportada (digests GATK/BWA-MEM2/BCFtools/HTSlib pendentes) | `EXECUTION=NOT_AUTHORIZED` |
+| BAM/CRAM -> Chamador de Variantes | `DeepVariant 1.10.0` (`linux/amd64`) | `GATK 4.7.0.0` (HTSJDK 5.0.0 / Picard 3.5.0) | Suportada documentalmente (Nível 2; `LOCAL_PULL=NOT_PERFORMED` e `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`) | `EXECUTION=NOT_AUTHORIZED` |
 | VCF de Saída -> `hap.py 0.3.15` (`GIAB_V4.2.1`) | Comparação germinativa em `GRCh38` (`SOM_PY=OUT_OF_SCOPE`) | Comparação germinativa em `GRCh38` (`SOM_PY=OUT_OF_SCOPE`) | Suportada documentalmente | `TESTS=NOT_RUN` |
 
 ---
@@ -222,7 +227,7 @@ Para eliminar contaminação cruzada de dependências, cabeçalhos e parâmetros
 | `DL-008` | Truth VCF `GIAB_V4.2.1` | `TRUTH_SET=GIAB_V4.2.1` (`LEGACY_COMPATIBILITY_TRACK`); MD5 secundário `dc750b3807d4af1f7ffec852e9c2f771` apenas para cross-check | Nível 2 (evidência secundária não-NIST) | `TRUTH_VCF_SHA256=NOT_COMPUTED` |
 | `DL-009` | Índice Tabix `.tbi` (`GIAB_V4.2.1`) | Pareado exclusivamente a `DL-008` | Nível 1 (`DATASET_ACQUISITION=NOT_AUTHORIZED`) | `TRUTH_TBI_SHA256=NOT_COMPUTED` |
 | `DL-010` | BED de Alta Confiança (`GIAB_V4.2.1`) | Coordenadas `GRCh38` pareadas a `DL-008` | Nível 1 (`DATASET_ACQUISITION=NOT_AUTHORIZED`) | `TRUTH_BED_SHA256=NOT_COMPUTED` |
-| `DL-011` | Imagens OCI (`PIPELINE_A` & `PIPELINE_B`) | DeepVariant 1.10.0 (`DOCUMENTED`), SAMtools 1.25 (`REGISTRY_API_VERIFIED`), GATK 4.7.0.0 (`INCOMPLETE`), BWA-MEM2/BCFtools/HTSlib (`NOT_PINNED`), hap.py 0.3.15 (`SOM_PY=OUT_OF_SCOPE`) | Nível 1/2 (`LOCAL_PULL=NOT_PERFORMED`) | `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED` |
+| `DL-011` | Imagens OCI (`PIPELINE_A` & `PIPELINE_B`) | DeepVariant 1.10.0 / GATK 4.7.0.0 / BWA-MEM2 2.3 / SAMtools 1.25 / BCFtools 1.25 / HTSlib 1.25 / hap.py 0.3.15 (`REGISTRY_API_VERIFIED`, `SOM_PY=OUT_OF_SCOPE`) | Nível 2 (`LOCAL_PULL=NOT_PERFORMED`) | `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED` |
 | `DL-012` | Pesos do Modelo `DeepVariant 1.10.0` (`WGS`) | Checkpoints individuais do modelo `WGS` para `PIPELINE_A` | Nível 1 (`LOCAL_PULL=NOT_PERFORMED`) | `MODEL_SHA256=NOT_COMPUTED` |
 | `DL-013` | SBOM e Manifesto `qgen_hg002_dataset_lock.json` | Consolidação final do lock criptográfico (Nível 4) | Nível 1 (`FREEZE=NOT_AUTHORIZED`) | `DATASET_LOCK=NOT_ESTABLISHED` |
 
@@ -277,12 +282,12 @@ O bloco JSON abaixo permanece sincronizado com todas as **38 flags de estado fin
     "TRUTH_VCF_SHA256": "NOT_COMPUTED",
     "TRUTH_TBI_SHA256": "NOT_COMPUTED",
     "TRUTH_BED_SHA256": "NOT_COMPUTED",
-    "DEEPVARIANT_OCI_DIGEST": "DOCUMENTED",
-    "GATK_OCI_DIGEST": "INCOMPLETE",
-    "BWA_MEM2_OCI_DIGEST": "NOT_PINNED",
+    "DEEPVARIANT_OCI_DIGEST": "REGISTRY_API_VERIFIED",
+    "GATK_OCI_DIGEST": "REGISTRY_API_VERIFIED",
+    "BWA_MEM2_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "SAMTOOLS_OCI_DIGEST": "REGISTRY_API_VERIFIED",
-    "BCFTOOLS_OCI_DIGEST": "NOT_PINNED",
-    "HTSLIB_OCI_DIGEST": "NOT_PINNED",
+    "BCFTOOLS_OCI_DIGEST": "REGISTRY_API_VERIFIED",
+    "HTSLIB_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "MODEL_SHA256": "NOT_COMPUTED",
     "DATASET_ACQUISITION": "NOT_AUTHORIZED",
     "DATASET_INTEGRITY": "NOT_VERIFIED",
@@ -395,7 +400,12 @@ O bloco JSON abaixo permanece sincronizado com todas as **38 flags de estado fin
       "platform": "linux/amd64",
       "oci_manifest_digest": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6",
       "registry_source": "DOCKER_HUB",
-      "documentary_digest": "AVAILABLE",
+      "digest_evidence": "DOCKER_HUB_REGISTRY_API_DIRECT",
+      "direct_registry_verification": "VERIFIED_VIA_DOCKER_HUB_API",
+      "docker_hub_api_full_size_bytes": 2105718981,
+      "docker_hub_api_last_updated": "2026-03-02T18:07:12.956633Z",
+      "oci_manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "oci_manifest_content_length": 3056,
       "local_pull": "NOT_PERFORMED",
       "local_digest_verification": "NOT_PERFORMED",
       "model_sha256": "NOT_COMPUTED"
@@ -403,9 +413,18 @@ O bloco JSON abaixo permanece sincronizado com todas as **38 flags de estado fin
     "gatk": {
       "version": "4.7.0.0",
       "image": "broadinstitute/gatk:4.7.0.0",
+      "platform": "linux/amd64",
       "components": ["HTSJDK 5.0.0", "Picard 3.5.0"],
-      "oci_digest": "INCOMPLETE_IN_AVAILABLE_DOCUMENTATION",
-      "local_pull": "NOT_PERFORMED"
+      "oci_digest": "sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
+      "registry_source": "DOCKER_HUB",
+      "digest_evidence": "DOCKER_HUB_REGISTRY_API_DIRECT",
+      "direct_registry_verification": "VERIFIED_VIA_DOCKER_HUB_API",
+      "docker_hub_api_full_size_bytes": 2490266320,
+      "docker_hub_api_last_updated": "2026-08-18T03:53:09.193585Z",
+      "oci_manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "oci_manifest_content_length": 2618,
+      "local_pull": "NOT_PERFORMED",
+      "local_digest_verification": "NOT_PERFORMED"
     },
     "bwa_mem2": {
       "version": "2.3",
@@ -415,8 +434,18 @@ O bloco JSON abaixo permanece sincronizado com todas as **38 flags de estado fin
       "release_url": "https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3",
       "release_asset": "bwa-mem2-2.3_x64-linux.tar.bz2",
       "release_asset_size_bytes": 3707862,
-      "oci_image": "NOT_SELECTED",
-      "oci_digest": "NOT_PINNED",
+      "oci_image": "quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0",
+      "oci_digest": "sha256:374f4b910b4b04d32772fccd4cab1cdcd0758356856a960cfa8b1edebfd38c9f",
+      "registry_source": "QUAY_IO",
+      "digest_evidence": "QUAY_REGISTRY_API_DIRECT",
+      "direct_registry_verification": "VERIFIED_VIA_QUAY_API",
+      "quay_api_v1_size_bytes": 14778650,
+      "quay_api_v1_is_manifest_list": false,
+      "quay_api_v1_last_modified": "Wed, 02 Jul 2025 22:15:36 -0000",
+      "oci_manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "oci_manifest_content_length": 752,
+      "local_pull": "NOT_PERFORMED",
+      "local_digest_verification": "NOT_PERFORMED",
       "executable_sha256": "NOT_COMPUTED"
     },
     "samtools": {
@@ -436,18 +465,49 @@ O bloco JSON abaixo permanece sincronizado com todas as **38 flags de estado fin
     },
     "bcftools": {
       "version": "1.25",
-      "oci_image": "NOT_SELECTED",
-      "oci_digest": "NOT_PINNED"
+      "oci_image": "quay.io/biocontainers/bcftools:1.25--h118bc1c_1",
+      "oci_digest": "sha256:8c35865074cbcbeb59217e9cf1f7819ccc12301811bf0c086d57b364f3fa175b",
+      "registry_source": "QUAY_IO",
+      "digest_evidence": "QUAY_REGISTRY_API_DIRECT",
+      "direct_registry_verification": "VERIFIED_VIA_QUAY_API",
+      "quay_api_v1_size_bytes": 89101012,
+      "quay_api_v1_is_manifest_list": false,
+      "quay_api_v1_last_modified": "Wed, 28 Oct 2026 02:03:02 -0000",
+      "oci_manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "oci_manifest_content_length": 752,
+      "local_pull": "NOT_PERFORMED",
+      "local_digest_verification": "NOT_PERFORMED"
     },
     "htslib": {
       "version": "1.25",
-      "oci_image": "NOT_SELECTED",
-      "oci_digest": "NOT_PINNED"
+      "oci_image": "quay.io/biocontainers/htslib:1.25--ha79157c_0",
+      "oci_digest": "sha256:23684fce065fca67fbfd8bba5c0cb8a8efa21cdb2035d6d13c1097bd94be55f7",
+      "registry_source": "QUAY_IO",
+      "digest_evidence": "QUAY_REGISTRY_API_DIRECT",
+      "direct_registry_verification": "VERIFIED_VIA_QUAY_API",
+      "quay_api_v1_size_bytes": 50109908,
+      "quay_api_v1_is_manifest_list": false,
+      "quay_api_v1_last_modified": "Tue, 27 Oct 2026 13:15:44 -0000",
+      "oci_manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "oci_manifest_content_length": 752,
+      "local_pull": "NOT_PERFORMED",
+      "local_digest_verification": "NOT_PERFORMED"
     },
     "happy": {
       "version": "0.3.15",
       "som_py": "OUT_OF_SCOPE",
-      "oci_digest": "NOT_PINNED"
+      "oci_image": "quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0",
+      "oci_digest": "sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0",
+      "registry_source": "QUAY_IO",
+      "digest_evidence": "QUAY_REGISTRY_API_DIRECT",
+      "direct_registry_verification": "VERIFIED_VIA_QUAY_API",
+      "quay_api_v1_size_bytes": 233568516,
+      "quay_api_v1_is_manifest_list": false,
+      "quay_api_v1_last_modified": "Tue, 23 May 2023 12:52:25 -0000",
+      "oci_manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "oci_manifest_content_length": 947,
+      "local_pull": "NOT_PERFORMED",
+      "local_digest_verification": "NOT_PERFORMED"
     }
   },
   "artifacts": {
@@ -521,7 +581,7 @@ A progressão do Nível 1/2 (especificação documental) até o Nível 4 (lock c
 | `DL-G02` | Autorização de Aquisição e Inventário Completo de Reads | `DL-G01` aprovado. | Autorização formal de aquisição emitida (`DL-B02`), leitura auditada de `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002` e enumeração integral dos 68 FASTQs (`34` pares) com os 13 campos preenchidos. |
 | `DL-G03` | Aquisição Local e Conferência de Integridade de Dados | `DL-G02` aprovado e armazenamento isolado provisionado. | Transferência integral dos 68 FASTQs, `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` e arquivos `GIAB_V4.2.1` (VCF/TBI/BED); zero `SOURCE_MD5_MISMATCH` (`QUARANTINED`) e `SHA-256` local computado e verificado para todos os arquivos (`SHA256_VERIFIED`). |
 | `DL-G04` | Compatibilidade de Assembly, Contigs e Índices Derivados | `DL-G03` aprovado (`DATASET_INTEGRITY` verificada localmente). | Verificação local de `ALT_CONTIGS=EXCLUDED`, `HS38D1_DECOYS=EXCLUDED`, `HLA_DECOY_SEQUENCES=NOT_INCLUDED` (rejeitando `GRCh38_full_analysis_set_plus_decoy_hla.fa`), geração determinística de `.fai`, `.dict` e índices `BWA-MEM2 2.3`, e paridade de cabeçalhos com VCF/BED `GIAB_V4.2.1`. |
-| `DL-G05` | Pinning Direto de Containers OCI e Verificação Local | `DL-G04` aprovado. | Seleção de imagens para `BWA-MEM2 2.3`, `BCFtools 1.25` e `HTSlib 1.25`; confirmação direta em registro para `GATK 4.7.0.0` e `hap.py 0.3.15` (mantendo a verificação direta via API do Quay para `SAMtools 1.25`); `LOCAL_PULL` e `LOCAL_DIGEST_VERIFICATION` aprovados para todas as imagens (incluindo `google/deepvariant:1.10.0` e `quay.io/biocontainers/samtools:1.25--h9dcdb79_0`). |
+| `DL-G05` | Pinning Direto de Containers OCI e Verificação Local | `DL-G04` aprovado. | Preservação das verificações diretas via API de registro para `DeepVariant 1.10.0`, `GATK 4.7.0.0`, `BWA-MEM2 2.3`, `SAMtools 1.25`, `BCFtools 1.25`, `HTSlib 1.25` e `hap.py 0.3.15`; `LOCAL_PULL` e `LOCAL_DIGEST_VERIFICATION` aprovados para todas as imagens, com cálculo local de `EXECUTABLE_SHA256` quando aplicável. |
 | `DL-G06` | Extração e Verificação de Pesos de Modelo e SBOM | `DL-G05` aprovado. | Cálculo local de `MODEL_SHA256` para todos os pesos do modelo `DeepVariant 1.10.0` (`WGS`) e geração de SBOM auditável para `PIPELINE_A` e `PIPELINE_B`. |
 | `DL-G07` | Verificação de Compatibilidade de Formato e Aceitação Integral | `DL-G06` aprovado. | Testes de formato e aceitação `QGEN-DL-AT-001..022` integralmente executados e aprovados em ambiente controlado, validando rejeição de hash divergente (`QGEN-DL-AT-021`) e separação de versões (`QGEN-DL-AT-022`). |
 | `DL-G08` | Selagem do Lock Criptográfico e Autorização de Congelamento | `DL-G07` aprovado e bloqueadores `DL-B01..DL-B16` encerrados. | Assinatura final do manifesto `qgen_hg002_dataset_lock.json`, encerramento de `DL-B17` e promoção formal ao Nível 4 (Lock criptográfico) antes de qualquer autorização de execução científica. |
@@ -576,9 +636,9 @@ Enquanto qualquer um dos **17 bloqueadores formais** abaixo permanecer aberto, �
 | `DL-B09` | Índice `.tbi` (`DL-009`) sem aquisição nem `SHA-256` local (`TRUTH_TBI_SHA256=NOT_COMPUTED`). | Aquisição do `.tbi` pareado a `DL-008` e registro de `TRUTH_TBI_SHA256`. | `OPEN` |
 | `DL-B10` | BED de alta confiança `GIAB_V4.2.1` (`DL-010`) sem aquisição nem `SHA-256` local (`TRUTH_BED_SHA256=NOT_COMPUTED`). | Aquisição do BED `GIAB_V4.2.1` em `GRCh38` e registro de `TRUTH_BED_SHA256`. | `OPEN` |
 | `DL-B11` | Validação local de compatibilidade de assembly e formato pendente (`ASSEMBLY_COMPATIBILITY=NOT_VERIFIED`, `FORMAT_COMPATIBILITY=NOT_TESTED`). | Conclusão bem-sucedida dos portões `DL-G04` e `DL-G07`. | `OPEN` |
-| `DL-B12` | `DeepVariant 1.10.0` possui apenas digest documental (`DEEPVARIANT_OCI_DIGEST=DOCUMENTED`), sem `LOCAL_PULL` nem `LOCAL_DIGEST_VERIFICATION`. | Execução auditada de `pull` local e confirmação do digest `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`. | `OPEN` |
-| `DL-B13` | `GATK 4.7.0.0` (`GATK_OCI_DIGEST=INCOMPLETE`) sem confirmação direta no registro oficial; `SAMtools 1.25` (`SAMTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED`) confirmado via API do Quay, porém ainda sem `LOCAL_PULL` nem `LOCAL_DIGEST_VERIFICATION`. | Verificação direta de `GATK 4.7.0.0` no Docker Hub e execução auditada de `LOCAL_PULL` com `LOCAL_DIGEST_VERIFICATION` para `GATK 4.7.0.0` e `SAMtools 1.25`. | `OPEN` |
-| `DL-B14` | `BWA-MEM2 2.3` (`BWA_MEM2_OCI_DIGEST=NOT_PINNED`), `BCFtools 1.25` (`BCFTOOLS_OCI_DIGEST=NOT_PINNED`), `HTSlib 1.25` (`HTSLIB_OCI_DIGEST=NOT_PINNED`) e `hap.py 0.3.15` sem imagem selecionada nem digest fixado. | Seleção de imagens OCI imutáveis, confirmação de digest e `EXECUTABLE_SHA256` verificado. | `OPEN` |
+| `DL-B12` | `DeepVariant 1.10.0` (`DEEPVARIANT_OCI_DIGEST=REGISTRY_API_VERIFIED`) confirmado via API direta do Docker Hub, porém ainda sem `LOCAL_PULL` nem `LOCAL_DIGEST_VERIFICATION`. | Execução auditada de `LOCAL_PULL` e `LOCAL_DIGEST_VERIFICATION` confirmando o digest `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`. | `OPEN` |
+| `DL-B13` | `GATK 4.7.0.0` (`GATK_OCI_DIGEST=REGISTRY_API_VERIFIED`) confirmado via API direta do Docker Hub e `SAMtools 1.25` (`SAMTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED`) confirmado via API direta do Quay, porém ambos ainda sem `LOCAL_PULL` nem `LOCAL_DIGEST_VERIFICATION`. | Execução auditada de `LOCAL_PULL` com `LOCAL_DIGEST_VERIFICATION` para `GATK 4.7.0.0` e `SAMtools 1.25`. | `OPEN` |
+| `DL-B14` | `BWA-MEM2 2.3` (`BWA_MEM2_OCI_DIGEST=REGISTRY_API_VERIFIED`), `BCFtools 1.25` (`BCFTOOLS_OCI_DIGEST=REGISTRY_API_VERIFIED`), `HTSlib 1.25` (`HTSLIB_OCI_DIGEST=REGISTRY_API_VERIFIED`) e `hap.py 0.3.15` confirmados via API direta do Quay, porém ainda sem `LOCAL_PULL`, `LOCAL_DIGEST_VERIFICATION` nem `EXECUTABLE_SHA256` verificado localmente. | Execução auditada de `LOCAL_PULL`, `LOCAL_DIGEST_VERIFICATION` e verificação local de `EXECUTABLE_SHA256` para `BWA-MEM2 2.3`, `BCFtools 1.25`, `HTSlib 1.25` e `hap.py 0.3.15`. | `OPEN` |
 | `DL-B15` | Pesos individuais do modelo `DeepVariant 1.10.0` (`WGS`) sem `SHA-256` local (`MODEL_SHA256=NOT_COMPUTED`) e SBOM pendente (`DL-013`). | Extração e verificação de `MODEL_SHA256` e emissão do SBOM (`DL-G06`). | `OPEN` |
 | `DL-B16` | Suíte de testes de aceitação `QGEN-DL-AT-001..022` não executada (`TESTS=NOT_RUN`), incluindo `HASH_MISMATCH_REJECTION` e `BENCHMARK_VERSION_SEPARATION`. | Execução integral em ambiente validado com 22/22 aprovações (`DL-G07`). | `OPEN` |
 | `DL-B17` | Lock criptográfico, congelamento e homologação não autorizados (`DATASET_LOCK=NOT_ESTABLISHED`, `FREEZE=NOT_AUTHORIZED`, `HOMOLOGATION=NOT_ESTABLISHED`). | Encerramento formal de `DL-B01..DL-B16` e selagem do manifesto `qgen_hg002_dataset_lock.json` em `DL-G08`. | `OPEN` |

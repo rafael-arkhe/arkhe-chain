@@ -628,6 +628,44 @@ pub enum EpQuorumError {
     },
 }
 
+impl crate::P2CanonicalError for EpQuorumError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::GrantExpired { .. } | Self::LeashProofExpired { .. } => {
+                crate::P2CanonicalErrorCode::RevokedAtUse
+            }
+            Self::NonCanonicalPayload(_)
+            | Self::UnboundedGrantValidity
+            | Self::NonDeviceBoundSigner { .. }
+            | Self::DuplicateSignerId(_)
+            | Self::DuplicatePublicKey(_)
+            | Self::DuplicateDeviceAttestationId(_)
+            | Self::ApprovalOrderViolation { .. }
+            | Self::MissingGrant
+            | Self::MissingLeashFullChainProof
+            | Self::MissingZombieBoundMetadata
+            | Self::ZombieBoundViolation { .. } => crate::P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::Canonicalization(_)
+            | Self::InvalidGrantField(_)
+            | Self::InsufficientQuorum { .. }
+            | Self::InvalidGrantDuration { .. }
+            | Self::GrantNotYetValid { .. }
+            | Self::UntrustedSigner { .. }
+            | Self::InvalidPublicKey { .. }
+            | Self::MalformedSignature { .. }
+            | Self::InvalidSignature { .. }
+            | Self::InvalidApprovalWindow { .. }
+            | Self::SignatureOutsideApprovalWindow { .. }
+            | Self::ConsumerScopeMismatch { .. }
+            | Self::InvalidLeashFullChainProof { .. }
+            | Self::InvalidZombieBoundMetadata { .. }
+            | Self::MissingOrInvalidFullChainLeash { .. } => {
+                crate::P2CanonicalErrorCode::TargetAuthRejected
+            }
+        }
+    }
+}
+
 /// Trait de verificação fail-closed do protocolo **P10 `EP-QUORUM`**.
 pub trait EpQuorumVerifier: Send + Sync {
     /// Verifica uma `EpQuorumGrant` contra todos os invariantes `R-I04..R-I06` e `R-I22..R-I24`

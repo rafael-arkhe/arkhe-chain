@@ -17,6 +17,7 @@ kms-aws = ["arkhe-pix-bcb-native/kms-aws"]
 anyhow = "1"
 arkhe-pix-bcb = { workspace = true }
 arkhe-pix-bcb-native = { workspace = true }
+arkhe-safety-transport = { workspace = true }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier"] }
 base64 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
@@ -25,6 +26,7 @@ hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 const-oid = "0.9"

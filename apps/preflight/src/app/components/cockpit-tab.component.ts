@@ -19,7 +19,9 @@ import {
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {deriveEpistemicTauSnapshot} from '../services/preflight-verifier-core';
 import {SampleScenario} from '../services/sample-ledgers';
+import {ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
+import {AgiPrimitivesPanelComponent} from './agi-primitives-panel.component';
 import {ReportExportActionsComponent} from './report-export-actions.component';
 
 @Component({
@@ -32,6 +34,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
     C2paAlertBannerComponent,
+    AgiPrimitivesPanelComponent,
     ReportExportActionsComponent,
   ],
   template: `
@@ -243,6 +246,13 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
           </div>
         </section>
       </arkhe-status-region>
+
+      <!-- Primitivas AGI Fail-Closed (@arkhe/ui/elements) -->
+      <app-agi-primitives-panel
+        [epistemicTau]="resolvedEpistemicTau()"
+        [verificationReport]="verificationReport()"
+        [currentLedger]="currentLedger()"
+        (agiActionSubmitted)="agiActionSubmitted.emit($event)" />
 
       <!-- Status Banner -->
       <arkhe-status-region
@@ -792,4 +802,5 @@ export class CockpitTabComponent {
   readonly dismissDropzoneError = output<void>();
   readonly dismissBackendNotice = output<void>();
   readonly selectInspectorTarget = output<'A' | 'B'>();
+  readonly agiActionSubmitted = output<ArkheAgiSubmitDetail>();
 }

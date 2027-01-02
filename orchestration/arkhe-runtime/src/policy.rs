@@ -13,7 +13,6 @@ use arkhe_kernel::active_policy::SignedPolicyResolver;
 use arkhe_verify_core::policy::Context as AuthenticatedPolicyContext;
 use ed25519_dalek::SigningKey;
 use std::{
-    collections::BTreeMap,
     env, fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -143,159 +142,12 @@ impl PolicyResolver for RuntimePolicyResolver {
     }
 }
 
-/// Variável de ambiente para o piso monotônico mínimo de `revocation_epoch` do `TrustStore`.
-pub const ENV_TRUST_MIN_REVOCATION_EPOCH: &str = "ARKHE_TRUST_MIN_REVOCATION_EPOCH";
-/// Variável de ambiente para o TTL máximo (em segundos) de frescor do snapshot do `TrustStore`.
-pub const ENV_TRUST_SNAPSHOT_TTL_SECONDS: &str = "ARKHE_TRUST_SNAPSHOT_TTL_SECONDS";
-
-/// Modo de validação de frescor aplicado ao carregar um [`TrustStore`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TrustStoreLoadMode {
-    /// Modo de compatibilidade: propaga metadados de frescor quando presentes sem exigir
-    /// `snapshot_ttl_seconds > 0` em configurações legadas.
-    #[default]
-    Compat,
-    /// Modo produção (fail-closed): exige `snapshot_ttl_seconds > 0`, instante de captura
-    /// verificável e `revocation_epoch >= min_revocation_epoch`.
-    Production,
-}
-
-/// Metadados de frescor de snapshot do Trust Registry v2 propagados ao [`TrustStore`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TrustStoreFreshness {
-    /// Época monotônica de revogação declarada no snapshot de confiança.
-    #[serde(default)]
-    pub revocation_epoch: Option<u64>,
-    /// Piso monotônico mínimo de `revocation_epoch` exigido localmente.
-    #[serde(default)]
-    pub min_revocation_epoch: Option<u64>,
-    /// TTL máximo de frescor do snapshot em segundos.
-    #[serde(default)]
-    pub snapshot_ttl_seconds: Option<u64>,
-    /// Instante UNIX (segundos) de obtenção/emissão do snapshot de confiança.
-    #[serde(default, alias = "snapshot_issued_at")]
-    pub snapshot_fetched_at: Option<i64>,
-}
-
-/// Entrada normalizada de âncora Ed25519 para construção compartilhada de [`TrustStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustStoreAnchorInput {
-    pub key_id: String,
-    pub public_key: [u8; 32],
-}
-
-/// Opções compartilhadas pelos loaders de [`TrustStore`] em `arkhe-runtime`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrustStoreLoadOptions {
-    pub mode: TrustStoreLoadMode,
-    pub allow_empty: bool,
-    pub min_revocation_epoch_override: Option<u64>,
-    pub snapshot_ttl_seconds_override: Option<u64>,
-    pub now: Option<i64>,
-}
-
-impl Default for TrustStoreLoadOptions {
-    fn default() -> Self {
-        Self::compat()
-    }
-}
-
-impl TrustStoreLoadOptions {
-    /// Opções padrão em modo de compatibilidade.
-    pub fn compat() -> Self {
-        Self {
-            mode: TrustStoreLoadMode::Compat,
-            allow_empty: false,
-            min_revocation_epoch_override: None,
-            snapshot_ttl_seconds_override: None,
-            now: None,
-        }
-    }
-
-    /// Opções fail-closed de produção com instante de referência explícito.
-    pub fn production(now: i64) -> Self {
-        Self {
-            mode: TrustStoreLoadMode::Production,
-            allow_empty: false,
-            min_revocation_epoch_override: None,
-            snapshot_ttl_seconds_override: None,
-            now: Some(now),
-        }
-    }
-
-    /// Lê `ARKHE_TRUST_MIN_REVOCATION_EPOCH` e `ARKHE_TRUST_SNAPSHOT_TTL_SECONDS` usando
-    /// uma função de consulta de ambiente (falha fechada em valores malformados).
-    pub fn from_env_with<F>(mode: TrustStoreLoadMode, mut get_env: F) -> Result<Self, String>
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        let min_revocation_epoch_override = match get_env(ENV_TRUST_MIN_REVOCATION_EPOCH) {
-            Some(raw) if !raw.trim().is_empty() => Some(
-                raw.trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid {ENV_TRUST_MIN_REVOCATION_EPOCH}: {raw:?}"))?,
-            ),
-            _ => None,
-        };
-        let snapshot_ttl_seconds_override = match get_env(ENV_TRUST_SNAPSHOT_TTL_SECONDS) {
-            Some(raw) if !raw.trim().is_empty() => Some(
-                raw.trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid {ENV_TRUST_SNAPSHOT_TTL_SECONDS}: {raw:?}"))?,
-            ),
-            _ => None,
-        };
-        Ok(Self {
-            mode,
-            allow_empty: false,
-            min_revocation_epoch_override,
-            snapshot_ttl_seconds_override,
-            now: None,
-        })
-    }
-
-    /// Lê as variáveis de ambiente de frescor no modo informado.
-    pub fn from_env(mode: TrustStoreLoadMode) -> Result<Self, String> {
-        Self::from_env_with(mode, |name| env::var(name).ok())
-    }
-
-    /// Opções de produção fail-closed lidas das variáveis de ambiente dedicadas.
-    pub fn production_from_env() -> Result<Self, String> {
-        Self::from_env(TrustStoreLoadMode::Production)
-    }
-
-    /// Opções de compatibilidade lidas das variáveis de ambiente dedicadas.
-    pub fn compat_from_env() -> Result<Self, String> {
-        Self::from_env(TrustStoreLoadMode::Compat)
-    }
-
-    /// Define o piso monotônico mínimo de `revocation_epoch`.
-    pub fn with_min_revocation_epoch(mut self, epoch: u64) -> Self {
-        self.min_revocation_epoch_override = Some(
-            self.min_revocation_epoch_override
-                .map_or(epoch, |prev| prev.max(epoch)),
-        );
-        self
-    }
-
-    /// Define o TTL máximo (em segundos) do snapshot de confiança.
-    pub fn with_snapshot_ttl_seconds(mut self, ttl_seconds: u64) -> Self {
-        self.snapshot_ttl_seconds_override = Some(ttl_seconds);
-        self
-    }
-
-    /// Define o timestamp UNIX (segundos) usado na validação de frescor.
-    pub fn with_now(mut self, now: i64) -> Self {
-        self.now = Some(now);
-        self
-    }
-
-    /// Permite construir um [`TrustStore`] vazio para conjuntos opcionais (ex.: revisores).
-    pub fn with_allow_empty(mut self, allow_empty: bool) -> Self {
-        self.allow_empty = allow_empty;
-        self
-    }
-}
+pub use arkhe_governance::policy_bundle::{
+    build_trust_store_from_anchors, decode_hex_verifying_key, parse_signed_policy_bundle_json,
+    parse_trust_store_json, parse_trust_store_json_with_options, TrustStoreAnchorInput,
+    TrustStoreFreshness, TrustStoreLoadMode, TrustStoreLoadOptions, ENV_TRUST_MIN_REVOCATION_EPOCH,
+    ENV_TRUST_SNAPSHOT_TTL_SECONDS,
+};
 
 fn current_unix_timestamp() -> Result<i64, String> {
     let now = SystemTime::now()
@@ -303,285 +155,6 @@ fn current_unix_timestamp() -> Result<i64, String> {
         .map_err(|_| "system clock before unix epoch".to_string())?
         .as_secs();
     i64::try_from(now).map_err(|_| "system clock overflow".to_string())
-}
-
-fn resolve_now(explicit: Option<i64>) -> Result<i64, String> {
-    match explicit {
-        Some(ts) => Ok(ts),
-        None => current_unix_timestamp(),
-    }
-}
-
-/// Decodifica uma chave pública Ed25519 em hexadecimal (64 caracteres) com validação estrita.
-pub fn decode_hex_verifying_key(
-    key_id: &str,
-    hex_key: &str,
-    label: &str,
-) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_key.trim())
-        .map_err(|_| format!("{label}: invalid hex verifying key for key_id {key_id:?}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{label}: verifying key for key_id {key_id:?} must be 32 bytes"))
-}
-
-fn decode_json_public_key(
-    key_id: &str,
-    value: &serde_json::Value,
-    label: &str,
-) -> Result<[u8; 32], String> {
-    if let Some(hex_str) = value.as_str() {
-        return decode_hex_verifying_key(key_id, hex_str, label);
-    }
-    if let Some(arr) = value.as_array() {
-        if arr.len() != 32 {
-            return Err(format!(
-                "{label}: verifying key array for key_id {key_id:?} must have 32 bytes"
-            ));
-        }
-        let mut out = [0u8; 32];
-        for (idx, item) in arr.iter().enumerate() {
-            let byte = item
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .ok_or_else(|| {
-                    format!("{label}: invalid byte at index {idx} for key_id {key_id:?}")
-                })?;
-            out[idx] = byte;
-        }
-        return Ok(out);
-    }
-    Err(format!(
-        "{label}: verifying key for key_id {key_id:?} must be 64-char hex string or 32-byte array"
-    ))
-}
-
-fn parse_optional_u64_field(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-    label: &str,
-) -> Result<Option<u64>, String> {
-    match obj.get(field) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| format!("{label}: field {field:?} must be a non-negative integer"))
-            .map(Some),
-    }
-}
-
-fn parse_optional_i64_field(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-    label: &str,
-) -> Result<Option<i64>, String> {
-    match obj.get(field) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| format!("{label}: field {field:?} must be a signed integer"))
-            .map(Some),
-    }
-}
-
-/// Constrói um [`TrustStore`] a partir de âncoras Ed25519 normalizadas e metadados de frescor.
-///
-/// Aplica `with_revocation_epoch`, `with_min_revocation_epoch` e `with_snapshot_ttl` e, em
-/// [`TrustStoreLoadMode::Production`], rejeita fail-closed configurações sem
-/// `snapshot_ttl_seconds > 0` ou reprovadas em [`TrustStore::check_freshness`].
-pub fn build_trust_store_from_anchors(
-    label: &str,
-    anchors: Vec<TrustStoreAnchorInput>,
-    freshness: TrustStoreFreshness,
-    options: TrustStoreLoadOptions,
-) -> Result<TrustStore, String> {
-    if anchors.is_empty() && !options.allow_empty {
-        return Err(format!(
-            "{label}: trust store must contain at least one verifying key"
-        ));
-    }
-    let mut store = TrustStore::new();
-    for anchor in anchors {
-        store
-            .insert(anchor.key_id, anchor.public_key)
-            .map_err(|e| format!("{label}: trust store rejected anchor: {e:?}"))?;
-    }
-
-    let revocation_epoch = freshness.revocation_epoch.unwrap_or(0);
-    let min_revocation_epoch = freshness
-        .min_revocation_epoch
-        .unwrap_or(0)
-        .max(options.min_revocation_epoch_override.unwrap_or(0));
-    let effective_ttl = match (
-        freshness.snapshot_ttl_seconds,
-        options.snapshot_ttl_seconds_override,
-    ) {
-        (Some(0), _) | (_, Some(0)) => Some(0),
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(v), None) | (None, Some(v)) => Some(v),
-        (None, None) => None,
-    };
-
-    store = store.with_revocation_epoch(revocation_epoch);
-    if min_revocation_epoch > 0 {
-        store = store.with_min_revocation_epoch(min_revocation_epoch);
-    }
-
-    match effective_ttl {
-        Some(0) => {
-            if options.mode == TrustStoreLoadMode::Production {
-                return Err(format!(
-                    "{label}: FAIL_CLOSED snapshot_ttl_seconds must be > 0 in production mode"
-                ));
-            }
-            if let Some(fetched_at) = freshness.snapshot_fetched_at {
-                store = store.with_snapshot_ttl(fetched_at, 0);
-            }
-        }
-        Some(ttl) => {
-            let fetched_at = match freshness.snapshot_fetched_at {
-                Some(ts) => ts,
-                None => resolve_now(options.now)?,
-            };
-            store = store.with_snapshot_ttl(fetched_at, ttl);
-        }
-        None => {
-            if options.mode == TrustStoreLoadMode::Production {
-                return Err(format!(
-                    "{label}: FAIL_CLOSED snapshot_ttl_seconds > 0 is required in production mode"
-                ));
-            }
-            if let Some(fetched_at) = freshness.snapshot_fetched_at {
-                store.set_snapshot_fetched_at(fetched_at);
-            }
-        }
-    }
-
-    if options.mode == TrustStoreLoadMode::Production {
-        let now = resolve_now(options.now)?;
-        store.check_freshness(min_revocation_epoch, now).map_err(|e| {
-            format!(
-                "{label}: FAIL_CLOSED trust store freshness check failed (revocation_epoch={revocation_epoch}, min_revocation_epoch={min_revocation_epoch}, ttl={effective_ttl:?}, err={e:?})"
-            )
-        })?;
-    }
-
-    Ok(store)
-}
-
-/// Analisa um JSON de Trust Store (mapa plano legado ou payload Trust Registry v2) aplicando
-/// as opções de frescor informadas.
-pub fn parse_trust_store_json_with_options(
-    raw: &str,
-    options: TrustStoreLoadOptions,
-) -> Result<TrustStore, String> {
-    const LABEL: &str = "trust_store";
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid trust store JSON: {e}"))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "invalid trust store JSON: expected top-level JSON object".to_string())?;
-
-    let is_structured = obj.contains_key("keys")
-        || obj.contains_key("anchors")
-        || obj.contains_key("revocation_epoch")
-        || obj.contains_key("min_revocation_epoch")
-        || obj.contains_key("snapshot_ttl_seconds")
-        || obj.contains_key("snapshot_fetched_at")
-        || obj.contains_key("snapshot_issued_at")
-        || obj.contains_key("version");
-
-    if !is_structured {
-        let keys: BTreeMap<String, String> =
-            serde_json::from_value(value).map_err(|e| format!("invalid trust store JSON: {e}"))?;
-        let mut anchors = Vec::with_capacity(keys.len());
-        for (key_id, hex_key) in keys {
-            let public_key = decode_hex_verifying_key(&key_id, &hex_key, LABEL)?;
-            anchors.push(TrustStoreAnchorInput { key_id, public_key });
-        }
-        return build_trust_store_from_anchors(
-            LABEL,
-            anchors,
-            TrustStoreFreshness::default(),
-            options,
-        );
-    }
-
-    let snapshot_fetched_at = match parse_optional_i64_field(obj, "snapshot_fetched_at", LABEL)? {
-        Some(ts) => Some(ts),
-        None => parse_optional_i64_field(obj, "snapshot_issued_at", LABEL)?,
-    };
-    let freshness = TrustStoreFreshness {
-        revocation_epoch: parse_optional_u64_field(obj, "revocation_epoch", LABEL)?,
-        min_revocation_epoch: parse_optional_u64_field(obj, "min_revocation_epoch", LABEL)?,
-        snapshot_ttl_seconds: parse_optional_u64_field(obj, "snapshot_ttl_seconds", LABEL)?,
-        snapshot_fetched_at,
-    };
-
-    let keys_value = obj
-        .get("keys")
-        .or_else(|| obj.get("anchors"))
-        .ok_or_else(|| {
-            "invalid trust store JSON: structured payload must include \"keys\" or \"anchors\""
-                .to_string()
-        })?;
-
-    let mut anchors = Vec::new();
-    match keys_value {
-        serde_json::Value::Object(map) => {
-            for (key_id, key_val) in map {
-                let public_key = decode_json_public_key(key_id, key_val, LABEL)?;
-                anchors.push(TrustStoreAnchorInput {
-                    key_id: key_id.clone(),
-                    public_key,
-                });
-            }
-        }
-        serde_json::Value::Array(entries) => {
-            for (idx, entry) in entries.iter().enumerate() {
-                let entry_obj = entry
-                    .as_object()
-                    .ok_or_else(|| format!("{LABEL}: key entry #{idx} must be a JSON object"))?;
-                if let Some(active) = entry_obj.get("active") {
-                    let is_active = active.as_bool().ok_or_else(|| {
-                        format!("{LABEL}: key entry #{idx} field \"active\" must be boolean")
-                    })?;
-                    if !is_active {
-                        continue;
-                    }
-                }
-                let key_id = entry_obj
-                    .get("key_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("{LABEL}: key entry #{idx} missing string \"key_id\""))?
-                    .to_string();
-                let key_field = entry_obj
-                    .get("public_key_hex")
-                    .or_else(|| entry_obj.get("public_key"))
-                    .ok_or_else(|| {
-                        format!(
-                            "{LABEL}: key entry #{idx} ({key_id:?}) missing \"public_key_hex\" or \"public_key\""
-                        )
-                    })?;
-                let public_key = decode_json_public_key(&key_id, key_field, LABEL)?;
-                anchors.push(TrustStoreAnchorInput { key_id, public_key });
-            }
-        }
-        _ => {
-            return Err(
-                "invalid trust store JSON: \"keys\"/\"anchors\" must be a JSON object or array"
-                    .to_string(),
-            );
-        }
-    }
-
-    build_trust_store_from_anchors(LABEL, anchors, freshness, options)
-}
-
-/// Analisa um JSON de Trust Store (mapa plano legado ou Trust Registry v2) em modo compatível.
-/// Falha fechada quando o conjunto de chaves é vazio ou contém chave malformada.
-pub fn parse_trust_store_json(raw: &str) -> Result<TrustStore, String> {
-    parse_trust_store_json_with_options(raw, TrustStoreLoadOptions::compat())
 }
 
 fn read_env_json(path_var: &str, inline_var: &str) -> Result<Option<String>, String> {
@@ -617,8 +190,7 @@ pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBi
 
     let bundle_raw = read_env_json("ARKHE_POLICY_BUNDLE_PATH", "ARKHE_POLICY_BUNDLE_JSON")?
         .ok_or("ARKHE_POLICY_BUNDLE_PATH or ARKHE_POLICY_BUNDLE_JSON is required")?;
-    let bundle: SignedPolicyBundle = serde_json::from_str(&bundle_raw)
-        .map_err(|e| format!("invalid signed policy bundle JSON: {e}"))?;
+    let bundle = parse_signed_policy_bundle_json(&bundle_raw)?;
 
     let min_version = match env::var("ARKHE_POLICY_MIN_VERSION") {
         Ok(raw) if !raw.trim().is_empty() => raw
@@ -633,7 +205,7 @@ pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBi
         "ARKHE_AUTH_POLICY_CONTEXT_JSON",
     )? {
         Some(raw) => {
-            let ctx: AuthenticatedPolicyContext = serde_json::from_str(&raw)
+            let ctx: AuthenticatedPolicyContext = arkhe_verify_core::from_json_str_strict(&raw)
                 .map_err(|e| format!("invalid authenticated policy context JSON: {e}"))?;
             Some(ctx)
         }
@@ -656,8 +228,8 @@ pub struct RuntimeCapabilitySpec {
 /// Parse and validate a JSON array of [`RuntimeCapabilitySpec`] into a fail-closed
 /// [`arkhe_gate::Gate`]. Rejects empty lists, blank fields, and already-expired entries.
 pub fn parse_capability_gate_json(raw: &str, now: u64) -> Result<arkhe_gate::Gate, String> {
-    let specs: Vec<RuntimeCapabilitySpec> =
-        serde_json::from_str(raw).map_err(|e| format!("invalid capability gate JSON: {e}"))?;
+    let specs: Vec<RuntimeCapabilitySpec> = arkhe_verify_core::from_json_str_strict(raw)
+        .map_err(|e| format!("invalid capability gate JSON: {e}"))?;
     if specs.is_empty() {
         return Err("capability gate configuration must contain at least one capability".into());
     }
@@ -870,5 +442,95 @@ mod tests {
         // 4. TTL = 0 rejeitado fail-closed em produção.
         let zero_ttl = env_opts.with_snapshot_ttl_seconds(0);
         assert!(parse_trust_store_json_with_options(&v2_payload, zero_ttl).is_err());
+
+        // 5. F0.1: chaves duplicadas e campos desconhecidos em Trust Registry v2 falham fechado.
+        let dup_v2 = format!(
+            r#"{{"version":2,"revocation_epoch":1,"revocation_epoch":3,"snapshot_issued_at":{},"snapshot_ttl_seconds":600,"keys":[{{"key_id":"gov-active","public_key_hex":"{pubkey_hex}","active":true}}]}}"#,
+            now - 15
+        );
+        let dup_err = parse_trust_store_json_with_options(&dup_v2, env_opts)
+            .expect_err("chave duplicada em TrustStore v2 deve ser rejeitada");
+        assert!(
+            dup_err.contains("duplicate JSON object key"),
+            "erro inesperado: {dup_err}"
+        );
+
+        let unknown_v2 = serde_json::json!({
+            "version": 2,
+            "revocation_epoch": 3,
+            "snapshot_issued_at": now - 15,
+            "snapshot_ttl_seconds": 600,
+            "unexpected_top_field": true,
+            "keys": [{
+                "key_id": "gov-active",
+                "public_key": pubkey_bytes,
+                "active": true
+            }]
+        })
+        .to_string();
+        let unknown_err = parse_trust_store_json_with_options(&unknown_v2, env_opts)
+            .expect_err("campo desconhecido em TrustStore v2 deve ser rejeitado");
+        assert!(
+            unknown_err.contains("unknown field"),
+            "erro inesperado: {unknown_err}"
+        );
+    }
+
+    #[test]
+    fn runtime_strict_parsers_reject_duplicate_keys_in_auth_context_and_capabilities() {
+        let dup_ctx = r#"{
+            "policy":{"policy_id":"p1","max_amount_cents":100,"allowed":[]},
+            "principal_keys":{"alice":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alice":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]},
+            "worker_keys":{},
+            "audience":"arkhe",
+            "now":1000
+        }"#;
+        let err = arkhe_verify_core::from_json_str_strict::<AuthenticatedPolicyContext>(dup_ctx)
+            .expect_err("AuthenticatedPolicyContext com key duplicada deve falhar fechado");
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "erro inesperado: {err}"
+        );
+
+        let dup_cap = r#"[{"principal":"alice","principal":"bob","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#;
+        let err = parse_capability_gate_json(dup_cap, 100)
+            .expect_err("capability JSON com chave duplicada deve falhar fechado");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "erro inesperado: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_trust_store_rejects_duplicate_revocation_epoch_and_unknown_v2_fields() {
+        let signer = SigningKey::from_bytes(&[19u8; 32]);
+        let pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
+        let now = 1_750_000_000i64;
+        let opts = TrustStoreLoadOptions::production(now);
+
+        // Chave `revocation_epoch` duplicada deve falhar fechado (sem last-key-wins).
+        let dup_epoch_json = format!(
+            r#"{{"version":2,"revocation_epoch":1,"revocation_epoch":9,"snapshot_issued_at":{},"snapshot_ttl_seconds":600,"keys":{{"gov-1":"{pubkey_hex}"}}}}"#,
+            now - 10
+        );
+        let dup_err = parse_trust_store_json_with_options(&dup_epoch_json, opts)
+            .expect_err("revocation_epoch duplicado deve ser rejeitado (F0.1)");
+        assert!(
+            dup_err.contains("duplicate JSON object key"),
+            "esperava erro de chave JSON duplicada, obtido: {dup_err}"
+        );
+
+        // Campo desconhecido no nível raiz do payload Trust Registry v2 deve falhar fechado.
+        let unknown_v2_json = format!(
+            r#"{{"version":2,"revocation_epoch":3,"snapshot_issued_at":{},"snapshot_ttl_seconds":600,"unknown_v2_field":true,"keys":{{"gov-1":"{pubkey_hex}"}}}}"#,
+            now - 10
+        );
+        let unknown_err = parse_trust_store_json_with_options(&unknown_v2_json, opts).expect_err(
+            "campo top-level desconhecido em Trust Registry v2 deve ser rejeitado (F0.1)",
+        );
+        assert!(
+            unknown_err.contains("unknown") && unknown_err.contains("unknown_v2_field"),
+            "esperava erro de campo desconhecido em Trust Registry v2, obtido: {unknown_err}"
+        );
     }
 }

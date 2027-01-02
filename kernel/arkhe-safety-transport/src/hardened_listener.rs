@@ -3,13 +3,13 @@
 
 use crate::{
     PeerCredentials, TransportError, DEFAULT_UDS_IDLE_READ_TIMEOUT,
-    DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+    DEFAULT_UDS_MAX_CONCURRENT_CLIENTS, DEFAULT_UDS_WRITE_TIMEOUT,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Modo padrão estrito de permissão POSIX para sockets Unix endurecidos (`0o600`).
@@ -32,6 +32,8 @@ pub struct HardenedUnixListenerConfig {
     pub max_concurrent_connections: usize,
     /// Tempo limite de leitura por frame/linha antes de desconectar clientes lentos.
     pub read_timeout: Duration,
+    /// Tempo limite de escrita (incluindo `flush`) por resposta antes de desconectar clientes lentos.
+    pub write_timeout: Duration,
 }
 
 impl Default for HardenedUnixListenerConfig {
@@ -46,6 +48,7 @@ impl Default for HardenedUnixListenerConfig {
             allowed_peer_uids,
             max_concurrent_connections: DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
             read_timeout: DEFAULT_UDS_IDLE_READ_TIMEOUT,
+            write_timeout: DEFAULT_UDS_WRITE_TIMEOUT,
         }
     }
 }
@@ -72,16 +75,22 @@ impl HardenedUnixListenerConfig {
                 "read_timeout deve ser maior que zero".into(),
             ));
         }
+        if self.write_timeout.is_zero() {
+            return Err(TransportError::InvalidLimits(
+                "write_timeout deve ser maior que zero".into(),
+            ));
+        }
         Ok(())
     }
 }
 
 /// Guarda de uma conexão UDS endurecida: mantém o permit do semáforo de concorrência,
-/// as credenciais `SO_PEERCRED` autenticadas e o `read_timeout` configurado.
+/// as credenciais `SO_PEERCRED` autenticadas e os timeouts de leitura/escrita configurados.
 #[derive(Debug)]
 pub struct HardenedConnectionGuard {
     peer_credentials: PeerCredentials,
     read_timeout: Duration,
+    write_timeout: Duration,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -94,6 +103,20 @@ impl HardenedConnectionGuard {
     /// Tempo limite configurado para leituras nesta conexão.
     pub fn read_timeout(&self) -> Duration {
         self.read_timeout
+    }
+
+    /// Tempo limite configurado para escritas (incluindo `flush`) nesta conexão.
+    pub fn write_timeout(&self) -> Duration {
+        self.write_timeout
+    }
+
+    /// Escreve integralmente `payload` e executa `flush` aplicando o `write_timeout`
+    /// configurado no listener (fail-closed sob leitor lento).
+    pub async fn write_line<W>(&self, writer: &mut W, payload: &[u8]) -> Result<(), TransportError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        crate::write_strict_line_with_timeout(writer, payload, self.write_timeout).await
     }
 
     /// Lê um frame delimitado por `\n` (até `max_bytes + 1` bytes) aplicando o `read_timeout`
@@ -152,6 +175,11 @@ impl HardenedUnixConnection {
         self.guard.read_timeout()
     }
 
+    /// Tempo limite configurado para escritas nesta conexão.
+    pub fn write_timeout(&self) -> Duration {
+        self.guard.write_timeout()
+    }
+
     /// Divide a conexão em metades de leitura/escrita preservando o [`HardenedConnectionGuard`].
     pub fn into_split(
         self,
@@ -162,6 +190,15 @@ impl HardenedUnixConnection {
     ) {
         let (reader, writer) = self.stream.into_split();
         (reader, writer, self.guard)
+    }
+
+    /// Converte o stream Tokio em [`std::os::unix::net::UnixStream`] preservando o
+    /// [`HardenedConnectionGuard`] (permit do semáforo, `SO_PEERCRED` e timeouts).
+    pub fn into_std(
+        self,
+    ) -> std::io::Result<(std::os::unix::net::UnixStream, HardenedConnectionGuard)> {
+        let stream = self.stream.into_std()?;
+        Ok((stream, self.guard))
     }
 }
 
@@ -265,6 +302,7 @@ impl HardenedUnixListener {
                 guard: HardenedConnectionGuard {
                     peer_credentials,
                     read_timeout: self.config.read_timeout,
+                    write_timeout: self.config.write_timeout,
                     _permit: permit,
                 },
             });
@@ -356,10 +394,19 @@ mod tests {
 
         let zero_timeout = HardenedUnixListenerConfig {
             read_timeout: Duration::ZERO,
-            ..base
+            ..base.clone()
         };
         assert!(matches!(
             zero_timeout.validate(),
+            Err(TransportError::InvalidLimits(_))
+        ));
+
+        let zero_write_timeout = HardenedUnixListenerConfig {
+            write_timeout: Duration::ZERO,
+            ..base
+        };
+        assert!(matches!(
+            zero_write_timeout.validate(),
             Err(TransportError::InvalidLimits(_))
         ));
     }
@@ -382,6 +429,7 @@ mod tests {
                 allowed_peer_uids: vec![other_uid],
                 max_concurrent_connections: 4,
                 read_timeout: Duration::from_millis(150),
+                write_timeout: DEFAULT_UDS_WRITE_TIMEOUT,
             },
         )
         .expect("bind listener com UID distinto");
@@ -428,6 +476,7 @@ mod tests {
                 allowed_peer_uids: vec![my_uid],
                 max_concurrent_connections: 1,
                 read_timeout: Duration::from_millis(120),
+                write_timeout: Duration::from_millis(120),
             },
         )
         .expect("bind listener autorizado");
@@ -445,8 +494,7 @@ mod tests {
                         let mut line = Vec::new();
                         if let Ok(n) = guard.read_frame_line(&mut reader, &mut line, 1024).await {
                             if n > 0 {
-                                let _ = w.write_all(b"PONG\n").await;
-                                let _ = w.flush().await;
+                                let _ = guard.write_line(&mut w, b"PONG\n").await;
                             }
                         }
                     },
@@ -520,5 +568,45 @@ mod tests {
 
         let _ = tx_auth.send(());
         let _ = auth_task.await;
+    }
+
+    #[tokio::test]
+    async fn hardened_connection_guard_write_line_times_out_on_slow_reader_and_releases_permit() {
+        let sock = temp_socket_path("write-timeout");
+        let listener = HardenedUnixListener::bind(
+            &sock,
+            HardenedUnixListenerConfig {
+                socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+                allowed_peer_uids: vec![current_effective_uid()],
+                max_concurrent_connections: 1,
+                read_timeout: Duration::from_millis(150),
+                write_timeout: Duration::from_millis(50),
+            },
+        )
+        .expect("bind listener para teste de write_timeout");
+
+        assert_eq!(listener.available_connection_permits(), 1);
+        let _client = UnixStream::connect(&sock)
+            .await
+            .expect("conectar peer para adquirir permit");
+        let conn = listener.accept().await.expect("aceitar conexão autorizada");
+        assert_eq!(conn.write_timeout(), Duration::from_millis(50));
+        assert_eq!(listener.available_connection_permits(), 0);
+
+        let (_r, _w, guard) = conn.into_split();
+        let (mut writer, _stalled_reader) = tokio::io::duplex(32);
+        let payload = vec![b'X'; 256];
+        let err = guard
+            .write_line(&mut writer, &payload)
+            .await
+            .expect_err("write_line deve expirar fail-closed sob leitor lento");
+        assert_eq!(err, TransportError::WriteTimeout { timeout_ms: 50 });
+
+        drop(guard);
+        assert_eq!(
+            listener.available_connection_permits(),
+            1,
+            "descarte do HardenedConnectionGuard após WriteTimeout deve liberar o permit"
+        );
     }
 }

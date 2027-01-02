@@ -647,49 +647,33 @@ pub struct AstDissociationCriteria {
 }
 
 impl AstDissociationCriteria {
-    /// Valida em modo fail-closed a finitude e o domínio de todos os limiares
-    /// numéricos `f64` dos critérios de dissociação AST.
+    /// Valida em modo fail-closed todos os limiares `f64` dos critérios de
+    /// dissociação funcional (finitude e domínio matemático válido).
     pub fn validate(&self) -> Result<(), AstDissociationError> {
-        if !(self.max_p_value.is_finite() && 0.0 < self.max_p_value && self.max_p_value < 1.0) {
-            return Err(AstDissociationError::InvalidConfig(
-                "criteria.max_p_value deve ser finito e estar no intervalo aberto (0.0, 1.0)"
-                    .into(),
-            ));
-        }
-        if !(self.min_first_order_completion.is_finite()
-            && (0.0..=1.0).contains(&self.min_first_order_completion))
-        {
-            return Err(AstDissociationError::InvalidConfig(
-                "criteria.min_first_order_completion deve ser finito e estar no intervalo [0.0, 1.0]"
-                    .into(),
-            ));
-        }
-        if !(self.max_first_order_drift.is_finite()
-            && (0.0..=1.0).contains(&self.max_first_order_drift))
-        {
-            return Err(AstDissociationError::InvalidConfig(
-                "criteria.max_first_order_drift deve ser finito e estar no intervalo [0.0, 1.0]"
-                    .into(),
-            ));
-        }
-        if !(self.min_correlation_drop.is_finite()
-            && 0.0 < self.min_correlation_drop
-            && self.min_correlation_drop <= 2.0)
-        {
-            return Err(AstDissociationError::InvalidConfig(
-                "criteria.min_correlation_drop deve ser finito e estar no intervalo (0.0, 2.0]"
-                    .into(),
-            ));
-        }
-        if !(self.min_calibration_drop.is_finite()
-            && 0.0 < self.min_calibration_drop
-            && self.min_calibration_drop <= 1.0)
-        {
-            return Err(AstDissociationError::InvalidConfig(
-                "criteria.min_calibration_drop deve ser finito e estar no intervalo (0.0, 1.0]"
-                    .into(),
-            ));
-        }
+        crate::validate_p_value_threshold(self.max_p_value, "criteria.max_p_value")
+            .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_unit_interval_threshold(
+            self.min_first_order_completion,
+            "criteria.min_first_order_completion",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_unit_interval_threshold(
+            self.max_first_order_drift,
+            "criteria.max_first_order_drift",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_positive_bounded_threshold(
+            self.min_correlation_drop,
+            2.0,
+            "criteria.min_correlation_drop",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_positive_bounded_threshold(
+            self.min_calibration_drop,
+            1.0,
+            "criteria.min_calibration_drop",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
         Ok(())
     }
 }
@@ -986,7 +970,6 @@ impl AstDissociationReport {
         lesioned: &[SeedDissociationMetrics],
         criteria: &AstDissociationCriteria,
     ) -> Result<Self, AstDissociationError> {
-        criteria.validate()?;
         let required = criteria.min_seeds.max(MIN_BASELINE_SEEDS);
         if coupled.len() != lesioned.len() {
             return Err(AstDissociationError::InvalidConfig(
@@ -1000,6 +983,7 @@ impl AstDissociationReport {
                 required,
             });
         }
+        criteria.validate()?;
 
         let fo_c: Vec<f64> = coupled
             .iter()

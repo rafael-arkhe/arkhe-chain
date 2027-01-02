@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
-pub const MAX_JSON_DEPTH: usize = 32;
+pub const MAX_JSON_DEPTH: usize = arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH;
 pub const MAX_OBJECT_KEYS: usize = 1_024;
 pub const MAX_ARRAY_ELEMENTS: usize = 4_096;
 pub const MAX_STRING_BYTES: usize = 65_536;
