@@ -98,11 +98,11 @@ LANG_I06_SKIP_PREFIXES = (
 )
 GO_MOD_REQUIRE_RE = re.compile(r"^\s*require(?:\s+\(|\s+\S+\s+v\S+)")
 PINNED_PKG_WITH_EXTRAS_RE = re.compile(
-    r"^([A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?)==([A-Za-z0-9_.+-]+)$"
+    r"\A([A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?)==([A-Za-z0-9_.+-]+)\Z"
 )
 
-PINNED_PKG_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+-]+)$")
-SHA256_HASH_RE = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+PINNED_PKG_RE = re.compile(r"\A([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+-]+)\Z")
+SHA256_HASH_RE = re.compile(r"\A--hash=sha256:([0-9a-f]{64})\Z")
 
 
 def validate_lockfile(lockfile_path: Path) -> list[str]:
@@ -136,7 +136,7 @@ def validate_lockfile(lockfile_path: Path) -> list[str]:
     for idx, entry in enumerate(logical_entries, start=1):
         tokens = entry.split()
         pkg_spec = tokens[0]
-        match = PINNED_PKG_RE.match(pkg_spec)
+        match = PINNED_PKG_RE.fullmatch(pkg_spec)
         if not match:
             errors.append(
                 f"{lockfile_path}: entry #{idx} is not strictly version-pinned (`pkg==ver`): {pkg_spec!r}"
@@ -149,7 +149,7 @@ def validate_lockfile(lockfile_path: Path) -> list[str]:
             errors.append(f"{lockfile_path}: package {pkg_spec!r} has no --hash=sha256:... entries")
             continue
         for tok in hash_tokens:
-            if not SHA256_HASH_RE.match(tok):
+            if not SHA256_HASH_RE.fullmatch(tok):
                 errors.append(
                     f"{lockfile_path}: package {pkg_spec!r} has invalid hash token {tok!r}"
                 )
@@ -251,13 +251,13 @@ def validate_python_requirements_hashes(req_path: Path, rel_path: str) -> list[s
             )
             continue
         spec_part = " ".join(tokens[:first_hash_idx]).split(";", 1)[0].strip()
-        if not PINNED_PKG_WITH_EXTRAS_RE.match(spec_part):
+        if not PINNED_PKG_WITH_EXTRAS_RE.fullmatch(spec_part):
             errors.append(
                 f"{rel_path}:{lineno}: requirement `{spec_part}` is not strictly version-pinned (`pkg==ver`)"
             )
             continue
         for tok in tokens[first_hash_idx:]:
-            if not SHA256_HASH_RE.match(tok):
+            if not SHA256_HASH_RE.fullmatch(tok):
                 errors.append(
                     f"{rel_path}:{lineno}: package `{spec_part}` has invalid hash token {tok!r}"
                 )

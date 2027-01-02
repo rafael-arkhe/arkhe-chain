@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 
 SPEC_REL = "docs/specs/AACA-EST-001-CANONICAL.md"
-SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{64}\Z")
 REQUIRED_MANIFEST_PATHS: frozenset[str] = frozenset(
     {
         "docs/evidence/2026-12-26-agi-external-audit-handoff/README.md",
