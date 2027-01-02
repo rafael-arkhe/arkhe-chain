@@ -390,8 +390,57 @@ pub fn canonical(value: &Value) -> String {
     }
 }
 
+pub use arkhe_core::Digest32;
+pub use arkhe_verify_core::mmr::{
+    InclusionProof as AkgMmrV2InclusionProof, Mmr as AkgMmrV2, MmrError as AkgMmrV2Error,
+    AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID, AKG_MMR_V2_PROFILE_VERSION,
+};
+
 pub const MERKLE_PROFILE: &str = "arkhe-storage-merkle/v1";
+pub const LEGACY_MERKLE_PROFILE: &str = "arkhe-storage-merkle/v1";
 pub const LLM_OUTPUT_UNVERIFIED: &str = "llm_output_unverified";
+
+/// Codifica um valor JSON em bytes canônicos `AKG-CBOR-v1` via `arkhe-verify-core`.
+pub fn canonical_cbor_bytes(_value: &Value) -> anyhow::Result<Vec<u8>> {
+    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-CBOR-v1 pendente")
+}
+
+/// Codifica um [`Receipt`] em bytes canônicos `AKG-CBOR-v1` via `arkhe-verify-core`.
+pub fn canonical_receipt_cbor_bytes(_receipt: &Receipt) -> anyhow::Result<Vec<u8>> {
+    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-CBOR-v1 pendente")
+}
+
+/// Calcula o digest BLAKE3 canônico (`AKG:PROVENANCE:RECEIPT:v1\0 || AKG-CBOR-v1(receipt)`).
+pub fn canonical_receipt_digest(_receipt: &Receipt) -> anyhow::Result<Digest32> {
+    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação Digest32/AKG-CBOR-v1 pendente")
+}
+
+/// Gera raiz e prova de inclusão canônicas `AKG-MMR-v2` via `arkhe-verify-core::mmr::Mmr`.
+pub fn prove_mmr(
+    _statements: &[String],
+    _index: usize,
+) -> anyhow::Result<(String, AkgMmrV2InclusionProof)> {
+    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-MMR-v2 pendente")
+}
+
+/// Verifica prova de inclusão canônica `AKG-MMR-v2` via `arkhe-verify-core::mmr`.
+pub fn verify_mmr_proof(
+    _statement: &str,
+    _proof: &AkgMmrV2InclusionProof,
+    _expected_root_hex: &str,
+) -> anyhow::Result<()> {
+    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-MMR-v2 pendente")
+}
+
+/// Verifica prova serializada de inclusão de artefato contra a raiz declarada.
+pub fn verify_merkle_proof(
+    _statement: &str,
+    _index: u64,
+    _proof: &[String],
+    _expected_root_hex: &str,
+) -> anyhow::Result<()> {
+    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-MMR-v2 pendente")
+}
 
 pub fn artifact_statement(artifact: &str, model: &str, data: &str, pipeline: &str) -> String {
     let mut hasher = Sha256::new();
