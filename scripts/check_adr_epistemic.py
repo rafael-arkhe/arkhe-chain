@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +40,16 @@ ADR_ID_RE = re.compile(r"^(ADR-\d+)\b", re.IGNORECASE)
 MARKDOWN_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
 ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+PLACEHOLDER_MARKER_CI_RE = re.compile(
+    r"\b(?:tbd|fixme|wip|placeholder|a\s+definir|pendente|preencher)\b"
+    r"|\bn\s*/\s*a\b"
+    r"|\btodo(?=\s*[:\-—\]\)>]|$)",
+    re.IGNORECASE,
+)
+PLACEHOLDER_MARKER_UPPER_TODO_RE = re.compile(r"\bTODO\b")
+MARKDOWN_LABEL_PREFIX_RE = re.compile(
+    r"^(?:\*\*[^*]{1,80}:\*\*|\*\*[^*]{1,80}\*\*\s*:|[^:\n]{1,60}:)\s*(.+)$"
+)
 ADR_STRATEGIC_SCOPE_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?(?:strategic_scope|escopo[\s_-]+estrat[eé]gico)(?:\*\*)?\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
@@ -257,9 +268,70 @@ def _parse_markdown_sections(text: str, *, max_level: int = 3) -> list[tuple[str
     return [(heading, "\n".join(body_lines)) for heading, body_lines in sections]
 
 
+def _strip_placeholder_framing(text: str) -> str:
+    return text.strip(" \t\r\n-*>`*_~[]()<>\"'")
+
+
+def _starts_with_placeholder_marker(text: str) -> bool:
+    candidate = _strip_placeholder_framing(text)
+    if not candidate:
+        return True
+    if PLACEHOLDER_MARKER_CI_RE.match(candidate) is not None:
+        return True
+    return PLACEHOLDER_MARKER_UPPER_TODO_RE.match(candidate) is not None
+
+
+def _has_low_entropy_chars(text: str) -> bool:
+    alnum_chars = [ch for ch in text.casefold() if ch.isalnum()]
+    if not alnum_chars:
+        return True
+    if len(set(alnum_chars)) < 3:
+        return True
+    if len(alnum_chars) >= 8:
+        most_common = max(Counter(alnum_chars).values())
+        if most_common / len(alnum_chars) >= 0.75:
+            return True
+    return False
+
+
+def _is_placeholder_fragment(fragment: str) -> bool:
+    stripped = fragment.strip()
+    if not stripped or _has_low_entropy_chars(stripped):
+        return True
+    if _starts_with_placeholder_marker(stripped):
+        return True
+    without_markers = PLACEHOLDER_MARKER_UPPER_TODO_RE.sub(
+        "", PLACEHOLDER_MARKER_CI_RE.sub("", stripped)
+    )
+    if without_markers != stripped:
+        remaining_alnum = sum(1 for ch in without_markers if ch.isalnum())
+        if remaining_alnum < 10:
+            return True
+    return False
+
+
 def is_placeholder_clause_body(text: str) -> bool:
     """Retorna True se o corpo de uma cláusula for placeholder ou baixa entropia."""
-    return False
+    cleaned = HTML_COMMENT_RE.sub("", text)
+    lines = [
+        line.strip(" -*>\t`")
+        for line in cleaned.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    non_empty_lines = [part for part in lines if part]
+    if not non_empty_lines:
+        return True
+
+    joined = " ".join(non_empty_lines)
+    if _is_placeholder_fragment(joined):
+        return True
+
+    for line in non_empty_lines:
+        label_match = MARKDOWN_LABEL_PREFIX_RE.match(line)
+        candidate = label_match.group(1) if label_match is not None else line
+        if not _is_placeholder_fragment(candidate):
+            return False
+    return True
 
 
 def _has_substantive_content(body: str) -> bool:
@@ -271,7 +343,7 @@ def _has_substantive_content(body: str) -> bool:
         if line.strip() and not line.strip().startswith("#")
     ]
     joined = " ".join(part for part in substantive_chars if part)
-    return len(joined) >= 10
+    return len(joined) >= 10 and not is_placeholder_clause_body(body)
 
 
 def has_institutional_strategic_scope(text: str) -> bool:
