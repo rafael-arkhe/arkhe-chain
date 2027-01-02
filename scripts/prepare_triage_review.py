@@ -82,11 +82,13 @@ def sha(path):
 
 
 def load(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return parse_strict_json(path.read_text(encoding="utf-8-sig"))
 
 
 def write(path, value):
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
 
 
 def verify(run, package):
@@ -191,7 +193,7 @@ def prepare(run, package):
             }
         )
     output_bytes = (run / "origin-corrected/stdout.txt").read_bytes()
-    stdout = json.loads(output_bytes)
+    stdout = parse_strict_json(output_bytes.decode("utf-8-sig"))
     _require(
         isinstance(stdout["assessment"]["reason"], str),
         "origin-corrected assessment.reason must be a string",
