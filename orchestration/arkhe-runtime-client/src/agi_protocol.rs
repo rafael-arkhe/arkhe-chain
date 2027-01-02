@@ -62,6 +62,9 @@ pub enum AgiProtocolRejectionCode {
     /// Falha de intenção ou *generation fencing* (`P6`): `generation_epoch` obsoleta,
     /// `K_idem` divergente/conflitante ou outbox sem `durable_fsync_confirmed`.
     IntentFenceStale,
+    /// Falha de vinculação de ator autenticado (`P8`): `canonical_agent_id` do envelope
+    /// diverge do ator autenticado esperado (`requested_by` / `state.actor`).
+    ActorIdentityMismatch,
 }
 
 impl AgiProtocolRejectionCode {
@@ -72,6 +75,7 @@ impl AgiProtocolRejectionCode {
             Self::UnverifiedIdentityScope => "UNVERIFIED_IDENTITY_SCOPE",
             Self::CausalFrontierBroken => "CAUSAL_FRONTIER_BROKEN",
             Self::IntentFenceStale => "INTENT_FENCE_STALE",
+            Self::ActorIdentityMismatch => "ACTOR_IDENTITY_MISMATCH",
         }
     }
 }
@@ -442,6 +446,30 @@ pub trait AgiProtocolVerifier: Send + Sync {
         envelope: &AgiProtocolDispatchEnvelope,
         observed_physical_ms: u64,
     ) -> Result<VerifiedAgiProtocolEnvelope, AgiProtocolError>;
+
+    /// Executa a verificação composta `P8 -> P7-HLC -> P6` vinculada ao ator autenticado
+    /// (`expected_actor`), rejeitando *fail-closed* com [`AgiProtocolRejectionCode::ActorIdentityMismatch`]
+    /// antes de qualquer mutação de estado quando `expected_actor` é vazio ou
+    /// `envelope.identity_binding.canonical_agent_id != expected_actor`.
+    fn verify_chain_for_actor(
+        &self,
+        envelope: &AgiProtocolDispatchEnvelope,
+        observed_physical_ms: u64,
+        expected_actor: &str,
+    ) -> Result<VerifiedAgiProtocolEnvelope, AgiProtocolError> {
+        if expected_actor.trim().is_empty()
+            || envelope.identity_binding.canonical_agent_id != expected_actor
+        {
+            return Err(AgiProtocolError::new(
+                AgiProtocolRejectionCode::ActorIdentityMismatch,
+                format!(
+                    "P8/AOS-IDENTITY-BINDING-001: canonical_agent_id ('{}') diverge do ator autenticado esperado ('{}')",
+                    envelope.identity_binding.canonical_agent_id, expected_actor
+                ),
+            ));
+        }
+        self.verify_chain(envelope, observed_physical_ms)
+    }
 
     /// Avança monotonicamente o piso de *generation fencing* (`P6`) para `target_resource`.
     fn advance_fencing_generation(
@@ -1711,6 +1739,49 @@ mod tests {
             .insert("forged_extra".into(), serde_json::json!(true));
         serde_json::from_value::<AgiProtocolDispatchEnvelope>(val)
             .expect_err("campos desconhecidos devem falhar fechado");
+    }
+
+    #[test]
+    fn verify_chain_for_actor_rejects_mismatched_or_empty_actor_without_mutating_watermarks() {
+        let verifier = StatefulAgiProtocolVerifier::new();
+        let now_ms = 1_798_500_000_000;
+
+        let env = build_scoped_dispatch_envelope(
+            "agent-other",
+            "dec-actor-01",
+            "prod-api",
+            "publish",
+            "domain.arkhe.prod",
+            now_ms,
+            10,
+            7,
+        );
+
+        let err = verifier
+            .verify_chain_for_actor(&env, now_ms, "agent-prod")
+            .expect_err("canonical_agent_id divergente deve falhar com ActorIdentityMismatch");
+        assert_eq!(err.code(), AgiProtocolRejectionCode::ActorIdentityMismatch);
+        assert_eq!(err.code().as_str(), "ACTOR_IDENTITY_MISMATCH");
+        assert_eq!(verifier.last_causal_hlc("domain.arkhe.prod"), None);
+        assert_eq!(verifier.current_fencing_generation("prod-api"), 1);
+
+        let empty_err = verifier
+            .verify_chain_for_actor(&env, now_ms, "   ")
+            .expect_err("expected_actor vazio deve falhar com ActorIdentityMismatch");
+        assert_eq!(
+            empty_err.code(),
+            AgiProtocolRejectionCode::ActorIdentityMismatch
+        );
+
+        let verified = verifier
+            .verify_chain_for_actor(&env, now_ms, "agent-other")
+            .expect("ator correspondente deve ser aceito");
+        assert_eq!(verified.canonical_agent_id, "agent-other");
+        assert_eq!(
+            verifier.last_causal_hlc("domain.arkhe.prod"),
+            Some((now_ms, 10))
+        );
+        assert_eq!(verifier.current_fencing_generation("prod-api"), 7);
     }
 
     #[test]

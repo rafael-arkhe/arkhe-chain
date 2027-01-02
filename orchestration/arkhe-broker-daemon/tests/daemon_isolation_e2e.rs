@@ -1661,7 +1661,7 @@ async fn broker_daemon_rejects_external_effect_without_verified_p8_p7_p6_envelop
     }
     assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
 
-    // 2b. Envelope válido mas com canonical_agent_id != job.requested_by deve ser rejeitado com UNVERIFIED_IDENTITY_SCOPE.
+    // 2b. Envelope válido mas com canonical_agent_id != job.requested_by deve ser rejeitado com ACTOR_IDENTITY_MISMATCH.
     let wrong_actor_env = build_scoped_dispatch_envelope(
         "impostor-agent",
         "auth-dec-wrong-actor",
@@ -1694,10 +1694,10 @@ async fn broker_daemon_rejects_external_effect_without_verified_p8_p7_p6_envelop
         .expect("process_one deve rejeitar ator divergente");
     match outcome {
         ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
-            assert_eq!(code, AgiProtocolRejectionCode::UnverifiedIdentityScope);
+            assert_eq!(code, AgiProtocolRejectionCode::ActorIdentityMismatch);
         }
         other => {
-            panic!("esperado UNVERIFIED_IDENTITY_SCOPE para ator divergente, obtido: {other:?}")
+            panic!("esperado ACTOR_IDENTITY_MISMATCH para ator divergente, obtido: {other:?}")
         }
     }
     assert_eq!(executor.calls.load(Ordering::SeqCst), 0);

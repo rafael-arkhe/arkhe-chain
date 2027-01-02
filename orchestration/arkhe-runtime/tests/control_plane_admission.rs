@@ -225,6 +225,16 @@ fn build_fixture(
         },
     );
 
+    let valid_envelope = arkhe_runtime_client::agi_protocol::build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-cp-fixture",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        (now as u64) * 1_000,
+        1,
+        1,
+    );
     let req = ProtectedAdmissionRequest {
         policy_bundle: bundle,
         intent,
@@ -241,7 +251,7 @@ fn build_fixture(
         payload: json!({"target": "prod-api", "artifact": "release-1"}),
         closed_mandate: None,
         authenticated_nonce: None,
-        agi_protocol_envelope: None,
+        agi_protocol_envelope: Some(valid_envelope),
     };
     (req, Arc::new(MemoryEvidence { records }))
 }
@@ -262,6 +272,9 @@ async fn control_plane_admits_signed_policy_and_enqueues_fenced_job() {
             evidence,
             queue: queue.clone(),
             telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new(),
+            ),
         },
         token: "0123456789abcdef0123456789abcdef".into(),
         actor: "agent-prod".into(),
@@ -318,6 +331,7 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         evidence,
         queue: queue.clone(),
         telemetry_verifying_key: Some(signer.verifying_key()),
+        agi_protocol_verifier: Arc::new(arkhe_runtime_client::StatefulAgiProtocolVerifier::new()),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -338,6 +352,7 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         evidence: evidence2,
         queue: queue.clone(),
         telemetry_verifying_key: Some(signer.verifying_key()),
+        agi_protocol_verifier: Arc::new(arkhe_runtime_client::StatefulAgiProtocolVerifier::new()),
     };
     assert!(admission2
         .admit_protected_work(&rollback_req, now)
@@ -354,6 +369,7 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         evidence: evidence3,
         queue: queue.clone(),
         telemetry_verifying_key: Some(signer.verifying_key()),
+        agi_protocol_verifier: Arc::new(arkhe_runtime_client::StatefulAgiProtocolVerifier::new()),
     };
     assert!(admission3
         .admit_protected_work(&unreviewed_req, now)
@@ -414,6 +430,7 @@ async fn control_plane_enforces_trust_registry_v2_revocation_epoch_and_snapshot_
         evidence: evidence_a,
         queue: queue_a.clone(),
         telemetry_verifying_key: Some(signer.verifying_key()),
+        agi_protocol_verifier: Arc::new(arkhe_runtime_client::StatefulAgiProtocolVerifier::new()),
     };
     let err_a = admission_a
         .admit_protected_work(&req_a, now)
@@ -452,6 +469,7 @@ async fn control_plane_enforces_trust_registry_v2_revocation_epoch_and_snapshot_
         evidence: evidence_b,
         queue: queue_b.clone(),
         telemetry_verifying_key: Some(signer.verifying_key()),
+        agi_protocol_verifier: Arc::new(arkhe_runtime_client::StatefulAgiProtocolVerifier::new()),
     };
     let err_b = admission_b
         .admit_protected_work(&req_b, now)
@@ -490,6 +508,7 @@ async fn control_plane_enforces_trust_registry_v2_revocation_epoch_and_snapshot_
         evidence: evidence_c,
         queue: queue_c,
         telemetry_verifying_key: Some(signer.verifying_key()),
+        agi_protocol_verifier: Arc::new(arkhe_runtime_client::StatefulAgiProtocolVerifier::new()),
     };
     match admission_c.admit_protected_work(&req_c, now).await {
         Ok(enqueued) => assert_eq!(enqueued.state, "READY"),

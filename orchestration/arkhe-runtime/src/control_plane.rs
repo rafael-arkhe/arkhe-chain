@@ -27,7 +27,6 @@ use arkhe_governance::{
 };
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_l10n::Locale;
-use arkhe_runtime_client::AgiProtocolVerifier;
 use arkhe_verify_core::pipeline_receipt::EXECUTION_RECEIPT_ENVELOPE_DOMAIN;
 use async_trait::async_trait;
 use axum::{
@@ -773,6 +772,8 @@ pub struct ControlPlaneAdmission<E: EvidenceReader, Q: BrokerDispatchEnqueue> {
     pub queue: Arc<Q>,
     /// Chave pública Ed25519 imutável para verificar `SignedHostTelemetryBundle`.
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    /// Verificador *fail-closed* de `AgiProtocolDispatchEnvelope` (`P8 -> P7-HLC -> P6`).
+    pub agi_protocol_verifier: Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>,
 }
 
 impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
@@ -823,31 +824,18 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             }
         }
 
-        // 2b. Verify AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6) and actor binding
-        //     before invoking ContainmentGate or computing admission_digest.
-        let effective_envelope = match req.agi_protocol_envelope.as_ref() {
-            Some(envelope) => Some(envelope.clone()),
-            None => match req.payload.get("agi_protocol_envelope") {
-                Some(raw) => {
-                    let parsed: arkhe_runtime_client::AgiProtocolDispatchEnvelope =
-                        serde_json::from_value(raw.clone()).map_err(|err| {
-                            ControlPlaneError::AuthorizationRejected(format!(
-                                "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: agi_protocol_envelope malformado no payload: {err}"
-                            ))
-                        })?;
-                    Some(parsed)
-                }
-                None => None,
-            },
-        };
-        if let Some(ref envelope) = effective_envelope {
-            arkhe_runtime_client::verify_actor_binding(envelope, &req.intent.requested_by)
-                .map_err(|err| ControlPlaneError::AuthorizationRejected(err.to_string()))?;
-            let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
-            arkhe_runtime_client::StatefulAgiProtocolVerifier::new()
-                .verify_chain(envelope, observed_physical_ms)
-                .map_err(|err| ControlPlaneError::AuthorizationRejected(err.to_string()))?;
-        }
+        // 2b. Verify AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6) bound to req.intent.requested_by
+        //     fail-closed BEFORE calling ContainmentGate or serializing persisted_payload / admission_digest.
+        let envelope = req.agi_protocol_envelope.as_ref().ok_or_else(|| {
+            ControlPlaneError::AuthorizationRejected(
+                "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: ControlPlaneAdmission exige AgiProtocolDispatchEnvelope verificado (P8->P7-HLC->P6) para trabalho protegido"
+                    .into(),
+            )
+        })?;
+        let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
+        self.agi_protocol_verifier
+            .verify_chain_for_actor(envelope, observed_physical_ms, &req.intent.requested_by)
+            .map_err(|err| ControlPlaneError::AuthorizationRejected(err.to_string()))?;
 
         // 3. Run ContainmentGate::authorize_routed_admitted_with_attestation against
         //    admitted evidence and cryptographically verified host telemetry (fail-closed
@@ -892,28 +880,23 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             }
         };
 
-        // 4. Normalize payload with verified agi_protocol_envelope before computing
-        //    admission_digest, then write fenced dispatch job to PostgreSQL.
+        // 4. Bind the verified envelope into persisted_payload before computing admission_digest
+        //    and writing the fenced dispatch job (never executing effects here).
+        let mut persisted_payload = req.payload.clone();
+        let envelope_value = serde_json::to_value(envelope).map_err(|e| {
+            ControlPlaneError::AuthorizationRejected(format!(
+                "falha ao serializar AgiProtocolDispatchEnvelope: {e}"
+            ))
+        })?;
+        let payload_obj = persisted_payload.as_object_mut().ok_or_else(|| {
+            ControlPlaneError::AuthorizationRejected(
+                "payload de trabalho protegido deve ser um objeto JSON para vincular agi_protocol_envelope ao admission_digest"
+                    .into(),
+            )
+        })?;
+        payload_obj.insert("agi_protocol_envelope".to_owned(), envelope_value);
+
         let operation_id = req.intent.operation_id();
-        let mut normalized_payload = req.payload.clone();
-        if let Some(ref envelope) = effective_envelope {
-            let env_value = serde_json::to_value(envelope).map_err(|err| {
-                ControlPlaneError::AuthorizationRejected(format!(
-                    "failed to serialize agi_protocol_envelope: {err}"
-                ))
-            })?;
-            match normalized_payload.as_object_mut() {
-                Some(obj) => {
-                    obj.insert("agi_protocol_envelope".to_owned(), env_value);
-                }
-                None => {
-                    return Err(ControlPlaneError::AuthorizationRejected(
-                        "payload must be a JSON object when agi_protocol_envelope is present"
-                            .into(),
-                    ));
-                }
-            }
-        }
         let admission_digest = FencedDispatchJob::compute_admission_digest(
             &self.tenant_id,
             &req.intent.requested_by,
@@ -923,7 +906,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             &req.action,
             &req.scope,
             &req.required_channels,
-            &normalized_payload,
+            &persisted_payload,
         );
         let job = FencedDispatchJob {
             tenant_id: self.tenant_id.clone(),
@@ -934,11 +917,11 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             action: req.action.clone(),
             scope: req.scope.clone(),
             required_channels: req.required_channels.clone(),
-            payload: normalized_payload,
+            payload: persisted_payload,
             admission_digest,
             closed_mandate: req.closed_mandate,
             authenticated_nonce: req.authenticated_nonce,
-            agi_protocol_envelope: effective_envelope,
+            agi_protocol_envelope: Some(envelope.clone()),
         };
         self.queue
             .enqueue(&job)
@@ -1152,11 +1135,15 @@ mod tests {
     use arkhe_core::{
         evidence::EvidenceEnvelope,
         review::{HumanReviewRecord, HumanVerdict, ReviewReason, ReviewVerdict},
-        work::{ContextEntry, ContextKind, RequestIdentity},
+        work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType},
+        worker::CognitiveOperation,
     };
     use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload};
     use arkhe_kernel::host_telemetry::{
         HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
+    };
+    use arkhe_runtime_client::agi_protocol::{
+        build_scoped_dispatch_envelope, StatefulAgiProtocolVerifier,
     };
     use ed25519_dalek::SigningKey;
 
@@ -1179,22 +1166,21 @@ mod tests {
     ) -> (ProtectedAdmissionRequest, Arc<MemoryEvidence>) {
         let statements = PolicyStatements {
             allowed_intents: vec![WorkIntentType::Publish],
-            allowed_modules: vec!["arkhe-analyst".into()],
-            allowed_operations: vec![CognitiveOperation::Analyze],
+            allowed_modules: vec!["arkhe-analyzer".into()],
+            allowed_operations: vec![CognitiveOperation::Decide],
             review_routing_required: true,
             human_review_modules: vec!["arkhe-human-review".into()],
             automatic_review_approved: false,
             allowed_channels: vec!["Network".into()],
         };
-        let payload = PolicyPayload {
-            policy_id: "cp-agi-commit-test".into(),
-            statements: serde_json::to_value(&statements).unwrap(),
-        };
         let bundle = sign_policy_bundle(
-            payload,
+            PolicyPayload {
+                policy_id: "prod-protected-v1".into(),
+                statements: serde_json::to_value(statements).unwrap(),
+            },
             2,
             1,
-            "arkhe-gov",
+            "arkhe-governance-authority",
             "gov-key-1",
             now - 60,
             now + 3600,
@@ -1203,10 +1189,11 @@ mod tests {
 
         let source_hash = Digest32::blake3(b"cp-test-source", request_key);
         let params_hash = Digest32::blake3(b"cp-test-params", request_key);
+
         let worker = WorkerExecutionRecord {
             classification: None,
-            operation: Some(CognitiveOperation::Analyze),
-            module_id: "arkhe-analyst".into(),
+            operation: Some(CognitiveOperation::Decide),
+            module_id: "arkhe-analyzer".into(),
             module_version: "1.0.0".into(),
             input_digest: source_hash,
             output_digest: params_hash,
@@ -1217,11 +1204,13 @@ mod tests {
             formal_invariant_proof: None,
         };
         let worker_digest = worker.digest();
+
         let decision = ReviewDecision {
             verdict: ReviewVerdict::ReviewRequired,
             reasons: vec![ReviewReason::HighImpact],
             review_policy_digest: bundle.payload_digest(),
         };
+
         let base_intent = WorkIntent {
             intent_type: WorkIntentType::Publish,
             target: Digest32::blake3(b"cp-test-target", b"prod-api"),
@@ -1232,6 +1221,7 @@ mod tests {
             context_refs: vec![source_hash],
             claimed_created_at: now,
         };
+
         let review_record = HumanReviewRecord {
             verdict: HumanVerdict::Approve,
             reviewer: "alice@arkhe.example".into(),
@@ -1258,6 +1248,7 @@ mod tests {
             formal_invariant_proof: None,
         };
         let human_att_digest = human_attestation.digest();
+
         let mut intent = WorkIntent {
             context: vec![
                 ContextEntry {
@@ -1280,6 +1271,7 @@ mod tests {
             ..base_intent
         };
         arkhe_kernel::attach_constitutional_signals(&mut intent, 0.85, "prepare_release");
+
         let telemetry_attestation = SignedHostTelemetryBundle::sign(
             HostTelemetryPayload {
                 intent_digest: intent.digest(),
@@ -1344,12 +1336,244 @@ mod tests {
             action: "publish".into(),
             scope: "prod-api".into(),
             required_channels: vec!["Network".into()],
-            payload: json!({"target": "prod-api", "artifact": "release-1"}),
+            payload: json!({
+                "target": "prod-api",
+                "artifact": "release-1",
+                "agi_protocol_envelope": "forged-pre-existing-payload-field"
+            }),
             closed_mandate: None,
             authenticated_nonce: None,
             agi_protocol_envelope: envelope,
         };
         (req, Arc::new(MemoryEvidence { records }))
+    }
+
+    #[tokio::test]
+    async fn admit_protected_work_verifies_envelope_and_binds_admission_digest() {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let mut trust_store = TrustStore::new();
+        trust_store.insert_signing("gov-key-1", &signer).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let now_ms = (now as u64) * 1_000;
+
+        // 1. Sem agi_protocol_envelope -> falha fechada (UNVERIFIED_IDENTITY_SCOPE) e 0 jobs enfileirados.
+        let (req_missing, ev1) = build_request_fixture(&signer, now, b"cp-req-001", None);
+        let queue1 = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+        let admission1 = ControlPlaneAdmission {
+            tenant_id: "tenant-prod".into(),
+            trust_store: trust_store.clone(),
+            min_policy_version: 2,
+            evidence: ev1,
+            queue: queue1.clone(),
+            telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
+        };
+        let err = admission1
+            .admit_protected_work(&req_missing, now)
+            .await
+            .expect_err("trabalho protegido sem envelope deve falhar fechado");
+        assert!(
+            matches!(&err, ControlPlaneError::AuthorizationRejected(msg) if msg.contains("UNVERIFIED_IDENTITY_SCOPE")),
+            "erro inesperado para envelope ausente: {err:?}"
+        );
+        assert!(queue1.list_jobs().is_empty());
+
+        // 2. Envelope de outro agente (personificação cross-agent) -> falha com ACTOR_IDENTITY_MISMATCH.
+        let impersonated_env = build_scoped_dispatch_envelope(
+            "agent-impersonator",
+            "auth-dec-cp-01",
+            "prod-api",
+            "publish",
+            "tenant-prod",
+            now_ms,
+            1,
+            2,
+        );
+        let (req_mismatch, ev2) =
+            build_request_fixture(&signer, now, b"cp-req-001", Some(impersonated_env));
+        let queue2 = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+        let admission2 = ControlPlaneAdmission {
+            tenant_id: "tenant-prod".into(),
+            trust_store: trust_store.clone(),
+            min_policy_version: 2,
+            evidence: ev2,
+            queue: queue2.clone(),
+            telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
+        };
+        let err = admission2
+            .admit_protected_work(&req_mismatch, now)
+            .await
+            .expect_err("personificação cross-agent deve falhar fechado");
+        assert!(
+            matches!(&err, ControlPlaneError::AuthorizationRejected(msg) if msg.contains("ACTOR_IDENTITY_MISMATCH")),
+            "erro inesperado para personificação cross-agent: {err:?}"
+        );
+        assert!(queue2.list_jobs().is_empty());
+
+        // 3. Envelope válido vinculado a req.intent.requested_by ("agent-prod") -> admitido e
+        //    vinculado criptograficamente ao admission_digest antes do enqueue.
+        let uid = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u32>().ok())
+            })
+            .unwrap_or(1000);
+        let daemon_key = SigningKey::from_bytes(&[0x61u8; 32]);
+        let daemon_vk_hex = hex::encode(daemon_key.verifying_key().to_bytes());
+        let unique = format!(
+            "cp-agi-bind-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let audit_path = std::env::temp_dir().join(format!("{unique}-audit.ndjson"));
+        let sock_path = std::env::temp_dir().join(format!("{unique}.sock"));
+        let (journal, _writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            audit_path.clone(),
+            daemon_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .expect("spawn audit journal");
+        struct NominalTestHardwareDriver;
+
+        impl arkhe_safety_daemon::hardware::HardwareEStopDriver for NominalTestHardwareDriver {
+            fn command_stop(
+                &self,
+                _mode: arkhe_safety_daemon::hardware::HardwareStopCommand,
+                _reason: &str,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn is_sto_latched(&self) -> bool {
+                false
+            }
+
+            fn is_quick_stop_latched(&self) -> bool {
+                false
+            }
+
+            fn is_hardware_estop_asserted(&self) -> bool {
+                false
+            }
+
+            fn clear_latches(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let engine = Arc::new(
+            arkhe_safety_daemon::ipc::SafetyPlaneEngine::new(
+                arkhe_safety_daemon::ipc::SafetyPlaneConfig {
+                    arkhe_uids: vec![uid],
+                    operator_uids: vec![],
+                    limits: HashMap::new(),
+                    initial_joints: vec![],
+                    verifying_key: None,
+                    watchdog_thresholds: arkhe_safety_daemon::watchdog::WatchdogThresholds::default(
+                    ),
+                    active_stop_config: arkhe_safety_daemon::active_stop::ActiveStopConfig::default(
+                    ),
+                    pinned_cpu: None,
+                    capabilities: vec![arkhe_safety_daemon::ipc::CapabilitySpec {
+                        principal: "agent-prod".into(),
+                        action: "Publish".into(),
+                        scope: "prod-protected-v1".into(),
+                        expires_at: (now + 3_600) as u64,
+                    }],
+                },
+                Arc::new(arkhe_safety_daemon::watchdog::SystemMonotonicClock::new()),
+                daemon_key,
+                journal,
+            )
+            .expect("SafetyPlaneEngine::new")
+            .with_hardware_driver(Arc::new(NominalTestHardwareDriver)),
+        );
+        let server = arkhe_safety_daemon::ipc::serve_unix_socket(&sock_path, engine)
+            .await
+            .expect("serve_unix_socket");
+        std::env::set_var("ARKHE_SAFETY_DAEMON_SOCKET", &sock_path);
+        std::env::set_var("ARKHE_SAFETY_RECEIPT_VERIFYING_KEY_HEX", &daemon_vk_hex);
+
+        let valid_env = build_scoped_dispatch_envelope(
+            "agent-prod",
+            "auth-dec-cp-02",
+            "prod-api",
+            "publish",
+            "tenant-prod",
+            now_ms,
+            2,
+            2,
+        );
+        let (req_valid, ev3) =
+            build_request_fixture(&signer, now, b"cp-req-001", Some(valid_env.clone()));
+        let queue3 = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+        let admission3 = ControlPlaneAdmission {
+            tenant_id: "tenant-prod".into(),
+            trust_store,
+            min_policy_version: 2,
+            evidence: ev3,
+            queue: queue3.clone(),
+            telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
+        };
+        let admit_res = admission3.admit_protected_work(&req_valid, now).await;
+        std::env::remove_var("ARKHE_SAFETY_DAEMON_SOCKET");
+        std::env::remove_var("ARKHE_SAFETY_RECEIPT_VERIFYING_KEY_HEX");
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&audit_path);
+
+        let enqueued = admit_res.expect("envelope válido vinculado ao ator deve ser admitido");
+        assert_eq!(enqueued.state, "READY");
+
+        let jobs = queue3.list_jobs();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(
+            job.payload.get("agi_protocol_envelope"),
+            Some(&serde_json::to_value(&valid_env).unwrap()),
+            "persisted_payload deve conter o envelope verificado sobrescrevendo qualquer valor forjado"
+        );
+        let expected_digest = FencedDispatchJob::compute_admission_digest(
+            &job.tenant_id,
+            &job.requested_by,
+            job.operation_id,
+            job.policy_digest,
+            job.authorization_ref,
+            &job.action,
+            &job.scope,
+            &job.required_channels,
+            &job.payload,
+        );
+        assert_eq!(
+            job.admission_digest, expected_digest,
+            "admission_digest deve cobrir o persisted_payload já contendo agi_protocol_envelope"
+        );
+        let unverified_payload_digest = FencedDispatchJob::compute_admission_digest(
+            &job.tenant_id,
+            &job.requested_by,
+            job.operation_id,
+            job.policy_digest,
+            job.authorization_ref,
+            &job.action,
+            &job.scope,
+            &job.required_channels,
+            &req_valid.payload,
+        );
+        assert_ne!(
+            job.admission_digest, unverified_payload_digest,
+            "admission_digest não pode ser calculado antes de incorporar o envelope verificado"
+        );
     }
 
     struct TestNominalSafetyPlaneClient {
@@ -1528,14 +1752,15 @@ mod tests {
             evidence: bad_ev,
             queue: bad_queue.clone(),
             telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
         };
         let err = bad_admission
             .admit_protected_work_with_safety_client(&bad_req, now, safety_client.clone())
             .await
             .expect_err("ator divergente no envelope deve ser rejeitado");
         assert!(
-            err.to_string().contains("UNVERIFIED_IDENTITY_SCOPE"),
-            "erro deve citar UNVERIFIED_IDENTITY_SCOPE: {err}"
+            err.to_string().contains("ACTOR_IDENTITY_MISMATCH"),
+            "erro deve citar ACTOR_IDENTITY_MISMATCH: {err}"
         );
         assert!(bad_queue.list_jobs().is_empty());
 
@@ -1572,6 +1797,7 @@ mod tests {
             evidence: ev_a,
             queue: queue_a.clone(),
             telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
         };
         let enqueued_a = admission_a
             .admit_protected_work_with_safety_client(&req_a, now, safety_client.clone())
@@ -1587,6 +1813,7 @@ mod tests {
             evidence: ev_b,
             queue: queue_b.clone(),
             telemetry_verifying_key: Some(signer.verifying_key()),
+            agi_protocol_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
         };
         let enqueued_b = admission_b
             .admit_protected_work_with_safety_client(&req_b, now, safety_client)

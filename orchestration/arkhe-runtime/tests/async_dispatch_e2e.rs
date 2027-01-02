@@ -863,10 +863,10 @@ async fn work_route_propagates_and_verifies_agi_protocol_dispatch_envelope_e2e()
     assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
     assert!(queue.list_jobs().is_empty());
 
-    // 2b. Envelope válido mas com canonical_agent_id != ator autenticado -> 403 UNVERIFIED_IDENTITY_SCOPE.
-    let wrong_actor = build_scoped_dispatch_envelope(
-        "impostor-agent",
-        "auth-dec-rt-wrong-actor",
+    // 2b. Envelope de outro agente (personificação cross-agent) -> 403 ACTOR_IDENTITY_MISMATCH.
+    let impersonated_env = build_scoped_dispatch_envelope(
+        "agent-impersonator",
+        "auth-dec-rt-imp",
         "prod-api",
         "publish",
         "tenant-prod",
@@ -877,11 +877,11 @@ async fn work_route_propagates_and_verifies_agi_protocol_dispatch_envelope_e2e()
     let (status, resp) = post_work(json!({
         "intent": protected_intent,
         "payload": { "amount_cents": 4200 },
-        "agi_protocol_envelope": wrong_actor,
+        "agi_protocol_envelope": impersonated_env,
     }))
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
+    assert_eq!(resp["code"], json!("ACTOR_IDENTITY_MISMATCH"));
     assert!(queue.list_jobs().is_empty());
 
     // 3. Envelope válido (P8 VERIFIED_IN_SCOPE + P7 HLC(now_ms, 2) + P6 generation_epoch=5):

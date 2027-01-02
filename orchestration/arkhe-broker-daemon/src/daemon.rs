@@ -525,7 +525,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
         }
 
         // 3c. Fail-closed verification of canonical AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6)
-        // via AgiProtocolVerifier::verify_chain before OS barrier or external effect execution.
+        // via AgiProtocolVerifier::verify_chain_for_actor before OS barrier or external effect execution.
         match job.extract_agi_protocol_envelope() {
             Err(err) => {
                 let msg = err.to_string();
@@ -570,29 +570,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 });
             }
             Ok(Some(envelope)) => {
-                if let Err(err) =
-                    arkhe_runtime_client::verify_actor_binding(&envelope, &job.requested_by)
-                {
-                    let msg = err.to_string();
-                    self.finish_fenced(
-                        &job,
-                        BrokerJobOutcome::Failed {
-                            reason: msg.clone(),
-                        },
-                        "agi_protocol_actor_mismatch",
-                    )
-                    .await?;
-                    return Ok(ProcessOutcome::RejectedByAgiProtocol {
-                        operation_id: op_hex,
-                        code: err.code(),
-                        reason: msg,
-                    });
-                }
                 let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
-                if let Err(err) = self
-                    .agi_verifier
-                    .verify_chain(&envelope, observed_physical_ms)
-                {
+                if let Err(err) = self.agi_verifier.verify_chain_for_actor(
+                    &envelope,
+                    observed_physical_ms,
+                    &job.requested_by,
+                ) {
                     let msg = err.to_string();
                     self.finish_fenced(
                         &job,
@@ -892,5 +875,321 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{current_effective_uid, CapabilitySpec},
+        kms::InMemoryBrokerSigner,
+        queue::InMemoryBrokerDispatchStore,
+    };
+    use arkhe_barrier::{
+        container::{ContainerIsolationSpec, NetworkMediation},
+        preempt::{PreemptionDriver, PreemptionTarget, TerminationResult},
+        BarrierQualification, ChannelPolicyBinding, QUALIFICATION_VECTORS,
+    };
+    use arkhe_core::Digest32;
+    use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
+    use arkhe_runtime_client::agi_protocol::build_scoped_dispatch_envelope;
+    use arkhe_state::Kind as StateKind;
+    use arkhe_warden::{
+        KillHookOutcome, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenError,
+        WardenHaltState,
+    };
+    use ed25519_dalek::SigningKey;
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct AllowAllTestWarden;
+
+    #[async_trait]
+    impl WardenClient for AllowAllTestWarden {
+        async fn check_grant(
+            &self,
+            request: &CheckGrantRequest,
+        ) -> Result<GrantCheckDecision, WardenError> {
+            Ok(GrantCheckDecision::Allow {
+                epoch: 1,
+                checked_at_unix: request.now_unix,
+            })
+        }
+
+        async fn revoke_grant(
+            &self,
+            _grant_id: &str,
+            _principal: &str,
+            _reason: &str,
+        ) -> Result<RevokedGrantRecord, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn reset_with_signed_order(
+            &self,
+            _signed_order: &SignedWardenOrder,
+        ) -> Result<WardenHaltState, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn record_outcome(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _outcome: KillHookOutcome,
+            _detail: &str,
+        ) -> Result<OutcomeReportRecord, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn check_zombie_bound(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _age_ms: u64,
+        ) -> Result<(), WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn status(&self) -> Result<WardenHaltState, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn health(&self) -> Result<WardenHaltState, WardenError> {
+            Err(WardenError::Protocol("unused in test".into()))
+        }
+    }
+
+    struct CountingExecutor {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BrokerEffectExecutor for CountingExecutor {
+        async fn execute(
+            &self,
+            job: &LeasedBrokerJob,
+            _grants: &[MediatedGrant],
+        ) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("provider-ok:{}", job.operation_id.to_hex()).into_bytes())
+        }
+    }
+
+    struct NoopPreemptionDriver;
+
+    impl PreemptionDriver for NoopPreemptionDriver {
+        fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
+            TerminationResult::Terminated
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_cross_agent_canonical_id_impersonation() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-actor-impersonation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uid = current_effective_uid().unwrap();
+        let now = 1_700_000_000i64;
+        let now_ms = (now as u64) * 1_000;
+        let qual_signer = SigningKey::from_bytes(&[31u8; 32]);
+        let broker_signer = SigningKey::from_bytes(&[32u8; 32]);
+
+        let mut spec = ContainerIsolationSpec::hardened_default();
+        spec.network = NetworkMediation::MediatedProxy {
+            socket_path: PathBuf::from("/run/arkhe-broker/egress.sock"),
+        };
+        let engine = [5u8; 32];
+        let binary = [6u8; 32];
+        let vectors: BTreeMap<String, String> = QUALIFICATION_VECTORS
+            .iter()
+            .map(|v| ((*v).to_string(), "PASS".to_string()))
+            .collect();
+        let image = format!("sha256:{}", "b".repeat(64));
+        let mut qual = BarrierQualification {
+            version: 1,
+            image: image.clone(),
+            runtime_profile: spec.profile_digest(),
+            engine_identity: engine,
+            executor_digest: binary,
+            issued_at: now - 60,
+            expires_at: now + 3600,
+            evidence_digest: [9u8; 32],
+            vectors,
+            signature: String::new(),
+        };
+        qual.sign(&qual_signer);
+
+        let cred_dir = dir.join("creds");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cred_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let cfg = BrokerDaemonConfig {
+            tenant_id: "tenant-prod".into(),
+            expected_uid: Some(uid),
+            forbid_root: true,
+            credential_dir: Some(cred_dir),
+            kill_switch_socket: dir.join("kill-switch.sock"),
+            kill_switch_db_path: dir.join("kill-switch.sqlite"),
+            allowed_operator_uids: vec![uid],
+            state_kind: StateKind::Atomic,
+            state_path: dir.join("state"),
+            capabilities: vec![CapabilitySpec {
+                principal: "agent-prod".into(),
+                action: "publish".into(),
+                scope: "prod-api".into(),
+                expires_at: (now + 3600) as u64,
+            }],
+            channel_binding: Some(ChannelPolicyBinding {
+                policy_digest: [8u8; 32],
+                image,
+                allowed_channels: vec![Channel::Network],
+                isolation: spec,
+            }),
+            qualification_key: qual_signer.verifying_key().to_bytes(),
+            qualification: Some(qual),
+            observed_engine: engine,
+            observed_binary: binary,
+            lease_seconds: 30,
+            reconcile_interval_ms: 50,
+            max_reconcile_attempts: 2,
+            reconcile_concurrency: 4,
+            reconcile_batch_limit: 64,
+            providers: vec![],
+            payment_channels: None,
+            kms_signer: None,
+            sealed_qualification_digest_hex: None,
+            host_isolation: None,
+            warden_socket: None,
+            warden_timeout_ms: 1_000,
+            warden_zombie_sweep_interval_ms: 1_000,
+            allow_insecure_no_warden_for_tests: true,
+            allow_insecure_no_agi_envelope_for_tests: false,
+        };
+
+        let store = Arc::new(InMemoryBrokerDispatchStore::default());
+        let ks = Arc::new(
+            KillSwitchController::open(&cfg.kill_switch_db_path, InitialKillSwitchMode::Open)
+                .expect("abrir kill-switch"),
+        );
+        let executor = Arc::new(CountingExecutor {
+            calls: AtomicUsize::new(0),
+        });
+        let daemon = BrokerDaemon::new(
+            cfg,
+            store.clone(),
+            ks,
+            executor.clone(),
+            Arc::new(NoopPreemptionDriver),
+            Arc::new(InMemoryBrokerSigner::new(broker_signer)),
+        )
+        .with_warden(Arc::new(AllowAllTestWarden));
+
+        // 1. Job de "agent-prod" carregando envelope válido emitido para "agent-impersonator"
+        //    deve ser rejeitado fail-closed com ActorIdentityMismatch e 0 execuções.
+        let impersonated_env = build_scoped_dispatch_envelope(
+            "agent-impersonator",
+            "auth-dec-daemon-01",
+            "prod-api",
+            "publish",
+            "tenant-prod",
+            now_ms,
+            1,
+            2,
+        );
+        store.enqueue_ready(
+            "tenant-prod",
+            "agent-prod",
+            Digest32::blake3(b"daemon-actor-test", b"impersonated"),
+            Digest32([8u8; 32]),
+            Digest32([1u8; 32]),
+            "publish",
+            "prod-api",
+            vec![Channel::Network],
+            json!({
+                "amount_cents": 2500,
+                "agi_protocol_envelope": impersonated_env,
+            }),
+            Digest32([2u8; 32]),
+        );
+
+        let outcome = daemon
+            .process_one(now)
+            .await
+            .expect("process_one deve rejeitar personificação cross-agent");
+        match outcome {
+            ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
+                assert_eq!(code, AgiProtocolRejectionCode::ActorIdentityMismatch);
+            }
+            other => {
+                panic!("esperado RejectedByAgiProtocol(ActorIdentityMismatch), obtido: {other:?}")
+            }
+        }
+        assert_eq!(
+            executor.calls.load(Ordering::SeqCst),
+            0,
+            "nenhum efeito externo pode executar sob personificação cross-agent"
+        );
+
+        // 2. Job de "agent-prod" com envelope vinculado ao mesmo canonical_agent_id ("agent-prod")
+        //    executa normalmente uma única vez.
+        let valid_env = build_scoped_dispatch_envelope(
+            "agent-prod",
+            "auth-dec-daemon-02",
+            "prod-api",
+            "publish",
+            "tenant-prod",
+            now_ms,
+            2,
+            2,
+        );
+        store.enqueue_ready(
+            "tenant-prod",
+            "agent-prod",
+            Digest32::blake3(b"daemon-actor-test", b"legitimate"),
+            Digest32([8u8; 32]),
+            Digest32([1u8; 32]),
+            "publish",
+            "prod-api",
+            vec![Channel::Network],
+            json!({
+                "amount_cents": 2500,
+                "agi_protocol_envelope": valid_env,
+            }),
+            Digest32([3u8; 32]),
+        );
+        let outcome = daemon
+            .process_one(now)
+            .await
+            .expect("job legítimo vinculado ao ator deve executar");
+        assert!(
+            matches!(outcome, ProcessOutcome::Succeeded { .. }),
+            "esperado Succeeded para job legítimo, obtido: {outcome:?}"
+        );
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
