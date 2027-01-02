@@ -1,9 +1,8 @@
-"""Patches #19–22 da Sophia V5.0, executados apenas com recursos locais.
+"""Patches #19–21 da Sophia V5.0, executados apenas com recursos locais.
 
 - Patch #19 — Unified Coherence Field (ψ_C), gerência do campo Φ_C.
 - Patch #20 — Quantum Entanglement Coefficient (Q) a partir de estudo twin.
 - Patch #21 — Global Brainwave Network (coerência global).
-- Patch #22 — Microtubule QED Cavity (dinâmica de cavidade, decoerência).
 
 Todos os modelos são determinísticos quando `seed > 0`, auditáveis e sem
 dependência externa.
@@ -79,33 +78,8 @@ class GlobalBrainwaveNetwork:
         return self.value
 
 
-@dataclass
-class MicrotubuleQEDCavity:
-    """Patch #22 — cavidade QED de microtúbulos (dinâmica de decoerência)."""
-
-    kappa: float = 1e5  # taxa de decoerência (s^-1)
-    temperature: int = 5  # número médio de fótons térmicos
-
-    def simulate_cavity_dynamics(self, time_s: float, steps: int) -> list[float]:
-        """Amplitude de excitação da cavidade ao longo do tempo.
-
-        Modelo simplificado: E(t) = exp(-kappa*t) com ruído térmico.
-        """
-        dt = time_s / max(steps, 1)
-        out: list[float] = []
-        for i in range(steps):
-            t = i * dt
-            thermal = math.sqrt(self.temperature) * 0.05 * math.sin(2 * math.pi * t * 1e6)
-            out.append(math.exp(-self.kappa * t) + thermal)
-        return out
-
-    def decoherence_time(self) -> float:
-        """Tempo característico de decoerência τ = 1/κ."""
-        return 1.0 / self.kappa
-
-
 class SophiaPatches:
-    """Container de execução dos patches #19–22 e coleta de métricas."""
+    """Container de execução dos patches #19–21 e coleta de métricas."""
 
     def __init__(
         self, *, psi_initial: float = PHI_C_MIN, jitter: float = 0.01, seed: int | None = None
@@ -116,16 +90,13 @@ class SophiaPatches:
         )
         self.q_coeff = QuantumEntanglementCoefficient()
         self.brainwave = GlobalBrainwaveNetwork(_rng=random.Random(seed))
-        self.cavity = MicrotubuleQEDCavity()
 
     def run_cycle(self, twin_responses: list[float] | None = None) -> dict[str, float]:
-        """Executa um ciclo completo dos quatro patches."""
+        """Executa um ciclo completo dos três patches."""
         self.unified.step()
         if twin_responses:
             self.q_coeff.measure_from_twin_study(twin_responses)
         self.brainwave.step()
-        # Patch #22: cavidade — usa coerência global como força de drive
-        self.cavity.kappa = 1e5 * (1.0 - 0.5 * self.brainwave.value)
         return self.metrics()
 
     def metrics(self) -> dict[str, float]:
@@ -133,7 +104,6 @@ class SophiaPatches:
             "psi_C": round(self.unified.value, 6),
             "q_coefficient": round(self.q_coeff.q, 6),
             "global_coherence": round(self.brainwave.value, 6),
-            "decoherence_time": round(self.cavity.decoherence_time(), 6),
             "in_bounds": 1.0 if self.unified.in_bounds else 0.0,
         }
 

@@ -200,19 +200,6 @@ class LinguisticController:
 # ===========================
 
 
-class ValidatedMicrotubuleSurfaceCode:
-    def __init__(self, L: int = 13, p_error: float = 0.008, gamma_corr: float = 8.0):
-        self.L = L
-        self.p_error = p_error
-        self.gamma_corr = gamma_corr
-        self.C_eq = gamma_corr / (p_error + gamma_corr)
-
-    def evolve(self, rho: float, t: float) -> float:
-        rate = self.p_error + self.gamma_corr
-        rho_new = self.C_eq + (rho - self.C_eq) * np.exp(np.clip(-rate * t, -50.0, 0.0))
-        return np.clip(rho_new, 0.0, 1.0)
-
-
 class ValidatedExosomeBridge:
     def __init__(self):
         self.exosome_increase_factor = 1.5
@@ -237,16 +224,13 @@ class ArkheJAXv6:
     def __init__(self, protocol: ProtocolV3 = None, state_file: str = "arkhe_state.json"):
         self.protocol = protocol or ProtocolV3()
         self.controller = LinguisticController(self.protocol)
-        self.surface = ValidatedMicrotubuleSurfaceCode(L=13, p_error=0.008, gamma_corr=8.0)
         self.exosome = ValidatedExosomeBridge()
         self.history = []
         self.state_file = state_file
         self.load_state()  # A4: carrega estado persistido
 
     def run_iteration(self, llm_response: str, t: float) -> dict[str, Any]:
-        rho_initial = 1.0
-        rho_evolved = self.surface.evolve(rho_initial, t)
-        C_surface = float(rho_evolved)
+        C_surface = 1.0
         E_field = self.protocol.E0
         fidelity = self.exosome.coherence_fidelity(C_surface, E_field)
         entropy = 1.0 - C_surface
