@@ -1005,6 +1005,77 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Limite máximo de bytes aceito para o cabeçalho `Stripe-Signature`.
+pub const MAX_STRIPE_SIGNATURE_HEADER_BYTES: usize = 4_096;
+/// Limite máximo de entradas `v1=` aceitas em um único cabeçalho `Stripe-Signature`.
+pub const MAX_STRIPE_SIGNATURE_V1_ENTRIES: usize = MAX_STRIPE_WEBHOOK_SIGNATURES;
+
+/// Cabeçalho `Stripe-Signature` analisado e validado com limites explícitos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedStripeSignatureHeader {
+    /// Timestamp Unix (`t=`) extraído do cabeçalho.
+    pub timestamp: i64,
+    /// Assinaturas HMAC-SHA256 (`v1=`) decodificadas com exatamente 32 bytes cada.
+    pub v1_signatures: Vec<[u8; 32]>,
+}
+
+impl ParsedStripeSignatureHeader {
+    /// Analisa e valida um cabeçalho `Stripe-Signature` aplicando teto de bytes,
+    /// unicidade e positividade de `t=`, validação estrita de 32 bytes em hex minúsculo
+    /// para `v1=` e limite de entradas.
+    pub fn parse(header: &str) -> anyhow::Result<Self> {
+        if header.len() > MAX_STRIPE_SIGNATURE_HEADER_BYTES {
+            anyhow::bail!(
+                "cabeçalho Stripe-Signature excede o limite máximo de {MAX_STRIPE_SIGNATURE_HEADER_BYTES} bytes"
+            );
+        }
+        let mut timestamp: Option<i64> = None;
+        let mut v1_signatures: Vec<[u8; 32]> = Vec::new();
+        for part in header.split(',') {
+            let part = part.trim();
+            if let Some(t) = part.strip_prefix("t=") {
+                if timestamp.is_some() {
+                    anyhow::bail!("cabeçalho Stripe-Signature contém múltiplos campos t=");
+                }
+                let parsed_ts = t.parse::<i64>().map_err(|_| {
+                    anyhow::anyhow!("timestamp t= inválido no cabeçalho Stripe-Signature")
+                })?;
+                if parsed_ts <= 0 {
+                    anyhow::bail!("Stripe-Signature timestamp must be positive");
+                }
+                timestamp = Some(parsed_ts);
+            } else if let Some(v1) = part.strip_prefix("v1=") {
+                if v1_signatures.len() >= MAX_STRIPE_SIGNATURE_V1_ENTRIES {
+                    anyhow::bail!(
+                        "cabeçalho Stripe-Signature excede o limite máximo de {MAX_STRIPE_SIGNATURE_V1_ENTRIES} entradas v1="
+                    );
+                }
+                if !is_hex64(v1) {
+                    anyhow::bail!(
+                        "assinatura v1= deve possuir exatamente 64 caracteres hexadecimais minúsculos no cabeçalho Stripe-Signature"
+                    );
+                }
+                let mut sig = [0u8; 32];
+                hex::decode_to_slice(v1, &mut sig).map_err(|_| {
+                    anyhow::anyhow!(
+                        "assinatura v1= com codificação hexadecimal inválida no cabeçalho Stripe-Signature"
+                    )
+                })?;
+                v1_signatures.push(sig);
+            }
+        }
+        let timestamp =
+            timestamp.ok_or_else(|| anyhow::anyhow!("Stripe-Signature missing timestamp"))?;
+        if v1_signatures.is_empty() {
+            anyhow::bail!("Stripe-Signature missing v1 signature");
+        }
+        Ok(Self {
+            timestamp,
+            v1_signatures,
+        })
+    }
+}
+
 /// Construct a valid `Stripe-Signature` header value (`t=<ts>,v1=<hex>`) for tests/CLI.
 pub fn sign_stripe_webhook_payload(secret: &str, timestamp: i64, payload: &[u8]) -> String {
     let mut signed = format!("{timestamp}.").into_bytes();
@@ -1028,48 +1099,17 @@ pub fn verify_stripe_webhook_signature(
     if now_unix <= 0 {
         anyhow::bail!("now_unix must be positive");
     }
-    if tolerance_seconds < 0 {
-        anyhow::bail!("tolerance_seconds must be non-negative");
-    }
-    let mut timestamp: Option<i64> = None;
-    let mut signatures: Vec<[u8; 32]> = Vec::new();
-    for part in header.split(',') {
-        let part = part.trim();
-        if let Some(t) = part.strip_prefix("t=") {
-            if timestamp.is_some() {
-                anyhow::bail!("Stripe-Signature contains duplicate timestamp");
-            }
-            let parsed = t.parse::<i64>()?;
-            if parsed <= 0 {
-                anyhow::bail!("Stripe-Signature timestamp must be positive");
-            }
-            timestamp = Some(parsed);
-        } else if let Some(v1) = part.strip_prefix("v1=") {
-            if signatures.len() >= MAX_STRIPE_WEBHOOK_SIGNATURES {
-                anyhow::bail!(
-                    "Stripe-Signature exceeds maximum of {MAX_STRIPE_WEBHOOK_SIGNATURES} v1 signatures"
-                );
-            }
-            if !is_hex64(v1) {
-                anyhow::bail!("Stripe-Signature contains malformed v1 signature");
-            }
-            let mut decoded = [0u8; 32];
-            hex::decode_to_slice(v1, &mut decoded)?;
-            signatures.push(decoded);
-        }
-    }
-    let ts = timestamp.ok_or_else(|| anyhow::anyhow!("Stripe-Signature missing timestamp"))?;
-    if signatures.is_empty() {
-        anyhow::bail!("Stripe-Signature missing v1 signature");
-    }
-    if now_unix.abs_diff(ts) > (tolerance_seconds as u64) {
+    let tolerance = u64::try_from(tolerance_seconds)
+        .map_err(|_| anyhow::anyhow!("tolerance_seconds deve ser não negativo"))?;
+    let parsed = ParsedStripeSignatureHeader::parse(header)?;
+    if now_unix.abs_diff(parsed.timestamp) > tolerance {
         anyhow::bail!("Stripe-Signature timestamp outside tolerance window");
     }
-    let mut signed = format!("{ts}.").into_bytes();
+    let mut signed = format!("{}.", parsed.timestamp).into_bytes();
     signed.extend_from_slice(payload);
     let expected = hmac_sha256(webhook_secret.as_bytes(), &signed);
-    if signatures.iter().any(|sig| ct_eq(sig, &expected)) {
-        Ok(ts)
+    if parsed.v1_signatures.iter().any(|sig| ct_eq(sig, &expected)) {
+        Ok(parsed.timestamp)
     } else {
         anyhow::bail!("Stripe-Signature verification failed")
     }
@@ -1903,6 +1943,141 @@ mod tests {
             verify_stripe_webhook_signature(&over_limit_header, payload, "whsec_test", ts, 300)
                 .is_err(),
             "mais de MAX_STRIPE_WEBHOOK_SIGNATURES entradas v1= deve ser rejeitado"
+        );
+    }
+
+    #[test]
+    fn parsed_stripe_signature_header_enforces_limits_uniqueness_and_v1_strictness() {
+        let valid_v1_a = "11".repeat(32);
+        let valid_v1_b = "22".repeat(32);
+
+        // Cabeçalho válido com v1 de 32 bytes e esquema adicional v0 ignorado.
+        let header = format!("t=1700000000, v1={valid_v1_a}, v0=deadbeef, v1={valid_v1_b}");
+        let parsed = ParsedStripeSignatureHeader::parse(&header)
+            .expect("cabeçalho Stripe-Signature válido deve ser aceito");
+        assert_eq!(parsed.timestamp, 1_700_000_000);
+        assert_eq!(parsed.v1_signatures, vec![[0x11u8; 32], [0x22u8; 32]]);
+
+        // Exatamente MAX_STRIPE_SIGNATURE_V1_ENTRIES entradas v1= deve ser aceito.
+        let max_v1s = (0..MAX_STRIPE_SIGNATURE_V1_ENTRIES)
+            .map(|i| format!("v1={}", hex::encode([i as u8; 32])))
+            .collect::<Vec<_>>()
+            .join(",");
+        let boundary_header = format!("t=1700000000,{max_v1s}");
+        let parsed_max = ParsedStripeSignatureHeader::parse(&boundary_header)
+            .expect("limite exato de entradas v1= deve ser aceito");
+        assert_eq!(
+            parsed_max.v1_signatures.len(),
+            MAX_STRIPE_SIGNATURE_V1_ENTRIES
+        );
+
+        // Mais de MAX_STRIPE_SIGNATURE_V1_ENTRIES entradas v1= deve falhar.
+        let too_many_v1s = (0..=MAX_STRIPE_SIGNATURE_V1_ENTRIES)
+            .map(|i| format!("v1={}", hex::encode([i as u8; 32])))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            ParsedStripeSignatureHeader::parse(&format!("t=1700000000,{too_many_v1s}")).is_err(),
+            "excesso de entradas v1= deve ser rejeitado"
+        );
+
+        // Cabeçalho acima de MAX_STRIPE_SIGNATURE_HEADER_BYTES deve falhar.
+        let oversized = format!(
+            "t=1700000000,v1={valid_v1_a},v0={}",
+            "a".repeat(MAX_STRIPE_SIGNATURE_HEADER_BYTES)
+        );
+        assert!(oversized.len() > MAX_STRIPE_SIGNATURE_HEADER_BYTES);
+        assert!(
+            ParsedStripeSignatureHeader::parse(&oversized).is_err(),
+            "cabeçalho acima do teto de bytes deve ser rejeitado"
+        );
+
+        // t= duplicado (igual ou diferente) deve falhar.
+        assert!(
+            ParsedStripeSignatureHeader::parse(&format!(
+                "t=1700000000,t=1700000000,v1={valid_v1_a}"
+            ))
+            .is_err(),
+            "t= duplicado com mesmo valor deve ser rejeitado"
+        );
+        assert!(
+            ParsedStripeSignatureHeader::parse(&format!(
+                "t=1699999000,t=1700000000,v1={valid_v1_a}"
+            ))
+            .is_err(),
+            "t= duplicado com valores diferentes deve ser rejeitado"
+        );
+
+        // v1= inválido (hex malformado, tamanho != 32 bytes ou vazio) deve falhar mesmo junto de um v1= válido.
+        for bad_v1 in [
+            "",
+            "deadbeef",
+            &"aa".repeat(31),
+            &"aa".repeat(33),
+            &"zz".repeat(32),
+        ] {
+            let mixed = format!("t=1700000000,v1={valid_v1_a},v1={bad_v1}");
+            assert!(
+                ParsedStripeSignatureHeader::parse(&mixed).is_err(),
+                "v1='{bad_v1}' inválido deve falhar mesmo acompanhado de v1 válido"
+            );
+        }
+
+        // Ausência de t= ou v1= deve falhar.
+        assert!(ParsedStripeSignatureHeader::parse(&format!("v1={valid_v1_a}")).is_err());
+        assert!(ParsedStripeSignatureHeader::parse("t=1700000000").is_err());
+    }
+
+    #[test]
+    fn verify_stripe_webhook_signature_hardens_overflow_duplicate_t_and_header_caps() {
+        let secret = "whsec_hardening_test";
+        let payload = br#"{"id":"evt_hardening_1","type":"invoice.paid"}"#;
+        let now = 1_700_000_000i64;
+        let valid_sig = sign_stripe_webhook_payload(secret, now, payload);
+
+        // i64::MIN não pode causar overflow/panic e deve ser rejeitado.
+        let min_sig = sign_stripe_webhook_payload(secret, i64::MIN, payload);
+        assert!(
+            verify_stripe_webhook_signature(&min_sig, payload, secret, now, 300).is_err(),
+            "timestamp i64::MIN deve retornar erro sem panic"
+        );
+
+        // now.wrapping_sub(i64::MIN) não pode causar overflow/panic nem contornar tolerância.
+        let wrap_ts = now.wrapping_sub(i64::MIN);
+        let wrap_sig = sign_stripe_webhook_payload(secret, wrap_ts, payload);
+        assert!(
+            verify_stripe_webhook_signature(&wrap_sig, payload, secret, now, 300).is_err(),
+            "timestamp now.wrapping_sub(i64::MIN) deve retornar erro sem panic ou bypass"
+        );
+
+        // i64::MAX com relógio negativo também não pode causar overflow/panic.
+        let max_sig = sign_stripe_webhook_payload(secret, i64::MAX, payload);
+        assert!(
+            verify_stripe_webhook_signature(&max_sig, payload, secret, -10, 300).is_err(),
+            "timestamp i64::MAX com now negativo deve retornar erro sem panic"
+        );
+
+        // t= duplicado deve falhar mesmo quando o segundo t= é válido e a assinatura bate.
+        let dup_t_header = format!("t={},{}", now - 1_000, valid_sig);
+        assert!(
+            verify_stripe_webhook_signature(&dup_t_header, payload, secret, now, 300).is_err(),
+            "t= duplicado deve ser rejeitado"
+        );
+
+        // Cabeçalho acima do teto de bytes deve falhar mesmo com assinatura válida.
+        let oversized_header = format!(
+            "{valid_sig},v0={}",
+            "a".repeat(MAX_STRIPE_SIGNATURE_HEADER_BYTES)
+        );
+        assert!(
+            verify_stripe_webhook_signature(&oversized_header, payload, secret, now, 300).is_err(),
+            "cabeçalho acima do teto de bytes deve ser rejeitado"
+        );
+
+        // Tolerância negativa deve falhar (fail-closed).
+        assert!(
+            verify_stripe_webhook_signature(&valid_sig, payload, secret, now, -1).is_err(),
+            "tolerance_seconds negativo deve ser rejeitado"
         );
     }
 
