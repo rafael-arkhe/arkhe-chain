@@ -502,7 +502,12 @@ export function evaluateP2TransportAndNat(input: {
     }
 
     const host = parsed.hostname.toLowerCase();
-    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const isLoopback =
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/.test(host);
     const isHttpsOrWss = parsed.protocol === 'wss:' || parsed.protocol === 'https:';
     const isAllowedLoopback = Boolean(input.allowLoopbackWs) && isLoopback && parsed.protocol === 'ws:';
 

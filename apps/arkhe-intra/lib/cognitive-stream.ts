@@ -5,7 +5,7 @@
  * Disciplina epistêmica:
  * - Default fail-closed: nenhum runtime é selecionado automaticamente; o envio
  *   só é habilitado após seleção explícita + health check local bem-sucedido.
- * - Loopback estrito: apenas `127.0.0.1` / `localhost` nas portas autorizadas.
+ * - Loopback estrito (RFC 6761 / SA-I13): apenas `127.0.0.1`, `localhost`, `::1` ou subdomínios `*.localhost` nas portas autorizadas.
  * - Qualquer evento malformado ou fora do esquema é rejeitado em modo fail-closed.
  */
 
@@ -158,9 +158,23 @@ export function isValidJcsSha256(value: unknown): value is string {
   return typeof value === 'string' && SHA256_RE.test(value.trim());
 }
 
+const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const RFC6761_LOCALHOST_SUBDOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/;
+
+/**
+ * Valida em modo fail-closed se o hostname é loopback local conforme RFC 6761
+ * (`127.0.0.1`, `localhost`, `::1`, `[::1]` ou subdomínio `*.localhost` válido).
+ */
+export function isLocalhostHostname(hostname: string | undefined): boolean {
+  if (!hostname) return false;
+  const normalized = hostname.trim().toLowerCase();
+  return LOCALHOST_HOSTNAMES.has(normalized) || RFC6761_LOCALHOST_SUBDOMAIN_RE.test(normalized);
+}
+
 /**
  * Valida em modo fail-closed se uma URL aponta exclusivamente para loopback local
- * (`127.0.0.1` ou `localhost`) sobre HTTP (sem saída para a rede externa).
+ * RFC 6761 (`127.0.0.1`, `localhost`, `::1` ou subdomínios `*.localhost` por workspace)
+ * sobre HTTP nas portas autorizadas (`7778` ou `11434`), sem saída para a rede externa.
  */
 export function isLocalLoopbackUrl(rawUrl: string): boolean {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
@@ -172,8 +186,7 @@ export function isLocalLoopbackUrl(rawUrl: string): boolean {
   }
   if (parsed.protocol !== 'http:') return false;
   if (parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase();
-  if (host !== '127.0.0.1' && host !== 'localhost') return false;
+  if (!isLocalhostHostname(parsed.hostname)) return false;
   if (parsed.port !== '7778' && parsed.port !== '11434') return false;
   return true;
 }
