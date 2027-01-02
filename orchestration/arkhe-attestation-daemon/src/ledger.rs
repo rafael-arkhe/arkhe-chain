@@ -4,7 +4,7 @@
 //! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
 //! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -831,7 +831,37 @@ pub fn verify_serializable_write_skew(
     tx2_read_set: &[&str],
     tx2_write_set: &[&str],
 ) -> Result<(), LedgerError> {
-    let _ = (tx1_read_set, tx1_write_set, tx2_read_set, tx2_write_set);
+    for (label, keys) in [
+        ("tx1_read_set", tx1_read_set),
+        ("tx1_write_set", tx1_write_set),
+        ("tx2_read_set", tx2_read_set),
+        ("tx2_write_set", tx2_write_set),
+    ] {
+        if keys.iter().any(|key| key.trim().is_empty()) {
+            return Err(LedgerError::SerializationConflict {
+                tx1: "tx1".to_string(),
+                tx2: "tx2".to_string(),
+                detail: format!("chave vazia ou em branco rejeitada fail-closed em {label}"),
+            });
+        }
+    }
+
+    let r1: BTreeSet<&str> = tx1_read_set.iter().copied().collect();
+    let w1: BTreeSet<&str> = tx1_write_set.iter().copied().collect();
+    let r2: BTreeSet<&str> = tx2_read_set.iter().copied().collect();
+    let w2: BTreeSet<&str> = tx2_write_set.iter().copied().collect();
+
+    let r1_w2: Vec<&str> = r1.intersection(&w2).copied().collect();
+    let r2_w1: Vec<&str> = r2.intersection(&w1).copied().collect();
+
+    if !r1_w2.is_empty() && !r2_w1.is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1: "tx1".to_string(),
+            tx2: "tx2".to_string(),
+            detail: format!("ciclo rw-antidependency detectado (R1∩W2={r1_w2:?}, R2∩W1={r2_w1:?})"),
+        });
+    }
+
     Ok(())
 }
 
@@ -842,6 +872,37 @@ pub fn detect_wait_for_deadlock_cycle(
     wait_for_graph: &BTreeMap<&str, &str>,
     start_tx: &str,
 ) -> Result<(), LedgerError> {
-    let _ = (wait_for_graph, start_tx);
+    if start_tx.trim().is_empty() {
+        return Err(LedgerError::DeadlockDetected {
+            victim_tx: "<invalid_start_tx>".to_string(),
+            cycle_len: 0,
+        });
+    }
+
+    for (&waiter, &holder) in wait_for_graph {
+        if waiter.trim().is_empty() || holder.trim().is_empty() {
+            return Err(LedgerError::DeadlockDetected {
+                victim_tx: "<invalid_wait_for_edge>".to_string(),
+                cycle_len: 0,
+            });
+        }
+    }
+
+    let mut path: Vec<&str> = Vec::new();
+    let mut current = start_tx;
+
+    while let Some(&next) = wait_for_graph.get(current) {
+        path.push(current);
+        if let Some(cycle_start) = path.iter().position(|&node| node == next) {
+            let cycle = &path[cycle_start..];
+            let victim_tx = cycle.iter().copied().max().unwrap_or(next).to_string();
+            return Err(LedgerError::DeadlockDetected {
+                victim_tx,
+                cycle_len: cycle.len(),
+            });
+        }
+        current = next;
+    }
+
     Ok(())
 }

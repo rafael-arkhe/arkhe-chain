@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 28 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T07, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 4 cenários (incluindo DB-T08 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 31 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T06, DB-T07, DB-T08, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T16, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados (96,875%); apenas 1 cenário (DB-T25) permanece em NOT_RUN para fase subsequente.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -120,10 +120,25 @@
     },
     {
       "protocol_id": "DB-T06",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I04",
+        "DB-ASI-I08"
+      ],
+      "threat_id": "TM-DB-04",
+      "description": "Isolamento serializável SSI (verify_serializable_write_skew / LedgerError::SerializationConflict / ERR_STALE_COMMIT_SEQ) em orchestration/arkhe-attestation-daemon/src/ledger.rs bloqueando fail-closed anomalia de write skew por ciclo rw-antidependency (R1 ∩ W2 ≠ ∅ ∧ R2 ∩ W1 ≠ ∅) e entradas inválidas.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_ssi_detector_blocks_concurrent_write_skew_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T07",
@@ -149,10 +164,25 @@
     },
     {
       "protocol_id": "DB-T08",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para detecção determinística de ciclo de deadlock com aborto fail-closed)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I08",
+        "DB-ASI-I09"
+      ],
+      "threat_id": "TM-DB-19",
+      "description": "Detecção determinística de ciclo de deadlock no grafo wait-for (detect_wait_for_deadlock_cycle / LedgerError::DeadlockDetected) em orchestration/arkhe-attestation-daemon/src/ledger.rs com aborto fail-closed, rejeição de auto-ciclos e entradas inválidas sem dependência de wall-clock.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_wait_for_graph_detects_deadlock_cycle_and_aborts_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T09",
