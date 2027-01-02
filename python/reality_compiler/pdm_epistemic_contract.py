@@ -35,6 +35,7 @@ from reality_compiler.ir_contracts import (
     DataOrigin,
     EpistemicLaunderingError,
     RealityCompilerError,
+    require_strict_non_zero_sha256,
     sha256_jcs_digest,
 )
 
@@ -51,7 +52,6 @@ MIN_OBSERVED_FAILURE_CYCLES = 1
 CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS = 180
 CRITICAL_MIN_OBSERVED_FAILURE_CYCLES = 3
 CRITICAL_MIN_ASSET_COHORT = 2
-_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 
 # ---------------------------------------------------------------------------
@@ -328,16 +328,6 @@ def _require_bool(value: Any, field_name: str) -> bool:
     return value
 
 
-def _require_sha256_hex(value: Any, field_name: str) -> str:
-    raw = _require_non_empty_str(value, field_name)
-    if len(raw) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in raw):
-        raise PdmSchemaValidationError(
-            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres; "
-            f"recebido {value!r}."
-        )
-    return raw
-
-
 def _compute_pdm_digest_fail_closed(payload: Mapping[str, Any], context: str) -> str:
     try:
         return sha256_jcs_digest(payload)
@@ -366,9 +356,10 @@ def _validate_field_validation_evidence(evidence: Any) -> PdmFieldValidationEvid
         "field_validation.observed_failure_cycles",
         min_value=0,
     )
-    digest = _require_sha256_hex(
+    digest = require_strict_non_zero_sha256(
         evidence.field_evidence_digest_sha256,
         "field_validation.field_evidence_digest_sha256",
+        exc_cls=PdmSchemaValidationError,
     )
     verified = _require_bool(
         evidence.independent_maintenance_log_verified,
