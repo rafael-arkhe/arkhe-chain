@@ -2178,6 +2178,58 @@ def test_numeric_tolerance_policy_and_negative_zero_canonical_hashing() -> None:
     assert exact_zero.reason == REASON_INVALID_EXACT_DIGEST
 
 
+def test_verify_exact_digest_rejects_whitespace_and_uppercase_hex_fail_closed() -> None:
+    """F0.1: `verify_exact_digest` deve rejeitar whitespace (` `, `\\t`, `\\n`) e hex maiúsculo."""
+    from arkhe_runtime.eval_receipt import (
+        REASON_INVALID_EXACT_DIGEST,
+        VerificationMode,
+        verify_exact_digest,
+    )
+
+    digest_ok = "a1" * 32
+
+    # Digest canônico minúsculo (64 hex) e prefixo 0x minúsculo sem whitespace continuam aceitos
+    ok_plain = verify_exact_digest(digest_ok, digest_ok, field_name="weights_sha256")
+    assert ok_plain.passed is True
+    assert ok_plain.mode is VerificationMode.EXACT_DIGEST
+    assert ok_plain.reason == "ok"
+
+    ok_prefixed = verify_exact_digest(f"0x{digest_ok}", digest_ok, field_name="weights_sha256")
+    assert ok_prefixed.passed is True
+    assert ok_prefixed.expected_digest == digest_ok
+    assert ok_prefixed.observed_digest == digest_ok
+
+    malformed_variants = (
+        f" {digest_ok}",
+        f"{digest_ok} ",
+        f"\t{digest_ok}",
+        f"{digest_ok}\n",
+        f"\n{digest_ok}\t",
+        f" 0x{digest_ok}",
+        f"0x{digest_ok}\n",
+        digest_ok.upper(),
+        f"{digest_ok[:-1]}A",
+        f"0X{digest_ok}",
+        f"0x{digest_ok.upper()}",
+    )
+
+    for bad in malformed_variants:
+        res_observed = verify_exact_digest(digest_ok, bad, field_name="weights_sha256")
+        assert res_observed.passed is False, f"observed deveria falhar fechado: {bad!r}"
+        assert res_observed.mode is VerificationMode.EXACT_DIGEST
+        assert res_observed.reason == REASON_INVALID_EXACT_DIGEST
+
+        res_expected = verify_exact_digest(bad, digest_ok, field_name="weights_sha256")
+        assert res_expected.passed is False, f"expected deveria falhar fechado: {bad!r}"
+        assert res_expected.mode is VerificationMode.EXACT_DIGEST
+        assert res_expected.reason == REASON_INVALID_EXACT_DIGEST
+
+        res_both = verify_exact_digest(bad, bad, field_name="weights_sha256")
+        assert res_both.passed is False, f"par não canônico deveria falhar fechado: {bad!r}"
+        assert res_both.mode is VerificationMode.EXACT_DIGEST
+        assert res_both.reason == REASON_INVALID_EXACT_DIGEST
+
+
 def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest() -> None:
     """Separa tolerância cross-CPU (1-ULP/-0.0) de digest exato em μP (`mup-lr-transfer-drift`) e IsoFLOP (`isoflop-prediction-error`)."""
     import math
@@ -4974,3 +5026,123 @@ def test_allowlist_regex_validators_reject_trailing_newline_and_forbid_dollar_ma
         assert seen_fullmatches, (
             f"Esperado ao menos uma chamada '.fullmatch(' em {module_path.name}"
         )
+
+
+def test_strict_hex_rejects_whitespace_and_uppercase_fail_closed_f01() -> None:
+    """Consumidor F0.1: verify_exact_digest e assinadores rejeitam whitespace e hex maiúsculo."""
+    from arkhe_runtime.eval_receipt import (
+        REASON_INVALID_EXACT_DIGEST,
+        EvaluationReceiptError,
+        pubkey_hex_from_private_hex,
+        verify_exact_digest,
+    )
+
+    # 1. verify_exact_digest rejeita whitespace nas bordas e hex maiúsculo (puro ou 0x)
+    canonical_digest = "ab" * 32
+    assert verify_exact_digest(canonical_digest, canonical_digest, field_name="digest").passed
+    assert verify_exact_digest(
+        f"0x{canonical_digest}", canonical_digest, field_name="digest"
+    ).passed
+
+    bad_digests = (
+        f"   {canonical_digest}",
+        f"{canonical_digest}   ",
+        f"\t{canonical_digest}",
+        f"{canonical_digest}\n",
+        canonical_digest.upper(),
+        f"0X{canonical_digest}",
+        f"0x{canonical_digest.upper()}",
+        f" 0x{canonical_digest}",
+        f"0x{canonical_digest}\n",
+    )
+    for bad_digest in bad_digests:
+        res_expected = verify_exact_digest(bad_digest, canonical_digest, field_name="digest")
+        assert res_expected.passed is False, f"Esperado rejeitar expected={bad_digest!r}"
+        assert res_expected.reason == REASON_INVALID_EXACT_DIGEST
+
+        res_observed = verify_exact_digest(canonical_digest, bad_digest, field_name="digest")
+        assert res_observed.passed is False, f"Esperado rejeitar observed={bad_digest!r}"
+        assert res_observed.reason == REASON_INVALID_EXACT_DIGEST
+
+    # Chaves Ed25519 canônicas determinísticas contendo letras a-f para garantir .upper() != original
+    eval_priv = "ab" * 32
+    eval_pub = pubkey_hex_from_private_hex(eval_priv)
+    _, exec_pub = generate_evaluator_keypair()
+    manifest, task = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    bad_priv_keys = (
+        f"   {eval_priv}",
+        f"{eval_priv}   ",
+        f"\t{eval_priv}",
+        f"{eval_priv}\n",
+        eval_priv.upper(),
+    )
+
+    # 2. sign_cognitive_prereg_contract rejeita whitespace e hex maiúsculo
+    for bad_priv in bad_priv_keys:
+        with pytest.raises(ExperimentContractError) as exc_prereg:
+            sign_cognitive_prereg_contract(
+                contract_id="prereg-f01-strict-hex",
+                experiment_id="exp-f01-strict-hex",
+                metric_names=("accuracy",),
+                thresholds={"accuracy": 0.8},
+                registered_at=1_760_000_000,
+                signer_private_key_hex=bad_priv,
+            )
+        assert exc_prereg.value.reason == "invalid_prereg_signer_private_key"
+
+    # 3. sign_measurement rejeita whitespace e hex maiúsculo
+    for bad_priv in bad_priv_keys:
+        with pytest.raises(ExperimentContractError) as exc_meas:
+            sign_measurement(
+                measurement_id="m-f01-strict-hex",
+                task_id=task.task_id,
+                manifest=manifest,
+                metrics={"score": 0.9},
+                outcome=EvaluationOutcome.PASS,
+                measured_at=1_760_000_100,
+                expires_at=1_760_000_900,
+                receipt_hash=HEX_2,
+                evaluator_private_key_hex=bad_priv,
+            )
+        assert exc_meas.value.reason == "invalid_evaluator_private_key"
+
+    # 4. sign_evaluation_receipt rejeita whitespace e hex maiúsculo
+    for bad_priv in bad_priv_keys:
+        with pytest.raises(EvaluationReceiptError) as exc_rcpt:
+            sign_evaluation_receipt(
+                receipt_id="eval-rcpt-f01-strict-hex",
+                checkpoint_digest=HEX_A,
+                parent_digest=HEX_B,
+                delta_norm_e6=250_000,
+                budget_ratio_e6=50_000,
+                forgetting_estimate_e6=10_000,
+                step_metrics=StepMetricsSummary(
+                    weight_norm_e6=1_000_000,
+                    loss_before_e6=500_000,
+                    loss_after_e6=420_000,
+                    loss_delta_e6=-80_000,
+                    entropy_e6=900_000,
+                ),
+                metacognitive_profile={"metacognitive_accuracy": "pass"},
+                constraint_outcomes={"heldout_non_regression": "pass"},
+                guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+                    previous_required_invariants=("INV-ARKHE-15",),
+                    proposed_required_invariants=("INV-ARKHE-15",),
+                    previous_min_quorum=2,
+                    proposed_min_quorum=2,
+                    weakens_rejecting_guardrail=False,
+                ),
+                constitutional_envelope=ConstitutionalEnvelopeSummary(
+                    max_weight_delta_bps=5000,
+                    observed_weight_delta_bps=500,
+                    allowed_capability_scope=("model.update",),
+                    requested_capability_scope=("model.update",),
+                    within_constitutional_bounds=True,
+                ),
+                benchmark_suite_digest=HEX_E,
+                evaluator_key_id="eval-kms-primary",
+                private_key_hex=bad_priv,
+                issued_at=1_760_000_100,
+            )
+        assert exc_rcpt.value.reason == "invalid_private_key"

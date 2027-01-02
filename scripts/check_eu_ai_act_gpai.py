@@ -1828,6 +1828,18 @@ def validate_versioned_data_cards(
                     )
                 )
 
+        if "hash" in raw_item and not is_non_degenerate_sha256_hex(raw_item.get("hash")):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_VERSIONED_DATA_CARD,
+                    field=f"{prefix}.hash",
+                    message=(
+                        "hash de VersionedDataCard deve ser SHA-256 hexadecimal minúsculo "
+                        "de 64 caracteres não degenerado."
+                    ),
+                )
+            )
+
         if "pii_redaction_applied" not in raw_item:
             violations.append(
                 ComplianceViolation(
