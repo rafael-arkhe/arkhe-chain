@@ -23,12 +23,14 @@ import datetime
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -59,10 +61,10 @@ EXCLUDED_INTEGRATION_SOURCE_EXTS = {
     ".yaml",
     ".json",
 }
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+GIT_REV_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
+ISO_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
+SEMVER_TAG_RE = re.compile(r"\Av[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\Z", re.ASCII)
 SOLIDITY_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
@@ -122,7 +124,7 @@ def load_registry(registry_path: Path) -> dict:
     registry_meta = data.get("registry", {})
     if isinstance(registry_meta, dict) and "min_guard_workflow_rev" in registry_meta:
         min_guard_rev = registry_meta.get("min_guard_workflow_rev")
-        if not isinstance(min_guard_rev, str) or not GIT_REV_RE.match(min_guard_rev.strip()):
+        if not isinstance(min_guard_rev, str) or not GIT_REV_RE.fullmatch(min_guard_rev.strip()):
             raise ValueError(
                 "[registry].min_guard_workflow_rev inválido "
                 f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
@@ -137,7 +139,7 @@ def load_registry(registry_path: Path) -> dict:
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"Crate reservado {crate_name!r} sem campo obrigatório {field!r}")
-        if not GIT_REV_RE.match(entry["min_rev"].strip()):
+        if not GIT_REV_RE.fullmatch(entry["min_rev"].strip()):
             raise ValueError(
                 f"Crate reservado {crate_name!r} com min_rev inválido "
                 f"(esperado SHA Git de 40 hex): {entry['min_rev']!r}"
@@ -181,7 +183,7 @@ def load_registry(registry_path: Path) -> dict:
             )
         if "sunset_date" in entry:
             sunset_date = entry.get("sunset_date")
-            if not isinstance(sunset_date, str) or not ISO_DATE_RE.match(sunset_date.strip()):
+            if not isinstance(sunset_date, str) or not ISO_DATE_RE.fullmatch(sunset_date.strip()):
                 raise ValueError(
                     f"Entrada [deprecated_duplicates.{crate_name}] possui 'sunset_date' inválido "
                     f"(esperado YYYY-MM-DD): {sunset_date!r}"
@@ -235,11 +237,11 @@ def load_registry(registry_path: Path) -> dict:
         val = solidity_tc.get(field)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"Campo obrigatório [toolchain.solidity].{field} ausente ou vazio")
-    if not SEMVER_TAG_RE.match(solidity_tc["foundry_version"]):
+    if not SEMVER_TAG_RE.fullmatch(solidity_tc["foundry_version"]):
         raise ValueError(
             f"[toolchain.solidity].foundry_version inválido: {solidity_tc['foundry_version']!r}"
         )
-    if not SHA256_RE.match(solidity_tc["foundry_sha256"]):
+    if not SHA256_RE.fullmatch(solidity_tc["foundry_sha256"]):
         raise ValueError(
             f"[toolchain.solidity].foundry_sha256 inválido (esperado 64 hex minúsculos): "
             f"{solidity_tc['foundry_sha256']!r}"
@@ -1433,13 +1435,13 @@ def validate_constitutional_manifest(
         )
     for sha_field in sha_fields:
         val = cm.get(sha_field, "")
-        if isinstance(val, str) and not SHA256_RE.match(val):
+        if isinstance(val, str) and not SHA256_RE.fullmatch(val):
             errors.append(
                 f"[constitutional_manifest].{sha_field} inválido (esperado 64 hex minúsculos): {val!r}"
             )
 
     min_core_rev = cm.get("min_arkhe_core_rev", "")
-    if isinstance(min_core_rev, str) and not GIT_REV_RE.match(min_core_rev):
+    if isinstance(min_core_rev, str) and not GIT_REV_RE.fullmatch(min_core_rev):
         errors.append(
             f"[constitutional_manifest].min_arkhe_core_rev inválido (esperado SHA Git de 40 hex): {min_core_rev!r}"
         )
@@ -1573,9 +1575,9 @@ def validate_constitutional_manifest(
     def _default_is_ancestor(ancestor_rev: str, descendant_rev: str) -> bool:
         if canonical_repo_root is None:
             return False
-        if not isinstance(ancestor_rev, str) or not GIT_REV_RE.match(ancestor_rev):
+        if not isinstance(ancestor_rev, str) or not GIT_REV_RE.fullmatch(ancestor_rev):
             return False
-        if not isinstance(descendant_rev, str) or not GIT_REV_RE.match(descendant_rev):
+        if not isinstance(descendant_rev, str) or not GIT_REV_RE.fullmatch(descendant_rev):
             return False
         proc = subprocess.run(
             [
@@ -1617,7 +1619,7 @@ def validate_constitutional_manifest(
             if "arkhe-chain" not in str(git_url):
                 continue
             rev = core_dep.get("rev")
-            if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+            if not isinstance(rev, str) or not GIT_REV_RE.fullmatch(rev):
                 errors.append(
                     f"{rel_path}: dependência arkhe-core deve fixar 'rev' Git completo de 40 hex (obtido: {rev!r})"
                 )
@@ -1853,7 +1855,7 @@ def validate_git_dependency_ancestry(
                     continue
                 target_repo = match.group(1)
                 rev = dep_spec.get("rev")
-                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                if not isinstance(rev, str) or not GIT_REV_RE.fullmatch(rev):
                     errors.append(
                         f"{rel_path}: dependência git {dep_name!r} ({target_repo}) deve fixar "
                         f"'rev' completo de 40 hex (obtido: {rev!r})"
@@ -1957,7 +1959,7 @@ def validate_reserved_crate_min_rev_pins(
                     continue
 
                 rev = dep_spec.get("rev")
-                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                if not isinstance(rev, str) or not GIT_REV_RE.fullmatch(rev):
                     errors.append(
                         f"{rel_path} [{section_name}]: dependência reservada {canonical_crate!r} "
                         f"({owner_repo}) deve fixar 'rev' completo de 40 hex >= min_rev={min_rev} "
@@ -2089,7 +2091,7 @@ def validate_reserved_crates_on_disk_and_main(
             )
 
         min_rev = spec["min_rev"].strip()
-        if not GIT_REV_RE.match(min_rev):
+        if not GIT_REV_RE.fullmatch(min_rev):
             errors.append(
                 f"Revisão min_rev inválida para crate reservado {crate_name!r} em {repo_name}: {min_rev!r}"
             )
@@ -2402,7 +2404,7 @@ def validate_cargo_git_pin_ancestry(
                 git_dir = clone_target
 
             for rel_path, section_name, dep_name, git_url, rev in repo_pins:
-                if not GIT_REV_RE.match(rev):
+                if not GIT_REV_RE.fullmatch(rev):
                     errors.append(
                         f"{rel_path} [{section_name}]: pino Git {dep_name!r} em {git_url!r} "
                         f"deve usar SHA de 40 caracteres hex (obtido: {rev!r})"
@@ -2906,7 +2908,7 @@ def validate_satellite_guard_workflow(
         return errors
 
     min_guard_rev = raw_min_rev.strip()
-    if not GIT_REV_RE.match(min_guard_rev):
+    if not GIT_REV_RE.fullmatch(min_guard_rev):
         return [
             "[registry].min_guard_workflow_rev inválido "
             f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
@@ -2980,7 +2982,7 @@ def validate_satellite_guard_workflow(
 
     valid_uses_shas: list[str] = []
     for ref_val in canonical_uses_refs:
-        if not GIT_REV_RE.match(ref_val):
+        if not GIT_REV_RE.fullmatch(ref_val):
             errors.append(
                 f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} fixa referência inválida "
                 f"{ref_val!r} em {CANONICAL_REUSABLE_GUARD_WORKFLOW} "
@@ -3001,7 +3003,7 @@ def validate_satellite_guard_workflow(
         )
     else:
         for reg_ref in registry_refs:
-            if not GIT_REV_RE.match(reg_ref):
+            if not GIT_REV_RE.fullmatch(reg_ref):
                 errors.append(
                     f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
                     f"registry_ref inválido {reg_ref!r} (esperado SHA Git de 40 hex minúsculos)"
@@ -3019,7 +3021,7 @@ def validate_satellite_guard_workflow(
                     f"[registry].min_guard_workflow_rev={min_guard_rev}"
                 )
 
-    valid_registry_refs = [ref for ref in registry_refs if GIT_REV_RE.match(ref)]
+    valid_registry_refs = [ref for ref in registry_refs if GIT_REV_RE.fullmatch(ref)]
     if (
         valid_registry_refs
         and canonical_repo_root is not None
@@ -3037,7 +3039,7 @@ def validate_satellite_guard_workflow(
         ):
             if _normalize_git_repo_key(git_url) != canonical_repo_key:
                 continue
-            if not GIT_REV_RE.match(rev):
+            if not GIT_REV_RE.fullmatch(rev):
                 continue
             paths_set, deps_set = cargo_revs_info.setdefault(rev, (set(), set()))
             paths_set.add(rel_path)
@@ -3272,7 +3274,7 @@ def validate_canonical_paths_and_main_reachability(
 
     checked_cache: dict[str, bool] = {}
     for label, rev in revs_to_check:
-        if not GIT_REV_RE.match(rev):
+        if not GIT_REV_RE.fullmatch(rev):
             errors.append(
                 f"Revisão mínima inválida em [{label}] para {repo_name} "
                 f"(esperado SHA Git de 40 hex): {rev!r}"
@@ -4712,8 +4714,8 @@ PREREG_PROTECTED_PROTOCOL_PATTERNS: tuple[str, ...] = (
 )
 PREREG_FORBIDDEN_SIGNATURE_SCHEMES: frozenset[str] = frozenset({"", "none", "unsigned"})
 PREREG_ALLOWED_MANIFEST_STATUSES: frozenset[str] = frozenset({"locked", "superseded", "revoked"})
-PREREG_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
-PREREG_HEX_RE = re.compile(r"^[0-9a-f]+$")
+PREREG_ISO_UTC_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\Z", re.ASCII)
+PREREG_HEX_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
 
 # Códigos determinísticos de violação do gate de integridade de pré-registro
 PREREG_MANIFEST_INVALID_JSON = "PREREG_MANIFEST_INVALID_JSON"
@@ -4836,7 +4838,40 @@ def _normalize_prereg_rel_path(raw_path: Any) -> str | None:
 
 
 def _is_valid_nonzero_sha256(value: Any) -> bool:
-    return isinstance(value, str) and bool(SHA256_RE.match(value)) and value != "0" * 64
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value)) and value != "0" * 64
+
+
+def _loads_strict_prereg_json(raw_text: str) -> Any:
+    """Analisa JSON em modo estrito F0.1 (sem chaves duplicadas, colisões NFC ou não-finitos)."""
+
+    def _reject_duplicate_or_nfc_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
+        for key, value in pairs:
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"Chave JSON duplicada proibida: {key!r}")
+            if nfc_key in seen_nfc:
+                raise ValueError(f"Colisão Unicode NFC em chaves JSON proibida: {key!r}")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    def _reject_nonfinite_constant(token: str) -> Any:
+        raise ValueError(f"Constante JSON não-finita proibida: {token!r}")
+
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Número JSON não-finito proibido: {token!r}")
+        return value
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_or_nfc_keys,
+        parse_constant=_reject_nonfinite_constant,
+        parse_float=_parse_finite_float,
+    )
 
 
 def _verify_prereg_ed25519_signature(
@@ -4845,6 +4880,17 @@ def _verify_prereg_ed25519_signature(
     manifest_sha256: str,
 ) -> bool | None:
     """Verifica criptograficamente assinatura Ed25519 quando `cryptography` está disponível."""
+    if (
+        not isinstance(pubkey_hex, str)
+        or not isinstance(signature_hex, str)
+        or not isinstance(manifest_sha256, str)
+        or len(pubkey_hex) != 64
+        or len(signature_hex) != 128
+        or not PREREG_HEX_RE.fullmatch(pubkey_hex)
+        or not PREREG_HEX_RE.fullmatch(signature_hex)
+        or not SHA256_RE.fullmatch(manifest_sha256)
+    ):
+        return False
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -4867,8 +4913,8 @@ def parse_prereg_protocol_manifest(
     """Analisa e valida o schema/digest/assinatura de um manifesto pré-registrado."""
     violations: list[PreregIntegrityViolation] = []
     try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        data = _loads_strict_prereg_json(raw_text)
+    except (json.JSONDecodeError, ValueError) as exc:
         violations.append(
             PreregIntegrityViolation(
                 code=PREREG_MANIFEST_INVALID_JSON,
@@ -4984,7 +5030,7 @@ def parse_prereg_protocol_manifest(
 
     signed_commit_sha = data.get("signed_commit_sha")
     if signed_commit_sha is not None and (
-        not isinstance(signed_commit_sha, str) or not GIT_REV_RE.match(signed_commit_sha)
+        not isinstance(signed_commit_sha, str) or not GIT_REV_RE.fullmatch(signed_commit_sha)
     ):
         violations.append(
             PreregIntegrityViolation(
@@ -5061,7 +5107,7 @@ def parse_prereg_protocol_manifest(
         if (
             not isinstance(pubkey_hex, str)
             or not pubkey_hex
-            or not PREREG_HEX_RE.match(pubkey_hex)
+            or not PREREG_HEX_RE.fullmatch(pubkey_hex)
             or set(pubkey_hex) == {"0"}
         ):
             sig_ok = False
@@ -5075,7 +5121,7 @@ def parse_prereg_protocol_manifest(
         if (
             not isinstance(sig_hex, str)
             or len(sig_hex) < 64
-            or not PREREG_HEX_RE.match(sig_hex)
+            or not PREREG_HEX_RE.fullmatch(sig_hex)
             or set(sig_hex) == {"0"}
         ):
             sig_ok = False
@@ -5086,7 +5132,7 @@ def parse_prereg_protocol_manifest(
                     detail="Campo 'signature.signature_hex' ausente, curto demais, inválido ou zerado.",
                 )
             )
-        if not isinstance(signed_at_utc, str) or not PREREG_ISO_UTC_RE.match(signed_at_utc):
+        if not isinstance(signed_at_utc, str) or not PREREG_ISO_UTC_RE.fullmatch(signed_at_utc):
             sig_ok = False
             violations.append(
                 PreregIntegrityViolation(

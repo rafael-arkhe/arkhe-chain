@@ -376,7 +376,7 @@ export default function Assistant() {
                       padding: '6px 10px',
                       borderRadius: 6,
                       border: isSelected
-                        ? '2px solid var(--accent)'
+                        ? '2px solid var(--accent, var(--arkhe-primary))'
                         : '1px solid var(--arkhe-border-strong, #64748b)',
                     }}
                   >

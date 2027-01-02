@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import ast
 import configparser
+import hashlib
 import subprocess
 import sys
 import tomllib
@@ -105,6 +106,9 @@ _UNSAFE_DESERIALIZATION_FAST_TOKENS: tuple[str, ...] = (
 RULE_REGEX_DOLLAR_MATCH = "regex-dollar-match"
 REGEX_DOLLAR_GUARD_DIR_NAMES: frozenset[str] = frozenset({"ledger_v0616", "aaca_ledger"})
 REGEX_DOLLAR_GUARD_RECOVERY_PREFIX = "orch_m1_m4_recovery_"
+SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+SOFTSPACE2_RESEAL_COMMAND = "python3 scripts/source_manifest.py --scope softspace2 --write"
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 CANONICAL_LANGUAGE_INVENTORY: dict[str, tuple[str, frozenset[str]]] = {
     "LANG-001": ("Rust", frozenset({".rs"})),
@@ -775,6 +779,121 @@ def find_unsafe_regex_dollar_match(
     return violations
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_softspace2_manifest_integrity(repo_root: Path) -> list[tuple[str, str]]:
+    """Validate SHA-256 digests recorded in ``docs/contracts/SOFTSPACE2-MANIFEST.sha256``.
+
+    Returns an empty list when the manifest file is not present in ``repo_root``.
+    """
+    root_resolved = repo_root.resolve()
+    manifest_path = (root_resolved / SOFTSPACE2_MANIFEST_REL_PATH).resolve()
+    if not manifest_path.is_file():
+        return []
+    if not manifest_path.is_relative_to(root_resolved):
+        return [
+            (
+                SOFTSPACE2_MANIFEST_REL_PATH,
+                "FAIL_CLOSED: caminho do manifesto Softspace2 escapa da raiz do repositório",
+            )
+        ]
+
+    try:
+        lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return [
+            (
+                SOFTSPACE2_MANIFEST_REL_PATH,
+                f"FAIL_CLOSED: erro ao ler manifesto Softspace2 ({exc})",
+            )
+        ]
+
+    violations: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    entries = 0
+    for lineno, raw_line in enumerate(lines, start=1):
+        if not raw_line.strip():
+            continue
+        if "  " not in raw_line:
+            violations.append(
+                (
+                    SOFTSPACE2_MANIFEST_REL_PATH,
+                    f"FAIL_CLOSED: linha malformada no manifesto Softspace2 (linha {lineno})",
+                )
+            )
+            continue
+        expected_sha256, rel_path = raw_line.split("  ", 1)
+        if len(expected_sha256) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in expected_sha256):
+            violations.append(
+                (
+                    SOFTSPACE2_MANIFEST_REL_PATH,
+                    f"FAIL_CLOSED: digest SHA-256 inválido no manifesto Softspace2 (linha {lineno})",
+                )
+            )
+            continue
+        if rel_path in seen:
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: entrada duplicada em {SOFTSPACE2_MANIFEST_REL_PATH}",
+                )
+            )
+            continue
+        seen.add(rel_path)
+        entries += 1
+
+        target = (root_resolved / rel_path).resolve()
+        if not target.is_relative_to(root_resolved):
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: caminho selado escapa da raiz do repositório ({rel_path})",
+                )
+            )
+            continue
+        if not target.is_file():
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: arquivo selado ausente em disco ({rel_path})",
+                )
+            )
+            continue
+        try:
+            actual_sha256 = _sha256_file(target)
+        except OSError as exc:
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: erro ao calcular SHA-256 de {rel_path} ({exc})",
+                )
+            )
+            continue
+        if actual_sha256 != expected_sha256:
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: drift SHA-256 em {rel_path} "
+                    f"(esperado {expected_sha256[:12]}..., atual {actual_sha256[:12]}...)",
+                )
+            )
+
+    if entries == 0 and not violations:
+        violations.append(
+            (
+                SOFTSPACE2_MANIFEST_REL_PATH,
+                f"FAIL_CLOSED: {SOFTSPACE2_MANIFEST_REL_PATH} não contém entradas válidas",
+            )
+        )
+    return violations
+
+
 def check_repo(
     root: Path,
     allowlist_file: Path | None = None,
@@ -858,6 +977,7 @@ def main(argv: list[str] | None = None) -> int:
         total_allowlisted,
     ) = check_repo(root, allowlist_path)
     unsafe_regex_dollar_matches = find_unsafe_regex_dollar_match(root, list_tracked_files(root))
+    softspace2_manifest_drift = check_softspace2_manifest_integrity(root)
 
     if (
         not zero_offending
@@ -869,6 +989,7 @@ def main(argv: list[str] | None = None) -> int:
         and not missing_go_sums
         and not polyglot_inventory_drift
         and not unsafe_regex_dollar_matches
+        and not softspace2_manifest_drift
     ):
         print(
             f"ok: repo hygiene guard passed ({total_files} tracked file(s) scanned; "
@@ -978,6 +1099,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {rel}:{lineno}: {rule}")
         if len(unsafe_regex_dollar_matches) > 20:
             print(f"  ... and {len(unsafe_regex_dollar_matches) - 20} more.")
+
+    if softspace2_manifest_drift:
+        print(
+            f"repo hygiene FAILED: found {len(softspace2_manifest_drift)} "
+            f"Softspace2 manifest integrity violation(s) in {SOFTSPACE2_MANIFEST_REL_PATH} "
+            f"(execute `{SOFTSPACE2_RESEAL_COMMAND}` para resselar):"
+        )
+        for rel, reason in softspace2_manifest_drift[:20]:
+            print(
+                f"::error file={rel}::{reason} (ressele executando `{SOFTSPACE2_RESEAL_COMMAND}`)"
+            )
+            print(f"  - {rel}: {reason}")
+        if len(softspace2_manifest_drift) > 20:
+            print(f"  ... and {len(softspace2_manifest_drift) - 20} more.")
 
     return 1
 

@@ -2,9 +2,11 @@
  * Contratos tipados fail-closed da Top Bar Epistêmica (`EpistemicTopBar`) e da
  * Paleta de Comandos global (`CommandPalette`, `Cmd/Ctrl+K`) no Arkhe-Intra.
  *
- * Etapa incremental: a sonda Rust local (`127.0.0.1:7778`) e
- * `tauri-plugin-notification` ficam adiados para etapa posterior; por padrão
- * o estado do runtime local permanece em `UNPROBED_OFFLINE` (fail-closed).
+ * Espelho canônico da máquina de estados dos 5 Perfis Operacionais
+ * (`LOCAL_ONLINE`, `LOCAL_OFFLINE`, `DISTRIBUTED_CONNECTED`, `DEGRADED`, `RECOVERY`)
+ * definida em `arkhe/arkhe-ui/src/app/agi-shell-contract.ts`.
+ * No runtime web puro (sem daemon desktop Tauri `probe_bitllm_local`), a saúde
+ * local do BitLLM (`127.0.0.1:7778`) assume `OFFLINE` em modo fail-closed.
  */
 
 import type { UsfAgiModalId, UsfAgiViewId } from './usf-agi-contract';
@@ -12,9 +14,70 @@ import type { UsfViewId } from './usf-studio';
 
 export type EpistemicTopBarTauStatus = 'VERIFIED' | 'HOLD' | 'EXPIRED' | 'INVALID' | 'MISSING';
 
-export type EpistemicFreezeGateStatus = 'NOT_AUTHORIZED' | 'AUTHORIZED';
+export type EpistemicFreezeGateStatus = 'NOT_AUTHORIZED' | 'AUTHORIZED' | 'FROZEN';
 
-export type BitLlmRuntimeStatus = 'UNPROBED_OFFLINE' | 'REACHABLE_LOCAL' | 'DEGRADED';
+export const AGI_OPERATIONAL_PROFILES = Object.freeze([
+  'LOCAL_ONLINE',
+  'LOCAL_OFFLINE',
+  'DISTRIBUTED_CONNECTED',
+  'DEGRADED',
+  'RECOVERY',
+] as const);
+
+export type AgiOperationalProfile = (typeof AGI_OPERATIONAL_PROFILES)[number];
+
+export const BITLLM_HEALTH_STATUSES = Object.freeze(['ONLINE', 'OFFLINE', 'DEGRADED'] as const);
+
+export type BitllmHealthStatus = (typeof BITLLM_HEALTH_STATUSES)[number];
+
+export type BitLlmRuntimeStatus = BitllmHealthStatus;
+
+export interface DeriveOperationalProfileInput {
+  readonly bitllmHealth: BitllmHealthStatus;
+  readonly p2pConnected: boolean;
+  readonly tau: EpistemicTopBarTauStatus;
+  readonly freezeGate: EpistemicFreezeGateStatus | 'ARMED_READ_ONLY';
+  readonly recoveryMode: boolean;
+}
+
+/**
+ * Máquina de estados pura e determinística dos 5 Perfis Operacionais:
+ * - `RECOVERY`: quarentena/contenção ativa (precedência máxima, bloqueia mutações);
+ * - `DEGRADED`: `tau !== 'VERIFIED'`, `freezeGate === 'FROZEN'`, `bitllmHealth === 'DEGRADED'`
+ *   ou valor desconhecido (fail-closed);
+ * - `DISTRIBUTED_CONNECTED`: `tau === 'VERIFIED'` e malha P2P conectada;
+ * - `LOCAL_ONLINE`: `tau === 'VERIFIED'`, sem P2P e BitLLM local `ONLINE`;
+ * - `LOCAL_OFFLINE`: `tau === 'VERIFIED'`, sem P2P e BitLLM local `OFFLINE` (air-gapped).
+ */
+export function deriveOperationalProfile(
+  input: DeriveOperationalProfileInput,
+): AgiOperationalProfile {
+  if (input.recoveryMode) {
+    return 'RECOVERY';
+  }
+  if (
+    input.tau !== 'VERIFIED' ||
+    input.freezeGate === 'FROZEN' ||
+    input.bitllmHealth === 'DEGRADED'
+  ) {
+    return 'DEGRADED';
+  }
+  if (input.bitllmHealth !== 'ONLINE' && input.bitllmHealth !== 'OFFLINE') {
+    return 'DEGRADED';
+  }
+  if (input.p2pConnected) {
+    return 'DISTRIBUTED_CONNECTED';
+  }
+  return input.bitllmHealth === 'ONLINE' ? 'LOCAL_ONLINE' : 'LOCAL_OFFLINE';
+}
+
+export function isOperationalProfileMutatingBlocked(profile: AgiOperationalProfile): boolean {
+  return profile === 'DEGRADED' || profile === 'RECOVERY';
+}
+
+export function formatOperationalProfileBadge(profile: AgiOperationalProfile): string {
+  return `Perfil: ${profile}`;
+}
 
 export type EpistemicLayer =
   | 'L0'
@@ -35,7 +98,7 @@ export type CommandPaletteActionCategory =
   | 'epistemic'
   | 'governance';
 
-export const DEFAULT_BITLLM_RUNTIME_STATUS: BitLlmRuntimeStatus = 'UNPROBED_OFFLINE';
+export const DEFAULT_BITLLM_RUNTIME_STATUS: BitLlmRuntimeStatus = 'OFFLINE';
 export const DEFAULT_FREEZE_GATE_STATUS: EpistemicFreezeGateStatus = 'NOT_AUTHORIZED';
 export const DEFAULT_AUTHORITY_NOTICE = 'Sem autoridade de segurança';
 export const DEFAULT_WORKSPACE_ID = 'ws-local-default' as const;
@@ -72,6 +135,9 @@ export interface EpistemicTopBarState {
   readonly tau: EpistemicTopBarTauStatus;
   readonly freezeGate: EpistemicFreezeGateStatus;
   readonly bitLlmStatus: BitLlmRuntimeStatus;
+  readonly p2pConnected: boolean;
+  readonly recoveryMode: boolean;
+  readonly operationalProfile: AgiOperationalProfile;
   readonly authorityNotice: string;
   readonly activeSurface: string;
   readonly workspaceId: string;
@@ -100,24 +166,41 @@ export interface CommandPaletteAction {
 /**
  * Cria o estado epistêmico da Top Bar com disciplina fail-closed:
  * qualquer ausência de `tau === 'VERIFIED'`, `freezeGate === 'AUTHORIZED'`
- * ou `bitLlmStatus === 'REACHABLE_LOCAL'` mantém `mutatingActionsLocked = true`.
+ * ou `bitLlmStatus === 'ONLINE'`, bem como `recoveryMode === true` ou perfil
+ * `DEGRADED`/`RECOVERY`, mantém `mutatingActionsLocked = true`.
  */
 export function createFailClosedEpistemicTopBarState(
-  overrides: Partial<Omit<EpistemicTopBarState, 'mutatingActionsLocked'>> = {},
+  overrides: Partial<Omit<EpistemicTopBarState, 'mutatingActionsLocked' | 'operationalProfile'>> = {},
 ): EpistemicTopBarState {
   const tau = overrides.tau ?? 'HOLD';
   const freezeGate = overrides.freezeGate ?? DEFAULT_FREEZE_GATE_STATUS;
   const bitLlmStatus = overrides.bitLlmStatus ?? DEFAULT_BITLLM_RUNTIME_STATUS;
+  const p2pConnected = overrides.p2pConnected ?? false;
+  const recoveryMode = overrides.recoveryMode ?? false;
+  const operationalProfile = deriveOperationalProfile({
+    bitllmHealth: bitLlmStatus,
+    p2pConnected,
+    tau,
+    freezeGate,
+    recoveryMode,
+  });
   const authorityNotice = overrides.authorityNotice?.trim() || DEFAULT_AUTHORITY_NOTICE;
   const activeSurface = overrides.activeSurface?.trim() || 'Arkhe-Intra';
   const workspaceId = overrides.workspaceId?.trim() || DEFAULT_WORKSPACE_ID;
   const mutatingActionsLocked =
-    tau !== 'VERIFIED' || freezeGate !== 'AUTHORIZED' || bitLlmStatus !== 'REACHABLE_LOCAL';
+    tau !== 'VERIFIED' ||
+    freezeGate !== 'AUTHORIZED' ||
+    bitLlmStatus !== 'ONLINE' ||
+    recoveryMode ||
+    isOperationalProfileMutatingBlocked(operationalProfile);
 
   return Object.freeze({
     tau,
     freezeGate,
     bitLlmStatus,
+    p2pConnected,
+    recoveryMode,
+    operationalProfile,
     authorityNotice,
     activeSurface,
     workspaceId,
@@ -133,7 +216,12 @@ export function canExecuteCommandPaletteAction(
   state: EpistemicTopBarState,
 ): boolean {
   if (action.disabled) return false;
-  if (action.requiresVerifiedTau && state.mutatingActionsLocked) return false;
+  if (
+    action.requiresVerifiedTau &&
+    (state.mutatingActionsLocked || isOperationalProfileMutatingBlocked(state.operationalProfile))
+  ) {
+    return false;
+  }
   return true;
 }
 
