@@ -3856,9 +3856,20 @@ def test_execute_state_candidate_act_enforces_state_transition_agency_threshold(
 
 
 def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
-    """Fail-closed: validadores hex de inference_envelope rejeitam whitespace aceito por bytes.fromhex."""
+    """Fail-closed: validadores hex e validate_inference_envelope rejeitam bypass por whitespace."""
+    from copy import copy
+
+    from arkhe_runtime.action_gate_client import (
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+        validate_inference_envelope,
+    )
     from arkhe_runtime.inference_envelope import (
+        REASON_APPROVED_HEX,
+        REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+        REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
         AgencyTier,
+        BitLlmInferenceOutput,
         _abi_address,
         _abi_bytes32,
         is_valid_hardware_quote,
@@ -3868,6 +3879,9 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
 
     assert normalize_bytes32_strict("0x" + "ab" * 32) == "0x" + "ab" * 32
     assert normalize_evm_address_strict("0x" + "cd" * 20) == "0x" + "cd" * 20
+    # Compatibilidade retroativa: normalize_*_strict mantém .strip() para entradas com bordas.
+    assert normalize_bytes32_strict("0x" + "ab" * 32 + "\n") == "0x" + "ab" * 32
+    assert normalize_evm_address_strict(" 0x" + "cd" * 20 + "\t") == "0x" + "cd" * 20
     assert (
         is_valid_hardware_quote(
             "0x" + "ef" * 32,
@@ -3881,6 +3895,8 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
         "0x" + "a" * 30 + "  " + "b" * 32,
         "0x" + "a" * 31 + "\t\n" + "b" * 31,
         "a" * 30 + "  " + "b" * 32,
+        "0x" + "ab" * 32 + "\n",
+        "  0x" + "ab" * 32 + "\t",
     ):
         assert normalize_bytes32_strict(bad_b32) is None, f"bytes32 inválido aceito: {bad_b32!r}"
 
@@ -3888,6 +3904,8 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
         "0x" + "a" * 18 + "  " + "b" * 20,
         "0x" + "0" * 18 + "  " + "0" * 20,
         "0x" + "a" * 19 + "\t\n" + "b" * 19,
+        "0x" + "cd" * 20 + "\n",
+        "\r\n0x" + "cd" * 20,
     ):
         assert normalize_evm_address_strict(bad_addr) is None, f"addr inválido aceito: {bad_addr!r}"
 
@@ -3909,6 +3927,156 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
 
     with pytest.raises(ValueError):
         _abi_address("0x" + "bb " * 20)
+
+    # Consumidor validate_inference_envelope: rejeita fail-closed whitespace nas bordas
+    # ('\n', '\t', espaços, '\r\n') em todos os campos bytes32 e endereços EVM.
+    model_id = keccak256_hex(b"model:whitespace-guard")
+    weights_sha256 = keccak256_hex(b"weights:whitespace-guard")
+    seed = keccak256_hex(b"seed:whitespace-guard")
+    proposal_hash = keccak256_hex(b"proposal:whitespace-guard")
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha256})
+
+    class _StubBackend:
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del model_id, seed, timeout_secs
+            return BitLlmInferenceOutput(
+                response_bytes=b"ws-guard-ok:" + prompt[:8],
+                prompt_tokens=16,
+                completion_tokens=8,
+                weights_sha256=weights_sha256,
+                quantization_profile=quantization_profile,
+                workload_id="workload:ws-guard",
+                hardware_quote="TDX:attestation-quote-0123456789abcdef",
+            )
+
+    gateway = BitLlmGatewayAdapter(
+        backend=_StubBackend(),
+        client_private_key="0x" + ("11" * 32),
+        server_private_key="0x" + ("22" * 32),
+    )
+    valid_env = gateway.infer_and_sign(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        prompt=b"whitespace guard prompt",
+        seed=seed,
+    )
+    baseline = validate_inference_envelope(
+        valid_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+    )
+    assert baseline.valid is True
+    assert baseline.reason_code == REASON_APPROVED_HEX
+
+    edge_wrappers = (
+        lambda s: f"{s}\n",
+        lambda s: f"\n{s}",
+        lambda s: f"\t{s}",
+        lambda s: f"{s}\t",
+        lambda s: f" {s} ",
+        lambda s: f"{s}\r\n",
+    )
+
+    # 1. Campos bytes32 e endereço diretamente no InferenceEnvelope
+    envelope_field_expected_reason = (
+        ("proposal_hash", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("model_id", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("seed", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("weights_sha256", REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX),
+        ("receipt_digest", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("envelope_digest", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("envelope_signer", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+    )
+    for field_name, expected_reason in envelope_field_expected_reason:
+        original_val = getattr(valid_env, field_name)
+        for wrap in edge_wrappers:
+            tampered_env = copy(valid_env)
+            object.__setattr__(tampered_env, field_name, wrap(original_val))
+            res = validate_inference_envelope(
+                tampered_env,
+                model_registry=registry,
+                expected_proposal_hash=proposal_hash,
+                expected_model_id=model_id,
+                agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+            )
+            assert res.valid is False, (
+                f"validate_inference_envelope aceitou whitespace em envelope.{field_name}: "
+                f"{getattr(tampered_env, field_name)!r}"
+            )
+            assert res.reason_code == expected_reason
+
+    # 2. Campos bytes32 e endereços no BitLlmInferenceReceiptPayload
+    receipt_field_expected_reason = (
+        ("weights", REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX),
+        ("response_sha256", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("client_signer", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+        ("server_signer", REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX),
+    )
+    for field_name, expected_reason in receipt_field_expected_reason:
+        original_val = getattr(valid_env.receipt, field_name)
+        for wrap in edge_wrappers:
+            tampered_receipt = copy(valid_env.receipt)
+            object.__setattr__(tampered_receipt, field_name, wrap(original_val))
+            tampered_env = copy(valid_env)
+            object.__setattr__(tampered_env, "receipt", tampered_receipt)
+            res = validate_inference_envelope(
+                tampered_env,
+                model_registry=registry,
+                expected_proposal_hash=proposal_hash,
+                expected_model_id=model_id,
+                agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+            )
+            assert res.valid is False, (
+                f"validate_inference_envelope aceitou whitespace em receipt.{field_name}: "
+                f"{getattr(tampered_receipt, field_name)!r}"
+            )
+            assert res.reason_code == expected_reason
+
+    # 3. Parâmetros esperados (expected_proposal_hash, expected_model_id) e retorno do registry
+    for wrap in edge_wrappers:
+        res_prop = validate_inference_envelope(
+            valid_env,
+            model_registry=registry,
+            expected_proposal_hash=wrap(proposal_hash),
+            expected_model_id=model_id,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        assert res_prop.valid is False
+        assert res_prop.reason_code == REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX
+
+        res_mid = validate_inference_envelope(
+            valid_env,
+            model_registry=registry,
+            expected_proposal_hash=proposal_hash,
+            expected_model_id=wrap(model_id),
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        assert res_mid.valid is False
+        assert res_mid.reason_code == REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX
+
+        class _WhitespaceRegistry:
+            def model_weights_hash(self, _mid: str) -> str:
+                return wrap(weights_sha256)
+
+        res_reg = validate_inference_envelope(
+            valid_env,
+            model_registry=_WhitespaceRegistry(),
+            expected_proposal_hash=proposal_hash,
+            expected_model_id=model_id,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        assert res_reg.valid is False
+        assert res_reg.reason_code == REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX
 
 
 @pytest.mark.parametrize(

@@ -35,6 +35,7 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 from reality_compiler.ir_contracts import (
     EpistemicLaunderingError,
     RealityCompilerError,
+    require_strict_non_zero_sha256,
     sha256_jcs_digest,
 )
 
@@ -660,7 +661,11 @@ class MetricComparabilityReceipt:
     def verify_fail_closed(self) -> MetricComparabilityReceipt:
         """Valida consistência estrutural e integridade criptográfica do digest em modo fail-closed."""
         computed = self.compute_receipt_digest()
-        declared = _require_non_zero_sha256(self.receipt_digest, "receipt_digest")
+        declared = require_strict_non_zero_sha256(
+            self.receipt_digest,
+            "receipt_digest",
+            exc_cls=MetricComparabilityError,
+        )
         if declared != computed:
             raise MetricComparabilityError(
                 f"FAIL_CLOSED: adulteração detectada em MetricComparabilityReceipt "
@@ -748,7 +753,6 @@ class RunComparabilityAuditorProtocol(Protocol):
 
 _EnumT = TypeVar("_EnumT", bound=Enum)
 _Violation = tuple[str, type[Exception], str]
-_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 _GRANULARITY_HOLDOUT_KEYS = frozenset(
     {
@@ -991,28 +995,6 @@ def _require_finite_number(
             reason=f"out_of_range_{field_name}",
         )
     return numeric
-
-
-def _require_non_zero_sha256(value: Any, field_name: str) -> str:
-    if not isinstance(value, str):
-        raise MetricComparabilityError(
-            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal.",
-            reason=f"invalid_{field_name}",
-        )
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x"):
-        cleaned = cleaned[2:]
-    if len(cleaned) != 64 or any(ch not in _HEX_CHARS for ch in cleaned):
-        raise MetricComparabilityError(
-            f"Campo '{field_name}' deve conter exatamente 64 dígitos hexadecimais.",
-            reason=f"invalid_{field_name}",
-        )
-    if cleaned == "0" * 64:
-        raise MetricComparabilityError(
-            f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
-            reason=f"zero_{field_name}",
-        )
-    return cleaned
 
 
 def _require_enum(value: Any, enum_cls: type[_EnumT], field_name: str) -> _EnumT:
@@ -1983,8 +1965,16 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
         proto.aggregation_mode, MetricAggregationMode, f"{label}.protocol.aggregation_mode"
     )
     _require_non_empty_str(proto.dataset_split, f"{label}.protocol.dataset_split")
-    _require_non_zero_sha256(proto.dataset_digest_sha256, f"{label}.protocol.dataset_digest_sha256")
-    _require_non_zero_sha256(proto.harness_digest_sha256, f"{label}.protocol.harness_digest_sha256")
+    require_strict_non_zero_sha256(
+        proto.dataset_digest_sha256,
+        f"{label}.protocol.dataset_digest_sha256",
+        exc_cls=MetricComparabilityError,
+    )
+    require_strict_non_zero_sha256(
+        proto.harness_digest_sha256,
+        f"{label}.protocol.harness_digest_sha256",
+        exc_cls=MetricComparabilityError,
+    )
     if proto.decision_threshold is not None:
         _require_finite_number(proto.decision_threshold, f"{label}.protocol.decision_threshold")
     if isinstance(proto.seeds, (str, bytes)) or not isinstance(proto.seeds, Sequence):
@@ -2359,13 +2349,12 @@ def _audit_c4_metric_protocol_parity(
 
     if (
         base_p.dataset_split.strip().lower() != cand_p.dataset_split.strip().lower()
-        or base_p.dataset_digest_sha256.strip().lower()
-        != cand_p.dataset_digest_sha256.strip().lower()
+        or base_p.dataset_digest_sha256 != cand_p.dataset_digest_sha256
     ):
         reasons.append(REASON_C4_DATASET_OR_SPLIT_MISMATCH)
         details.append("Split ou digest SHA-256 do dataset divergente entre baseline e candidata.")
 
-    if base_p.harness_digest_sha256.strip().lower() != cand_p.harness_digest_sha256.strip().lower():
+    if base_p.harness_digest_sha256 != cand_p.harness_digest_sha256:
         reasons.append(REASON_C4_HARNESS_MISMATCH)
         details.append(
             "Digest SHA-256 do harness de avaliação divergente entre baseline e candidata."

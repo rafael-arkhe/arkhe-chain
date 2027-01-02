@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import type {
   ArkheAgiFailClosedModalElement,
+  ArkheAgiOperationalProfile,
   ArkheAgiTopBarElement,
 } from '@arkhe/ui/elements';
 import { AgiPrimitivesPanelComponent } from './agi-primitives-panel.component';
@@ -151,42 +152,61 @@ describe('AgiPrimitivesPanelComponent', () => {
     );
   });
 
-  it('usa node-mode="browser-outbound" por padrão e deriva os perfis operacionais canônicos no <arkhe-agi-top-bar>', () => {
+  it('propaga os 5 perfis operacionais, trava isAuthorityLocked em DEGRADED/RECOVERY e aplica default Browser Node · Somente Saída', () => {
     const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
     fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
     fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
+    fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const topBar = el.querySelector('arkhe-agi-top-bar') as ArkheAgiTopBarElement | null;
-    expect(topBar).toBeTruthy();
-    expect(topBar?.getAttribute('node-mode')).toBe('browser-outbound');
-    expect(topBar?.nodeMode).toBe('browser-outbound');
-    expect(topBar?.operationalProfile).toBe('LOCAL_OFFLINE');
-    expect(topBar?.isAuthorityLocked).toBe(true);
+    const topBar = el.querySelector('arkhe-agi-top-bar') as ArkheAgiTopBarElement;
 
-    // BitLLM ONLINE -> LOCAL_ONLINE
-    fixture.componentRef.setInput('bitllmHealth', 'ONLINE');
+    // Default fail-closed para nodeMode: browser-outbound ("Browser Node · Somente Saída")
+    expect(fixture.componentInstance.nodeMode()).toBe('browser-outbound');
+    expect(topBar.nodeMode).toBe('browser-outbound');
+    expect(
+      topBar.shadowRoot?.querySelector('[data-testid="agi-top-bar-node-mode"]')?.textContent,
+    ).toBe('Browser Node · Somente Saída');
+
+    const unlockedProfiles: readonly ArkheAgiOperationalProfile[] = [
+      'LOCAL_ONLINE',
+      'LOCAL_OFFLINE',
+      'DISTRIBUTED_CONNECTED',
+    ];
+    for (const profile of unlockedProfiles) {
+      fixture.componentRef.setInput('operationalProfile', profile);
+      fixture.detectChanges();
+      expect(topBar.getAttribute('operational-profile')).toBe(profile);
+      expect(topBar.operationalProfile).toBe(profile);
+      expect(topBar.isAuthorityLocked).toBe(false);
+    }
+
+    // DEGRADED e RECOVERY bloqueiam autoridade fail-closed
+    for (const lockedProfile of ['DEGRADED', 'RECOVERY'] as const) {
+      fixture.componentRef.setInput('operationalProfile', lockedProfile);
+      fixture.detectChanges();
+      expect(topBar.getAttribute('operational-profile')).toBe(lockedProfile);
+      expect(topBar.operationalProfile).toBe(lockedProfile);
+      expect(topBar.isAuthorityLocked).toBe(true);
+    }
+
+    // Quando tau != VERIFIED, degrada fail-closed para DEGRADED mesmo pedindo LOCAL_ONLINE
+    const holdTau = deriveEpistemicTauSnapshot({ report: null });
+    fixture.componentRef.setInput('epistemicTau', holdTau);
+    fixture.componentRef.setInput('operationalProfile', 'LOCAL_ONLINE');
     fixture.detectChanges();
-    expect(topBar?.operationalProfile).toBe('LOCAL_ONLINE');
+    expect(topBar.getAttribute('operational-profile')).toBe('DEGRADED');
+    expect(topBar.operationalProfile).toBe('DEGRADED');
+    expect(topBar.isAuthorityLocked).toBe(true);
 
-    // P2P conectado -> DISTRIBUTED_CONNECTED
-    fixture.componentRef.setInput('p2pConnected', true);
-    fixture.detectChanges();
-    expect(topBar?.operationalProfile).toBe('DISTRIBUTED_CONNECTED');
-
-    // Quarentena/recuperação -> RECOVERY (precedência máxima, fail-closed)
-    fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
-    fixture.componentRef.setInput('recoveryMode', true);
-    fixture.detectChanges();
-    expect(topBar?.operationalProfile).toBe('RECOVERY');
-    expect(topBar?.isAuthorityLocked).toBe(true);
-
-    // Modo native-daemon propagado corretamente
-    fixture.componentRef.setInput('recoveryMode', false);
+    // Alternância explícita para native-daemon
     fixture.componentRef.setInput('nodeMode', 'native-daemon');
     fixture.detectChanges();
-    expect(topBar?.nodeMode).toBe('native-daemon');
-    expect(topBar?.isAuthorityLocked).toBe(false);
+    expect(topBar.getAttribute('node-mode')).toBe('native-daemon');
+    expect(topBar.nodeMode).toBe('native-daemon');
+    expect(
+      topBar.shadowRoot?.querySelector('[data-testid="agi-top-bar-node-mode"]')?.textContent,
+    ).toBe('Native Full Node / Daemon');
   });
 });

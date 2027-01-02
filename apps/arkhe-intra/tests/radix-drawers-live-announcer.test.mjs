@@ -289,3 +289,28 @@ test('SlideOverDialog blocks Escape, backdrop click, and close button while busy
     'ApiKeysTab must remove the duplicate ad-hoc !open && !busy guard in favor of SlideOverDialog busy prop',
   );
 });
+
+test('SlideOverDialog captura document.activeElement ao abrir com returnFocusTo como fallback e /assistente remove evidenceTriggerRef', () => {
+  const slideOver = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
+  const assistente = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+
+  assert.match(
+    slideOver,
+    /onOpenAutoFocus=\{/,
+    'SlideOverDialog deve capturar document.activeElement em onOpenAutoFocus ao abrir',
+  );
+  assert.ok(
+    slideOver.includes('document.activeElement'),
+    'SlideOverDialog deve ler document.activeElement como alvo padrão de retorno de foco',
+  );
+  assert.ok(
+    slideOver.includes('returnFocusTo?.current'),
+    'SlideOverDialog deve preservar returnFocusTo como fallback opcional quando o invocador foi desmontado',
+  );
+  assert.equal(
+    assistente.includes('evidenceTriggerRef'),
+    false,
+    'app/assistente/page.tsx não deve reutilizar evidenceTriggerRef em message.citations.map(...)',
+  );
+});
+
