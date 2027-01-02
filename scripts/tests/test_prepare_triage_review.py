@@ -17,8 +17,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import check_triage_candidates  # noqa: E402
 import evaluate_triage  # noqa: E402
 import prepare_triage_review  # noqa: E402
+import summarize_triage_run  # noqa: E402
 
 EXPECTED_RUNNER_SHA256 = "b02edda4cf00a6ec98af2533a966fe78f923f11f4496e9c6960d3be7e88835aa"
 
@@ -79,7 +81,12 @@ class TriageReviewIntegrityTests(unittest.TestCase):
         return _run_python_optimize(code)
 
     def test_no_runtime_assert_statements_in_triage_scripts(self) -> None:
-        for script_name in ("prepare_triage_review.py", "evaluate_triage.py"):
+        for script_name in (
+            "prepare_triage_review.py",
+            "evaluate_triage.py",
+            "summarize_triage_run.py",
+            "check_triage_candidates.py",
+        ):
             script_path = SCRIPTS_DIR / script_name
             tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
             assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
@@ -649,6 +656,197 @@ class EvaluateTriageExplicitChecksTests(unittest.TestCase):
                     results = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
                     self.assertEqual(results["cases"][0]["outcome"], "ERROR")
                     self.assertIn("error", results["cases"][0])
+
+
+class SummarizeTriageRunExplicitChecksTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tmp_root = Path(self.temp.name)
+
+    def _copy_run01(self) -> Path:
+        dest = self.tmp_root / "run-01"
+        shutil.copytree(summarize_triage_run.RUN, dest)
+        return dest
+
+    def _run_summary_optimized(self, run_dir: Path) -> subprocess.CompletedProcess[str]:
+        code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+            "import summarize_triage_run as m; "
+            f"m.verify_triage_run_summary(Path({str(run_dir)!r}))"
+        )
+        return _run_python_optimize(code)
+
+    def test_verify_triage_run_summary_real_run01_under_optimize(self) -> None:
+        proc = self._run_summary_optimized(summarize_triage_run.RUN)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"verify_triage_run_summary(RUN) failed under -O: stderr={proc.stderr!r}",
+        )
+        summary = summarize_triage_run.verify_triage_run_summary(summarize_triage_run.RUN)
+        self.assertIn("independently_recomputed_counts", summary)
+
+    def test_verify_triage_run_summary_rejects_non_bool_prediction_under_optimize(self) -> None:
+        run_dir = self._copy_run01()
+        recorded = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+        first_ok = next(r for r in recorded["cases"] if r["exit_code"] == 0)
+        stdout_path = run_dir / first_ok["id"] / "stdout.txt"
+        payload = json.loads(stdout_path.read_text(encoding="utf-8"))
+        payload["assessment"]["supports_proposal"] = 1
+        stdout_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        proc = self._run_summary_optimized(run_dir)
+        self.assertNotEqual(
+            proc.returncode,
+            0,
+            "verify_triage_run_summary must reject non-bool supports_proposal under python -O",
+        )
+        self.assertIn("ValueError", proc.stderr)
+
+    def test_verify_triage_run_summary_rejects_outcome_mismatch_under_optimize(self) -> None:
+        run_dir = self._copy_run01()
+        results_path = run_dir / "results.json"
+        recorded = json.loads(results_path.read_text(encoding="utf-8"))
+        first_ok = next(r for r in recorded["cases"] if r["exit_code"] == 0)
+        first_ok["outcome"] = "FP" if first_ok["outcome"] != "FP" else "FN"
+        results_path.write_text(json.dumps(recorded, indent=2), encoding="utf-8")
+
+        proc = self._run_summary_optimized(run_dir)
+        self.assertNotEqual(
+            proc.returncode,
+            0,
+            "verify_triage_run_summary must reject outcome mismatch under python -O",
+        )
+        self.assertIn("ValueError", proc.stderr)
+
+    def test_verify_triage_run_summary_rejects_metrics_mismatch_under_optimize(self) -> None:
+        run_dir = self._copy_run01()
+        results_path = run_dir / "results.json"
+        recorded = json.loads(results_path.read_text(encoding="utf-8"))
+        recorded["metrics"]["TP"] += 1
+        results_path.write_text(json.dumps(recorded, indent=2), encoding="utf-8")
+
+        proc = self._run_summary_optimized(run_dir)
+        self.assertNotEqual(
+            proc.returncode,
+            0,
+            "verify_triage_run_summary must reject metrics mismatch under python -O",
+        )
+        self.assertIn("ValueError", proc.stderr)
+
+
+class CheckTriageCandidatesExplicitChecksTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tmp_root = Path(self.temp.name)
+
+    def _build_fake_workspace(
+        self,
+        *,
+        profile_digest: str = "a" * 64,
+        registry_digest: str = "b" * 64,
+        reported_profile_digest: str | None = None,
+        reported_registry_digest: str | None = None,
+        verify_exit_code: int = 1,
+        keys: list | None = None,
+        threshold: int = 2,
+        create_profile_sig: bool = False,
+        create_registry_sig: bool = False,
+    ) -> Path:
+        root = self.tmp_root / f"ws-{len(list(self.tmp_root.iterdir()))}"
+        profile = root / "governance/profiles/triage-report-v1"
+        registry = root / "governance/trust-registry"
+        bin_dir = root / "target/debug"
+        profile.mkdir(parents=True)
+        registry.mkdir(parents=True)
+        bin_dir.mkdir(parents=True)
+
+        (profile / "profile.json").write_text(
+            json.dumps({"id": "triage-report-v1"}), encoding="utf-8"
+        )
+        (profile / "profile.sig.example.json").write_text(
+            json.dumps({"signatures": []}), encoding="utf-8"
+        )
+        (profile / "PROFILE-DIGEST.txt").write_text(profile_digest + "\n", encoding="utf-8")
+        if create_profile_sig:
+            (profile / "profile.sig").write_text("unexpected-approval\n", encoding="utf-8")
+
+        (registry / "public-keys.json").write_text(
+            json.dumps({"keys": [] if keys is None else keys, "threshold": threshold}),
+            encoding="utf-8",
+        )
+        (registry / "REGISTRY-DIGEST.txt").write_text(registry_digest + "\n", encoding="utf-8")
+        if create_registry_sig:
+            (registry / "public-keys.sig").write_text("unexpected-admin-sig\n", encoding="utf-8")
+
+        rep_profile = profile_digest if reported_profile_digest is None else reported_profile_digest
+        rep_registry = (
+            registry_digest if reported_registry_digest is None else reported_registry_digest
+        )
+        binary = bin_dir / ("triage_policy.exe" if os.name == "nt" else "triage_policy")
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'profile-digest':\n"
+            f"    print(json.dumps({{'profile_digest': {rep_profile!r}}}))\n"
+            "elif cmd == 'registry-digest':\n"
+            f"    print(json.dumps({{'registry_digest': {rep_registry!r}}}))\n"
+            "elif cmd == 'verify-files':\n"
+            f"    sys.exit({verify_exit_code})\n"
+            "else:\n"
+            "    sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+        return root
+
+    def _run_candidates_optimized(self, root: Path) -> subprocess.CompletedProcess[str]:
+        code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+            "import check_triage_candidates as m; "
+            f"print(m.verify_triage_candidates(Path({str(root)!r})))"
+        )
+        return _run_python_optimize(code, cwd=root)
+
+    def test_verify_triage_candidates_valid_unprovisioned_passes_under_optimize(self) -> None:
+        root = self._build_fake_workspace()
+        proc = self._run_candidates_optimized(root)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"verify_triage_candidates failed on valid workspace: stderr={proc.stderr!r}",
+        )
+        self.assertIn("PASS candidate identities match", proc.stdout)
+        self.assertIn(
+            "PASS candidate identities match",
+            check_triage_candidates.verify_triage_candidates(root),
+        )
+
+    def test_verify_triage_candidates_rejects_all_failure_modes_under_optimize(self) -> None:
+        failure_cases = [
+            ("profile_digest_mismatch", {"reported_profile_digest": "f" * 64}),
+            ("registry_digest_mismatch", {"reported_registry_digest": "f" * 64}),
+            ("unexpected_profile_sig", {"create_profile_sig": True}),
+            ("unexpected_registry_sig", {"create_registry_sig": True}),
+            ("non_empty_registry_keys", {"keys": [{"id": "k1"}]}),
+            ("low_registry_threshold", {"threshold": 1}),
+            ("unsigned_candidate_accepted", {"verify_exit_code": 0}),
+        ]
+        for label, kwargs in failure_cases:
+            with self.subTest(case=label):
+                root = self._build_fake_workspace(**kwargs)
+                proc = self._run_candidates_optimized(root)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"verify_triage_candidates must fail closed for {label} under python -O",
+                )
+                self.assertIn("ValueError", proc.stderr)
 
 
 if __name__ == "__main__":
