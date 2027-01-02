@@ -4795,6 +4795,55 @@ def test_f01_jcs_core_decode_strict_hex_bytes() -> None:
         decode_strict_hex_bytes("deadbeef", expected_len=7)
 
 
+def test_f01_jcs_core_parse_strict_hex_bytes() -> None:
+    """Guardrail #1: parse_strict_hex_bytes exige hex minúsculo de tamanho fixo e rejeita whitespace/\\n/maiúsculas."""
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        parse_strict_hex_bytes,
+    )
+
+    valid_hex64 = "0123456789abcdef" * 4
+    parsed = parse_strict_hex_bytes(valid_hex64, expected_bytes=32)
+    assert isinstance(parsed, bytes)
+    assert len(parsed) == 32
+    assert parsed == bytes.fromhex(valid_hex64)
+    assert parse_strict_hex_bytes("deadbeef", expected_bytes=4) == b"\xde\xad\xbe\xef"
+
+    invalid_hex64_cases: tuple[object, ...] = (
+        valid_hex64 + "\n",
+        "\n" + valid_hex64,
+        valid_hex64[:32] + "\n" + valid_hex64[32:],
+        valid_hex64[:32] + "\n" + valid_hex64[33:],
+        " " + valid_hex64,
+        valid_hex64 + " ",
+        valid_hex64[:32] + " " + valid_hex64[32:],
+        valid_hex64[:32] + "\t" + valid_hex64[32:],
+        valid_hex64[:32] + "\r" + valid_hex64[32:],
+        valid_hex64.upper(),
+        valid_hex64[:-1] + "F",
+        valid_hex64[:-2],
+        valid_hex64[:-1],
+        valid_hex64 + "00",
+        "0x" + valid_hex64,
+        "sha256:" + valid_hex64,
+        "",
+        "g" * 64,
+        None,
+        1234,
+        valid_hex64.encode("ascii"),
+    )
+    for bad in invalid_hex64_cases:
+        with pytest.raises(F01JcsCanonicalizationError) as exc_info:
+            parse_strict_hex_bytes(bad, expected_bytes=32)  # type: ignore[arg-type]
+        assert isinstance(exc_info.value, ValueError)
+        assert exc_info.value.invariant == "F0-I03"
+        assert exc_info.value.reason == "invalid_strict_hex"
+
+    for bad_expected_bytes in (0, -1, True, False, "32"):
+        with pytest.raises(F01JcsCanonicalizationError):
+            parse_strict_hex_bytes(valid_hex64, expected_bytes=bad_expected_bytes)  # type: ignore[arg-type]
+
+
 def test_model_pin_helpers_accept_custom_pathlike(tmp_path: Path) -> None:
     """Teste consumidor: load_model_pin e validate_promoted_pretraining_pin aceitam os.PathLike[str]."""
     import inspect
@@ -4828,3 +4877,100 @@ def test_model_pin_helpers_accept_custom_pathlike(tmp_path: Path) -> None:
     loaded = load_model_pin(custom_path)
     assert loaded["id"] == "arkhe-pretrain-pin-v1"
     assert validate_promoted_pretraining_pin(custom_path) == "arkhe-pretrain-pin-v1"
+
+
+def test_allowlist_regex_validators_reject_trailing_newline_and_forbid_dollar_match_ast() -> None:
+    """Teste consumidor fail-closed: rejeita trailing newline em VersionedDataCard e proíbe `$` + `.match(` via AST."""
+    import ast
+
+    from arkhe_runtime.experiment_contract import (
+        _SEMVER_DATA_CARD_RE,
+        VersionedDataCard,
+    )
+
+    valid_hash = "a" * 64
+    valid_changelog = ("v1.0.0: congelamento inicial do data card",)
+
+    # 1. Baseline limpo aceito; versões com `\n` ou `\r\n` rejeitadas fail-closed.
+    clean_card = VersionedDataCard(
+        version="v1.2.3-rc.1",
+        hash=valid_hash,
+        changelog=valid_changelog,
+    )
+    assert clean_card.to_canonical_dict()["version"] == "v1.2.3-rc.1"
+    assert _SEMVER_DATA_CARD_RE.fullmatch("1.0.0") is not None
+    assert _SEMVER_DATA_CARD_RE.fullmatch("1.0.0\n") is None
+    assert _SEMVER_DATA_CARD_RE.match("1.0.0\n") is None
+
+    for bad_version in ("1.0.0\n", "v1.2.3-rc.1\n", "1.0.0\r\n", "\n1.0.0"):
+        with pytest.raises(ExperimentContractError) as exc_info:
+            VersionedDataCard(
+                version=bad_version,
+                hash=valid_hash,
+                changelog=valid_changelog,
+            ).to_canonical_dict()
+        assert exc_info.value.reason == "invalid_data_card_version"
+        assert exc_info.value.invariant == "F0-I03"
+
+    # 2. Guardrail AST: proíbe âncora `$` em validadores de allowlist e chamadas `.match(` correspondentes.
+    runtime_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    allowlist_targets: tuple[tuple[Path, frozenset[str], frozenset[str]], ...] = (
+        (
+            runtime_dir / "episodic_memory.py",
+            frozenset({"_TRUSTED_SYMBOL_RE", "_TRUSTED_REASON_RE"}),
+            frozenset({"_TRUSTED_SYMBOL_RE", "_TRUSTED_REASON_RE", "allowlist_re"}),
+        ),
+        (
+            runtime_dir / "experiment_contract.py",
+            frozenset({"_SEMVER_DATA_CARD_RE"}),
+            frozenset({"_SEMVER_DATA_CARD_RE"}),
+        ),
+    )
+
+    for module_path, pattern_names, matcher_names in allowlist_targets:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        seen_patterns: set[str] = set()
+        seen_fullmatches: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in pattern_names:
+                        seen_patterns.add(target.id)
+                        assert (
+                            isinstance(node.value, ast.Call)
+                            and isinstance(node.value.func, ast.Attribute)
+                            and node.value.func.attr == "compile"
+                            and node.value.args
+                            and isinstance(node.value.args[0], ast.Constant)
+                            and isinstance(node.value.args[0].value, str)
+                        ), f"{module_path.name}:{target.id} deve usar re.compile(<literal str>)"
+                        pattern_str = node.value.args[0].value
+                        assert not pattern_str.endswith("$"), (
+                            f"{module_path.name}:{target.id} não pode usar âncora '$' "
+                            f"(bypass de trailing newline): {pattern_str!r}"
+                        )
+                        assert pattern_str.startswith(r"\A") and pattern_str.endswith(r"\Z"), (
+                            f"{module_path.name}:{target.id} deve ancorar com \\A...\\Z: {pattern_str!r}"
+                        )
+
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in matcher_names
+            ):
+                assert node.func.attr != "match", (
+                    f"{module_path.name}:{node.lineno} proibido usar '.match(' em "
+                    f"{node.func.value.id}; use '.fullmatch('"
+                )
+                if node.func.attr == "fullmatch":
+                    seen_fullmatches.add(node.func.value.id)
+
+        assert seen_patterns == pattern_names, (
+            f"Validadores ausentes em {module_path.name}: esperado {sorted(pattern_names)}, "
+            f"encontrado {sorted(seen_patterns)}"
+        )
+        assert seen_fullmatches, (
+            f"Esperado ao menos uma chamada '.fullmatch(' em {module_path.name}"
+        )

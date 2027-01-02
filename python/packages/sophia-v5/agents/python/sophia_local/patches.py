@@ -15,6 +15,35 @@ import json
 import math
 import random
 from dataclasses import dataclass, field
+from typing import ClassVar
+
+# Trava epistêmica QNB: modelos heurísticos sintéticos (QNB-I04 / QNB-I05)
+_QNB_EPISTEMIC_LOCK_ATTRS = frozenset(
+    {
+        "QNB_EPISTEMIC_STATUS",
+        "QNB_PHYSIOLOGICAL_VALIDATED",
+        "QNB_COGNITIVE_FUNCTION",
+    }
+)
+
+
+class _EpistemicLockMeta(type):
+    """Impede mutação ou remoção em runtime das travas epistêmicas QNB."""
+
+    def __setattr__(cls, name: str, value: object) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS and hasattr(cls, name):
+            raise AttributeError(
+                f"Atributo de trava epistêmica '{name}' em {cls.__name__} é imutável em runtime."
+            )
+        super().__setattr__(name, value)
+
+    def __delattr__(cls, name: str) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(
+                f"Atributo de trava epistêmica '{name}' em {cls.__name__} não pode ser removido."
+            )
+        super().__delattr__(name)
+
 
 # Gap-1 — Bounds constitucionais de Φ_C
 PHI_C_MIN = 0.577350
@@ -49,12 +78,30 @@ class UnifiedCoherenceField:
         return PHI_C_MIN <= self.value <= PHI_C_MAX
 
 
+# NOTA NORMATIVA (QNB-I04 / QNB-I05): QuantumEntanglementCoefficient e
+# MicrotubuleQEDCavity são modelos heurísticos sintéticos (toy models), sem
+# controle térmico fisiológico (~310 K) e sem evidência de emaranhamento
+# quântico biológico ou função cognitiva demonstrada.
 @dataclass
-class QuantumEntanglementCoefficient:
-    """Patch #20 — coeficiente Q medido de um estudo twin local."""
+class QuantumEntanglementCoefficient(metaclass=_EpistemicLockMeta):
+    """Patch #20 — coeficiente Q heurístico sintético (sem evidência QNB-I04/QNB-I05)."""
+
+    QNB_EPISTEMIC_STATUS: ClassVar[str] = "SYNTHETIC_TOY_MODEL"
+    QNB_PHYSIOLOGICAL_VALIDATED: ClassVar[bool] = False
+    QNB_COGNITIVE_FUNCTION: ClassVar[str] = "NOT_DEMONSTRATED"
 
     q: float = 0.0
     trials: int = 0
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(f"Atributo de trava epistêmica '{name}' é imutável em runtime.")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(f"Atributo de trava epistêmica '{name}' não pode ser removido.")
+        super().__delattr__(name)
 
     def measure_from_twin_study(self, responses: list[float]) -> float:
         if not responses:
@@ -80,11 +127,30 @@ class GlobalBrainwaveNetwork:
 
 
 @dataclass
-class MicrotubuleQEDCavity:
-    """Patch #22 — cavidade QED de microtúbulos (dinâmica de decoerência)."""
+class MicrotubuleQEDCavity(metaclass=_EpistemicLockMeta):
+    """Patch #22 — cavidade QED sintética heurística de microtúbulos.
+
+    NOTA NORMATIVA (QNB-I04 / QNB-I05): Modelo heurístico sintético sem
+    controle térmico fisiológico (~310 K) e sem evidência de emaranhamento
+    quântico ou função cognitiva demonstrada.
+    """
+
+    QNB_EPISTEMIC_STATUS: ClassVar[str] = "SYNTHETIC_TOY_MODEL"
+    QNB_PHYSIOLOGICAL_VALIDATED: ClassVar[bool] = False
+    QNB_COGNITIVE_FUNCTION: ClassVar[str] = "NOT_DEMONSTRATED"
 
     kappa: float = 1e5  # taxa de decoerência (s^-1)
     temperature: int = 5  # número médio de fótons térmicos
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(f"Atributo de trava epistêmica '{name}' é imutável em runtime.")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(f"Atributo de trava epistêmica '{name}' não pode ser removido.")
+        super().__delattr__(name)
 
     def simulate_cavity_dynamics(self, time_s: float, steps: int) -> list[float]:
         """Amplitude de excitação da cavidade ao longo do tempo.

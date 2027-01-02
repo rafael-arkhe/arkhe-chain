@@ -49,6 +49,7 @@ from conformance_attestation import (  # noqa: E402
     HEX40_RE,
     OIDC_POLICY_SCHEMA_VERSION,
     load_oidc_policy,
+    loads_strict_json,
     parse_utc_iso,
     verify_sigstore_conformance_bundle,
 )
@@ -139,8 +140,8 @@ def _load_release_manifest(path: Path) -> tuple[dict[str, str], list[str]]:
     if not path.exists():
         return {}, [f"Manifesto de release obrigatório ausente: {path}"]
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         return {}, [f"Manifesto de release corrompido ({path}): {exc}"]
 
     if not isinstance(raw, dict):
@@ -308,8 +309,8 @@ def _validate_sigstore_bundle_file(
         return None, {}, [f"Bundle OIDC Sigstore obrigatório ausente: {file_path.name}"]
 
     try:
-        bundle = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        bundle = loads_strict_json(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         return None, {}, [f"Bundle Sigstore corrompido ou JSON inválido em {file_path.name}: {exc}"]
 
     if not isinstance(bundle, dict):
@@ -1040,7 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.write:
         args.audits_dir.mkdir(parents=True, exist_ok=True)
         json_path.write_text(
-            json.dumps(consolidated, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(consolidated, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
         )
         md_path.write_text(markdown, encoding="utf-8")
@@ -1062,8 +1063,8 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
         else:
             try:
-                existing_json = json.loads(json_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                existing_json = loads_strict_json(json_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
                 print(
                     f"ERRO: consolidated_conformance_report.json inválido: {exc}",
                     file=sys.stderr,

@@ -33,9 +33,12 @@ jobs:
             packaging/core/crates/arkhe-provenance-mcp/Cargo.toml
             verification/crates/arkhe-verify-wasm/Cargo.toml
             kernel/arkhe-core/Cargo.toml
+            kernel/arkhe-strict-json/Cargo.toml
           extra-paths: |
             tests/vectors/akg_unified_v1.json
             tests/vectors/akg_federated_conformance_v1.json
+            docs/contracts/vectors/arkhe-polyglot-cbor-corpus-v0.1/**
+            evidence/aaca-evidence-api/cbor_polyglot_conformance_test.go
             .github/workflows/unified-golden-vectors.yml
 
   verify-unified-vectors:
@@ -58,6 +61,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Verify arkhe-strict-json F0.1 golden vectors
+        run: |
+          cargo test --locked -p arkhe-strict-json --test f01_golden_vectors
+          cargo test --locked -p arkhe-verify-core --lib strict_json_tests
+
       - name: Verify arkhe-verify-core (ML-DSA-65 default + legacy gating)
         run: |
           cargo test --locked -p arkhe-verify-core --features rbb-pqc --test rbb_protocol --test rbb_trust --test multi_suite_rbb --test unified_golden_vectors
@@ -71,3 +79,15 @@ jobs:
           cargo test -p arkhe-verify-wasm --test federated_conformance
           cargo test -p arkhe-core --lib rfc0002
           cargo test -p arkhe-core --features legacy-empty-ctx-verify --lib rfc0002
+
+      - name: Setup Go toolchain for CBOR polyglot conformance verifier
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: evidence/aaca-evidence-api/go.mod
+          cache: false
+
+      - name: Verify CBOR polyglot corpus v0.1 in Go (34 fixtures + PL-NEG-001..016)
+        working-directory: evidence/aaca-evidence-api
+        run: |
+          go vet ./...
+          go test -v -race -count=1 ./...

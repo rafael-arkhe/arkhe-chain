@@ -242,7 +242,7 @@ FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
         "N/A",
     }
 )
-_SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+_SEMVER_DATA_CARD_RE = re.compile(r"\Av?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\Z")
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
@@ -260,6 +260,34 @@ DEPENDENCY_FIELDS: tuple[str, ...] = (
     "dataset_seed_digest",
     "environment_digest",
     "evaluator_digest",
+)
+
+
+EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
+
+
+class EffectLedgerState(str, Enum):
+    """Estados canônicos do ciclo de vida do Effect Ledger (`arkhe.effect-ledger.v1`)."""
+
+    PREPARE = "Prepare"
+    EXECUTE = "Execute"
+    COMMIT = "Commit"
+    COMPENSATE = "Compensate"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+
+    def is_terminal(self) -> bool:
+        """Indica se o estado do Effect Ledger é terminal (`Commit` ou `Compensate`)."""
+        return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
+
+
+CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
+    (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
+    (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
+    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
+    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
 )
 
 
@@ -2538,15 +2566,13 @@ class VersionedDataCard:
                 reason="invalid_data_card_schema_version",
                 invariant="F0-I03",
             )
-        if not isinstance(self.version, str) or not _SEMVER_DATA_CARD_RE.match(
-            self.version.strip()
-        ):
+        if not isinstance(self.version, str) or not _SEMVER_DATA_CARD_RE.fullmatch(self.version):
             raise ExperimentContractError(
                 f"Versão de VersionedDataCard inválida (esperado SemVer): {self.version!r}.",
                 reason="invalid_data_card_version",
                 invariant="F0-I03",
             )
-        version = self.version.strip()
+        version = self.version
         card_hash = _require_non_zero_sha256_f1(self.hash, "data_card_hash")
         if isinstance(self.changelog, (str, bytes)) or not isinstance(self.changelog, Sequence):
             raise ExperimentContractError(
@@ -6520,6 +6546,7 @@ __all__ = [
     "ALLOWED_FINETUNING_QUANTIZATION_BITS",
     "ALLOWED_QLORA_QUANTIZATION_BITS",
     "ALLOWED_TASK_TRANSITIONS",
+    "CANONICAL_EFFECT_TRANSITIONS",
     "COGNITIVE_PREREG_SCHEMA_VERSION",
     "DEFAULT_BENCHMARK_VOCAB_SIZES",
     "DEFAULT_F2_PREREG_METRICS",
@@ -6530,6 +6557,7 @@ __all__ = [
     "DEFAULT_PTBR_FERTILITY_CORPUS_PATH",
     "DEFAULT_PTBR_FERTILITY_CORPUS_SHA256",
     "DEPENDENCY_FIELDS",
+    "EFFECT_LEDGER_SCHEMA_VERSION",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION",
@@ -6576,6 +6604,7 @@ __all__ = [
     "DatasetIdentity",
     "DependencyGraph",
     "DependencyInvalidationError",
+    "EffectLedgerState",
     "EnvironmentIdentity",
     "EpistemicTypeViolationError",
     "EvaluationOutcome",

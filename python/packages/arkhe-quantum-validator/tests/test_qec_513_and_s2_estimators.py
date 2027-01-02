@@ -9,7 +9,7 @@ Valida:
   em orçamento reduzido ``--n4 256``, regime ideal ``p_depol=0.0`` e regime ruidoso
   ``p_depol=0.0065`` com ``calibration_timestamp`` RFC 3339).
 - Conformidade estrita contra ``schemas/quantum-execution-envelope.schema.json`` via
-  ``jsonschema``, ``validate_oracle_envelope`` e ``arkhe_rf.quantum_envelope`` + testes
+  ``jsonschema`` e ``arkhe_rf.quantum_envelope.validate_quantum_execution_envelope`` + testes
   negativos fail-closed.
 """
 
@@ -27,7 +27,10 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
-from arkhe_rf.quantum_envelope import validate_quantum_execution_envelope
+from arkhe_rf.quantum_envelope import (
+    QuantumEnvelopeError,
+    validate_quantum_execution_envelope,
+)
 from qiskit import QuantumCircuit
 from qiskit_aer import AerSimulator
 
@@ -50,7 +53,6 @@ from arkhe_quantum_validator import (
     purity_from_shadows_fast,
     reduced_density,
     run_emulator_s2_validation,
-    validate_oracle_envelope,
     verify_513_stabilizers,
 )
 from arkhe_quantum_validator import emulator_s2_validation as emu
@@ -79,9 +81,8 @@ def _load_schema_validator() -> jsonschema.Draft202012Validator:
 def _assert_valid_envelope(envelope: dict[str, Any]) -> None:
     schema_validator = _load_schema_validator()
     schema_validator.validate(envelope)
-    validate_oracle_envelope(envelope)
     validate_quantum_execution_envelope(envelope)
-    assert envelope["schema_version"] == "1.0.0"
+    assert envelope["schema_version"] == "1.1.0"
     assert envelope["authority_eligible"] is False
 
 
@@ -137,6 +138,31 @@ def test_circuit_513_stabilizers_eigenvalues_and_envelope(
     assert env_one["payload"]["logical_bit"] == 1
     assert env_one["payload"]["all_stabilizers_pass"] is True
     assert env_zero["circuit_hash"] != env_one["circuit_hash"]
+
+    expected_timing_components = (
+        "T_preparação",
+        "T_codificação",
+        "T_execução",
+        "T_mitigação",
+        "T_pós-processamento",
+    )
+    for env in (env_zero, env_one):
+        assert env["authority_eligible"] is False
+        timing = env["payload"]["timing_breakdown"]
+        assert set(timing.keys()) == {*expected_timing_components, "T_total"}
+        assert all(isinstance(timing[k], float) and timing[k] >= 0.0 for k in timing)
+        assert timing["T_mitigação"] == 0.0
+        assert timing["T_execução"] > 0.0
+        assert abs(timing["T_total"] - sum(timing[k] for k in expected_timing_components)) <= 1e-6
+
+        budget = env["payload"]["codesign_budget"]
+        assert budget["physical_qubits"] == 5
+        assert budget["logical_qubits"] == 1
+        assert budget["code_distance"] == 3
+        assert budget["decoder_latency_budget_us"] > 0.0
+        assert budget["decoder_latency_budget_us"] <= budget["logical_cycle_budget_us"]
+        assert budget["erasure_model"] == "none"
+        assert budget["erasure_conversion_fraction"] == 0.0
 
 
 def test_estimator_s2_brydges_elben_deterministic_with_seed_and_envelope() -> None:
@@ -338,8 +364,8 @@ def test_fail_closed_negative_guards_for_qec_513_and_s2_envelopes() -> None:
     ).to_dict()
     tampered = copy.deepcopy(valid_env)
     tampered["unexpected_field"] = "forged"
-    with pytest.raises(StatevectorOracleError, match="additionalProperties"):
-        validate_oracle_envelope(tampered)
+    with pytest.raises(QuantumEnvelopeError, match="additionalProperties"):
+        validate_quantum_execution_envelope(tampered)
     with pytest.raises(jsonschema.ValidationError):
         _load_schema_validator().validate(tampered)
 

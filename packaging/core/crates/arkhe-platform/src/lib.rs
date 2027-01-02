@@ -52,10 +52,11 @@ pub use charge_skeleton::{
     WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
 };
 pub use cloud_auth::{
-    b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
-    KmsKeyStatus, KmsKeyVersion, OidcClaims, OidcConfig, RateLimitDecision, RevocationBoxFuture,
-    RevocationEntry, RevocationList, RevocationSyncBackend, TenantRateLimiter, KMS_KEYRING_SCHEMA,
-    OIDC_CONFIG_SCHEMA,
+    b64url_decode, b64url_encode, sign_oidc_jwt, sign_oidc_jwt_hybrid, sign_oidc_jwt_ml_dsa_65,
+    verify_oidc_jwt, verify_oidc_jwt_with_profile, JwkEd25519, KmsKeyRing, KmsKeyStatus,
+    KmsKeyVersion, OidcClaims, OidcConfig, PqcJwk, PqcOidcConfig, RateLimitDecision,
+    RevocationBoxFuture, RevocationEntry, RevocationList, RevocationSyncBackend, TenantRateLimiter,
+    KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
 };
 pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,

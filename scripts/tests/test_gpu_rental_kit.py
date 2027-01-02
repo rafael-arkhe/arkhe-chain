@@ -1802,6 +1802,200 @@ class TestGpuRentalKit(unittest.TestCase):
         self.assertIn("shm_size: ${ARKHE_SHM_SIZE:-2gb}", compose)
         self.assertIn('TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"', compose)
 
+    def test_sha256_and_topology_regexes_reject_trailing_newline_and_zero_sha_with_and_without_arkhe_runtime(
+        self,
+    ) -> None:
+        """Teste consumidor fail-first: SHA-256 SSOT/fallback e regexes de topologia \\A...\\Z sob python3 -O."""
+        import os
+
+        self.assertFalse(
+            hasattr(runner, "SHA256_RE"),
+            "SHA256_RE ad-hoc deve ser removido em favor de is_strict_sha256_hex (SSOT + fallback)",
+        )
+
+        base_manifest = json.loads(MANIFEST_EXAMPLE.read_text(encoding="utf-8"))
+        for bad_weights_sha in ("a" * 64 + "\n", "0" * 64, "A" * 64, "a" * 63):
+            broken_manifest = json.loads(json.dumps(base_manifest))
+            broken_manifest["expected_weights_sha256"] = bad_weights_sha
+            with self.subTest(expected_weights_sha256=bad_weights_sha):
+                with self.assertRaises(runner.ValidationError):
+                    runner.GpuEvalManifest.from_dict(broken_manifest)
+
+        base_parity = runner.run_cpu_ref_matmul_parity(16, 16, 16)
+        for bad_kernel_sha in ("b" * 64 + "\n", "0" * 64, "B" * 64, "b" * 63):
+            broken_parity = dict(base_parity)
+            broken_parity["kernel_sha256"] = bad_kernel_sha
+            with self.subTest(kernel_sha256=bad_kernel_sha):
+                with self.assertRaises(runner.ValidationError):
+                    runner.validate_kernel_parity_record(broken_parity)
+
+        for regex_attr, bad_tokens, good_tokens in (
+            ("GPU_TOPO_DEV_RE", ("GPU0\n", "GPU1\r\n", "\nGPU0"), ("GPU0", "GPU15")),
+            (
+                "RDMA_TOPO_DEV_RE",
+                ("NIC0\n", "IB0\n", "HCA1\n", "mlx5_0\n"),
+                ("NIC0", "IB0", "HCA1", "mlx5_0"),
+            ),
+            ("NVLINK_TOKEN_RE", ("NV12\n", "nv4\r\n", "\nNV8"), ("NV12", "nv4")),
+        ):
+            pattern = getattr(runner, regex_attr)
+            self.assertTrue(
+                pattern.pattern.startswith(r"\A") and pattern.pattern.endswith(r"\Z"),
+                msg=f"{regex_attr} deve usar ancoras \\A...\\Z, obtido {pattern.pattern!r}",
+            )
+            for bad_tok in bad_tokens:
+                with self.subTest(regex=regex_attr, bad_token=bad_tok):
+                    self.assertIsNone(pattern.match(bad_tok))
+                    self.assertIsNone(pattern.fullmatch(bad_tok))
+            for good_tok in good_tokens:
+                with self.subTest(regex=regex_attr, good_token=good_tok):
+                    self.assertIsNotNone(pattern.fullmatch(good_tok))
+
+        self.assertFalse(runner._is_topo_device("GPU0\n"))
+        self.assertFalse(runner._is_topo_device("NIC0\n"))
+        self.assertFalse(runner._is_topo_device("mlx5_0\n"))
+
+        runtime_dir = str(REPO_ROOT / "cognition" / "arkhe-runtime")
+        probe_template = (
+            "import importlib.util, json, pathlib, sys\n"
+            "block_runtime = {block_runtime!r}\n"
+            "if block_runtime:\n"
+            "    class _BlockArkheRuntime:\n"
+            "        def find_spec(self, fullname, path=None, target=None):\n"
+            "            if fullname == 'arkhe_runtime' or fullname.startswith('arkhe_runtime.'):\n"
+            "                raise ImportError('arkhe_runtime bloqueado para teste de fallback')\n"
+            "            return None\n"
+            "    sys.meta_path.insert(0, _BlockArkheRuntime())\n"
+            "    sys.path = [p for p in sys.path if 'arkhe-runtime' not in p]\n"
+            "else:\n"
+            "    sys.path.insert(0, {runtime_dir!r})\n"
+            "spec = importlib.util.spec_from_file_location('run_gpu_ssot_probe', pathlib.Path({runner_path!r}))\n"
+            "if spec is None or spec.loader is None:\n"
+            "    raise SystemExit('spec invalido')\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['run_gpu_ssot_probe'] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "if hasattr(mod, 'SHA256_RE'):\n"
+            "    raise SystemExit('SHA256_RE deveria ter sido removido')\n"
+            "if block_runtime:\n"
+            "    if getattr(mod, '_ssot_is_strict_sha256_hex', object()) is not None:\n"
+            "        raise SystemExit('fallback deveria ter _ssot_is_strict_sha256_hex=None')\n"
+            "else:\n"
+            "    from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex as ssot_sha\n"
+            "    if getattr(mod, '_ssot_is_strict_sha256_hex', None) is not ssot_sha:\n"
+            "        raise SystemExit('esperada delegacao direta a arkhe_runtime.f01_jcs_core.is_strict_sha256_hex')\n"
+            "manifest = json.loads(pathlib.Path({manifest_path!r}).read_text(encoding='utf-8'))\n"
+            "for bad_sha in ('a' * 64 + '\\n', '0' * 64):\n"
+            "    m = dict(manifest)\n"
+            "    m['expected_weights_sha256'] = bad_sha\n"
+            "    try:\n"
+            "        mod.GpuEvalManifest.from_dict(m)\n"
+            "    except mod.ValidationError:\n"
+            "        continue\n"
+            "    raise SystemExit(f'expected_weights_sha256 invalido aceito: {{bad_sha!r}}')\n"
+            "parity = mod.run_cpu_ref_matmul_parity(16, 16, 16)\n"
+            "for bad_sha in ('b' * 64 + '\\n', '0' * 64):\n"
+            "    p = dict(parity)\n"
+            "    p['kernel_sha256'] = bad_sha\n"
+            "    try:\n"
+            "        mod.validate_kernel_parity_record(p)\n"
+            "    except mod.ValidationError:\n"
+            "        continue\n"
+            "    raise SystemExit(f'kernel_sha256 invalido aceito: {{bad_sha!r}}')\n"
+            "valid_parity = dict(parity)\n"
+            "valid_parity['kernel_sha256'] = 'c' * 64\n"
+            "mod.validate_kernel_parity_record(valid_parity)\n"
+            "if mod.GPU_TOPO_DEV_RE.fullmatch('GPU0\\n') is not None:\n"
+            "    raise SystemExit('GPU_TOPO_DEV_RE aceitou newline')\n"
+            "if mod.RDMA_TOPO_DEV_RE.fullmatch('NIC0\\n') is not None:\n"
+            "    raise SystemExit('RDMA_TOPO_DEV_RE aceitou newline')\n"
+            "if mod.NVLINK_TOKEN_RE.fullmatch('NV12\\n') is not None:\n"
+            "    raise SystemExit('NVLINK_TOKEN_RE aceitou newline')\n"
+            "print('OK')\n"
+        )
+
+        for mode, block_runtime in (("with_arkhe_runtime", False), ("without_arkhe_runtime", True)):
+            with self.subTest(mode=mode):
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                if not block_runtime:
+                    env["PYTHONPATH"] = runtime_dir
+                probe = probe_template.format(
+                    block_runtime=block_runtime,
+                    runtime_dir=runtime_dir,
+                    runner_path=str(RUNNER_PATH),
+                    manifest_path=str(MANIFEST_EXAMPLE),
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-O", "-c", probe],
+                    cwd="/tmp",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"modo={mode} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+                self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_regexes_and_validators_reject_trailing_newline_and_zero_kernel_sha256(self) -> None:
+        manifest = runner.load_strict_manifest(MANIFEST_EXAMPLE)
+        manifest["expected_weights_sha256"] = ("a" * 64) + "\n"
+        with self.assertRaises(runner.ValidationError):
+            runner.GpuEvalManifest.from_dict(manifest)
+
+        valid_parity = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "backend": "cuda",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 32,
+            "tile_n": 32,
+            "tile_k": 32,
+            "shared_mem_bytes": 8448,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 1.2e-5,
+            "tflops": 1.42,
+            "gb_s": 210.5,
+            "verified": True,
+            "kernel_sha256": "b" * 64,
+        }
+        self.assertEqual(
+            runner.validate_kernel_parity_record(valid_parity)["kernel_sha256"],
+            "b" * 64,
+        )
+        for bad_ksha in (("b" * 64) + "\n", "0" * 64):
+            with self.subTest(kernel_sha256=bad_ksha):
+                bad_parity = dict(valid_parity, kernel_sha256=bad_ksha)
+                with self.assertRaises(runner.ValidationError):
+                    runner.validate_kernel_parity_record(bad_parity)
+
+        self.assertTrue(runner.is_strict_sha256_hex("a" * 64, allow_zero=False))
+        self.assertFalse(runner.is_strict_sha256_hex(("a" * 64) + "\n", allow_zero=False))
+        self.assertFalse(runner.is_strict_sha256_hex("0" * 64, allow_zero=False))
+
+        for regex, valid_tok, trailing_nl_tok in (
+            (runner.GPU_TOPO_DEV_RE, "GPU0", "GPU0\n"),
+            (runner.RDMA_TOPO_DEV_RE, "NIC0", "NIC0\n"),
+            (runner.NVLINK_TOKEN_RE, "NV12", "NV12\n"),
+        ):
+            with self.subTest(token=trailing_nl_tok):
+                self.assertIsNotNone(regex.fullmatch(valid_tok))
+                self.assertIsNone(regex.match(trailing_nl_tok))
+                self.assertIsNone(regex.fullmatch(trailing_nl_tok))
+
+        self.assertTrue(runner._is_topo_device("GPU0"))
+        self.assertTrue(runner._is_topo_device("NIC0"))
+        self.assertFalse(runner._is_topo_device("GPU0\n"))
+        self.assertFalse(runner._is_topo_device("NIC0\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

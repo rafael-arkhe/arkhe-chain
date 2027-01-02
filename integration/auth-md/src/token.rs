@@ -1,6 +1,14 @@
-//! Strict Ed25519 JWT profile with caller-provisioned, issuer-bound keys.
+//! Perfil JWT cripto-ágil (`ML-DSA-65`, `Ed25519+ML-DSA-65` e `Ed25519` legado pré-2028)
+//! com chaves provisionadas pelo chamador e vinculadas ao emissor.
 use crate::Error;
-use arkhe_core::Digest32;
+use arkhe_core::{
+    pqc_auth::{
+        sign_hybrid_ed25519_ml_dsa_65, sign_ml_dsa_65, verify_hybrid_ed25519_ml_dsa_65,
+        verify_ml_dsa_65, PqcAuthProfile, TokenAlg, FIPS204_CTX_AUTH_MD_TOKEN_V1, MLDSA65_PK_LEN,
+        MLDSA65_SK_LEN,
+    },
+    Digest32,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -41,11 +49,61 @@ pub struct Issuer {
     issuer: String,
     kid: String,
     key: SigningKey,
+    alg: TokenAlg,
+    ml_dsa_65_sk: Option<Vec<u8>>,
 }
 impl Issuer {
     pub fn new(issuer: String, kid: String, key: SigningKey) -> Self {
-        Self { issuer, kid, key }
+        Self {
+            issuer,
+            kid,
+            key,
+            alg: TokenAlg::ED25519_LEGACY_PRE_2028,
+            ml_dsa_65_sk: None,
+        }
     }
+
+    /// Emissor híbrido `Ed25519+ML-DSA-65` (FIPS 204 via `arkhe-pqc-core`).
+    pub fn new_hybrid(
+        issuer: String,
+        kid: String,
+        key: SigningKey,
+        ml_dsa_65_sk: Vec<u8>,
+    ) -> Result<Self, Error> {
+        if ml_dsa_65_sk.len() != MLDSA65_SK_LEN {
+            return Err(Error::InvalidToken);
+        }
+        Ok(Self {
+            issuer,
+            kid,
+            key,
+            alg: TokenAlg::HYBRID_ED25519_ML_DSA_65,
+            ml_dsa_65_sk: Some(ml_dsa_65_sk),
+        })
+    }
+
+    /// Emissor pós-quântico puro `ML-DSA-65` (FIPS 204 via `arkhe-pqc-core`).
+    pub fn new_ml_dsa_65(
+        issuer: String,
+        kid: String,
+        ml_dsa_65_sk: Vec<u8>,
+    ) -> Result<Self, Error> {
+        if ml_dsa_65_sk.len() != MLDSA65_SK_LEN {
+            return Err(Error::InvalidToken);
+        }
+        Ok(Self {
+            issuer,
+            kid,
+            key: SigningKey::from_bytes(&[0u8; 32]),
+            alg: TokenAlg::ML_DSA_65,
+            ml_dsa_65_sk: Some(ml_dsa_65_sk),
+        })
+    }
+
+    pub fn alg(&self) -> TokenAlg {
+        self.alg
+    }
+
     pub fn public_key(&self) -> VerifyingKey {
         self.key.verifying_key()
     }
@@ -54,17 +112,35 @@ impl Issuer {
             return Err(Error::Untrusted);
         }
         let header = Header {
-            alg: "EdDSA".into(),
+            alg: self.alg.jws_alg().into(),
             typ: typ.into(),
             kid: self.kid.clone(),
         };
         let h = B64.encode(serde_json::to_vec(&header).map_err(|_| Error::InvalidToken)?);
         let c = B64.encode(serde_json::to_vec(claims).map_err(|_| Error::InvalidToken)?);
         let input = format!("{h}.{c}");
-        Ok(format!(
-            "{input}.{}",
-            B64.encode(self.key.sign(input.as_bytes()).to_bytes())
-        ))
+        let sig_bytes = match self.alg {
+            TokenAlg::ED25519_LEGACY_PRE_2028 => {
+                self.key.sign(input.as_bytes()).to_bytes().to_vec()
+            }
+            TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+                let sk = self.ml_dsa_65_sk.as_deref().ok_or(Error::InvalidToken)?;
+                sign_hybrid_ed25519_ml_dsa_65(
+                    &self.key.to_bytes(),
+                    sk,
+                    input.as_bytes(),
+                    FIPS204_CTX_AUTH_MD_TOKEN_V1,
+                )
+                .map_err(|_| Error::InvalidToken)?
+            }
+            TokenAlg::ML_DSA_65 => {
+                let sk = self.ml_dsa_65_sk.as_deref().ok_or(Error::InvalidToken)?;
+                sign_ml_dsa_65(sk, input.as_bytes(), FIPS204_CTX_AUTH_MD_TOKEN_V1)
+                    .map_err(|_| Error::InvalidToken)?
+            }
+            TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL => return Err(Error::Untrusted),
+        };
+        Ok(format!("{input}.{}", B64.encode(sig_bytes)))
     }
 }
 
@@ -76,6 +152,36 @@ pub struct Trust {
     pub client_id: String,
     pub max_lifetime: i64,
     pub max_auth_age: i64,
+}
+
+/// Âncora de confiança cripto-ágil com suporte a `ML-DSA-65`, híbrido `Ed25519+ML-DSA-65`
+/// e política [`PqcAuthProfile`].
+pub struct PqcTrust {
+    pub issuer: String,
+    pub kid: String,
+    pub ed25519_key: Option<VerifyingKey>,
+    pub ml_dsa_65_public_key: Option<Vec<u8>>,
+    pub audience: String,
+    pub client_id: String,
+    pub max_lifetime: i64,
+    pub max_auth_age: i64,
+    pub profile: PqcAuthProfile,
+}
+
+impl PqcTrust {
+    pub fn from_legacy(trust: &Trust, profile: PqcAuthProfile) -> Self {
+        Self {
+            issuer: trust.issuer.clone(),
+            kid: trust.kid.clone(),
+            ed25519_key: Some(trust.key),
+            ml_dsa_65_public_key: None,
+            audience: trust.audience.clone(),
+            client_id: trust.client_id.clone(),
+            max_lifetime: trust.max_lifetime,
+            max_auth_age: trust.max_auth_age,
+            profile,
+        }
+    }
 }
 
 /// Process-local reference state. A multi-process host must supply durable atomic state.
@@ -130,6 +236,20 @@ pub fn verify(
     required_scopes: &[&str],
     state: &mut TokenState,
 ) -> Result<VerifiedToken, Error> {
+    let pqc_trust = PqcTrust::from_legacy(trust, PqcAuthProfile::transitional());
+    verify_with_profile(token, typ, &pqc_trust, now, required_scopes, state)
+}
+
+/// Verifica token `auth-md` sob [`PqcTrust`] e [`PqcAuthProfile`], aceitando
+/// `HYBRID_ED25519_ML_DSA_65` / `ML_DSA_65` e rejeitando `EdDSA` isolado sob `pqc_strict`.
+pub fn verify_with_profile(
+    token: &str,
+    typ: &str,
+    trust: &PqcTrust,
+    now: i64,
+    required_scopes: &[&str],
+    state: &mut TokenState,
+) -> Result<VerifiedToken, Error> {
     if token.len() > 16384 || ![ID_JAG, ACCESS].contains(&typ) {
         return Err(Error::InvalidToken);
     }
@@ -139,14 +259,57 @@ pub fn verify(
     }
     let decode = |s: &str| B64.decode(s).map_err(|_| Error::InvalidToken);
     let header: Header = parse_strict_json(&decode(parts[0])?)?;
-    if header.alg != "EdDSA" || header.typ != typ || header.kid != trust.kid {
+    if header.typ != typ || header.kid != trust.kid {
         return Err(Error::Untrusted);
     }
-    let sig = Signature::from_slice(&decode(parts[2])?).map_err(|_| Error::InvalidToken)?;
+    let alg = TokenAlg::from_jws_alg(&header.alg).map_err(|_| Error::Untrusted)?;
     trust
-        .key
-        .verify_strict(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
-        .map_err(|_| Error::InvalidToken)?;
+        .profile
+        .enforce_algorithm(alg, Some(&trust.issuer), now)
+        .map_err(|_| Error::Untrusted)?;
+
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let sig_bytes = decode(parts[2])?;
+    match alg {
+        TokenAlg::ED25519_LEGACY_PRE_2028 => {
+            let vk = trust.ed25519_key.ok_or(Error::Untrusted)?;
+            let sig = Signature::from_slice(&sig_bytes).map_err(|_| Error::InvalidToken)?;
+            vk.verify_strict(signing_input.as_bytes(), &sig)
+                .map_err(|_| Error::InvalidToken)?;
+        }
+        TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+            let vk = trust.ed25519_key.ok_or(Error::Untrusted)?;
+            let pqc_pk = trust
+                .ml_dsa_65_public_key
+                .as_deref()
+                .filter(|k| k.len() == MLDSA65_PK_LEN)
+                .ok_or(Error::Untrusted)?;
+            verify_hybrid_ed25519_ml_dsa_65(
+                &vk.to_bytes(),
+                pqc_pk,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_MD_TOKEN_V1,
+            )
+            .map_err(|_| Error::InvalidToken)?;
+        }
+        TokenAlg::ML_DSA_65 => {
+            let pqc_pk = trust
+                .ml_dsa_65_public_key
+                .as_deref()
+                .filter(|k| k.len() == MLDSA65_PK_LEN)
+                .ok_or(Error::Untrusted)?;
+            verify_ml_dsa_65(
+                pqc_pk,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_MD_TOKEN_V1,
+            )
+            .map_err(|_| Error::InvalidToken)?;
+        }
+        TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL => return Err(Error::Untrusted),
+    }
+
     let claims: Claims = parse_strict_json(&decode(parts[1])?)?;
     if claims.iss != trust.issuer
         || claims.aud != trust.audience
@@ -202,7 +365,18 @@ pub fn verify_registration(
     now: i64,
     state: &mut TokenState,
 ) -> Result<VerifiedToken, Error> {
-    let verified = verify(token, ID_JAG, trust, now, &[], state)?;
+    let pqc_trust = PqcTrust::from_legacy(trust, PqcAuthProfile::transitional());
+    verify_registration_with_profile(token, &pqc_trust, now, state)
+}
+
+/// Verifica registro `ID_JAG` sob [`PqcTrust`] com consumo único de `(iss, jti)`.
+pub fn verify_registration_with_profile(
+    token: &str,
+    trust: &PqcTrust,
+    now: i64,
+    state: &mut TokenState,
+) -> Result<VerifiedToken, Error> {
+    let verified = verify_with_profile(token, ID_JAG, trust, now, &[], state)?;
     if !state
         .seen
         .insert((verified.claims.iss.clone(), verified.claims.jti.clone()))
@@ -237,6 +411,85 @@ mod tests {
         assert_eq!(
             parse_strict_json::<serde_json::Value>(br#"{"arr":[{"k":1,"k":2}]}"#),
             Err(Error::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn accepts_hybrid_and_mldsa65_and_rejects_ed25519_under_pqc_strict() {
+        let ed_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+        let (pqc_pk, pqc_sk) = arkhe_core::pqc_auth::keygen_ml_dsa_65_from_seed(&[0x32u8; 32]);
+        let claims = Claims {
+            iss: "https://auth-md.arkhe.cloud".into(),
+            sub: "user-1".into(),
+            aud: "arkhe-service".into(),
+            client_id: "client-1".into(),
+            jti: "jti-1".into(),
+            iat: 1_830_297_700,
+            exp: 1_830_298_000,
+            auth_time: 1_830_297_700,
+            email: "ops@arkhe.cloud".into(),
+            email_verified: true,
+            scope: "read write".into(),
+            registration_id: "reg-1".into(),
+        };
+        let strict_trust = PqcTrust {
+            issuer: claims.iss.clone(),
+            kid: "kid-pqc-1".into(),
+            ed25519_key: Some(ed_sk.verifying_key()),
+            ml_dsa_65_public_key: Some(pqc_pk),
+            audience: claims.aud.clone(),
+            client_id: claims.client_id.clone(),
+            max_lifetime: 600,
+            max_auth_age: 600,
+            profile: PqcAuthProfile::pqc_strict(),
+        };
+        let mut state = TokenState::default();
+
+        let hybrid_issuer = Issuer::new_hybrid(
+            claims.iss.clone(),
+            "kid-pqc-1".into(),
+            ed_sk.clone(),
+            pqc_sk.clone(),
+        )
+        .unwrap();
+        let hybrid_tok = hybrid_issuer.sign(&claims, ACCESS).unwrap();
+        assert!(verify_with_profile(
+            &hybrid_tok,
+            ACCESS,
+            &strict_trust,
+            1_830_297_750,
+            &["read"],
+            &mut state
+        )
+        .is_ok());
+
+        let mldsa_issuer =
+            Issuer::new_ml_dsa_65(claims.iss.clone(), "kid-pqc-1".into(), pqc_sk).unwrap();
+        let mldsa_tok = mldsa_issuer.sign(&claims, ACCESS).unwrap();
+        assert!(verify_with_profile(
+            &mldsa_tok,
+            ACCESS,
+            &strict_trust,
+            1_830_297_750,
+            &["write"],
+            &mut state
+        )
+        .is_ok());
+
+        // Ed25519 isolado deve falhar fechado sob pqc_strict.
+        let legacy_issuer = Issuer::new(claims.iss.clone(), "kid-pqc-1".into(), ed_sk);
+        let legacy_tok = legacy_issuer.sign(&claims, ACCESS).unwrap();
+        assert_eq!(
+            verify_with_profile(
+                &legacy_tok,
+                ACCESS,
+                &strict_trust,
+                1_830_297_750,
+                &["read"],
+                &mut state
+            )
+            .err(),
+            Some(Error::Untrusted)
         );
     }
 }

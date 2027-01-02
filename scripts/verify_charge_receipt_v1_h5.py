@@ -33,10 +33,10 @@ DOMAIN_H5_ANCHOR = b"ARKHE:CHARGE:H5_ANCHOR:v1\0"
 DOMAIN_RECEIPT_V1_H5 = b"ARKHE:CHARGE:RECEIPT_V1_H5:v1\0"
 
 VALID_PSP_RAILS = frozenset({"stripe", "pix_automatico_med2"})
-HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-ISO4217_RE = re.compile(r"^[A-Z]{3}$")
-PIX_E2E_RE = re.compile(r"^E[A-Za-z0-9]{31}$")
+HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+ISO4217_RE = re.compile(r"\A[A-Z]{3}\Z")
+PIX_E2E_RE = re.compile(r"\AE[A-Za-z0-9]{31}\Z")
 
 RECEIPT_ALLOWED_KEYS = frozenset(
     {
@@ -292,11 +292,11 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
     else:
         checks_passed.append("schema_v1_h5")
 
-    if not isinstance(receipt["candidate_act_digest"], str) or not HEX64_RE.match(
+    if not isinstance(receipt["candidate_act_digest"], str) or not HEX64_RE.fullmatch(
         receipt["candidate_act_digest"]
     ):
         errors.append("FAIL_CLOSED: candidate_act_digest deve ter 64 hex minúsculos")
-    if not isinstance(receipt["single_use_nonce_hex"], str) or not HEX32_RE.match(
+    if not isinstance(receipt["single_use_nonce_hex"], str) or not HEX32_RE.fullmatch(
         receipt["single_use_nonce_hex"]
     ):
         errors.append("FAIL_CLOSED: single_use_nonce_hex deve ter 32 hex minúsculos")
@@ -306,7 +306,7 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
         errors.append(f"FAIL_CLOSED: psp_rail inválido '{receipt['psp_rail']}'")
     if not _is_strict_int(receipt["amount_minor"]) or receipt["amount_minor"] <= 0:
         errors.append("FAIL_CLOSED: amount_minor deve ser inteiro estritamente positivo")
-    if not isinstance(receipt["currency"], str) or not ISO4217_RE.match(receipt["currency"]):
+    if not isinstance(receipt["currency"], str) or not ISO4217_RE.fullmatch(receipt["currency"]):
         errors.append("FAIL_CLOSED: currency deve seguir ISO-4217 (3 letras maiúsculas)")
     if not _is_strict_int(receipt["issued_at_unix"]) or receipt["issued_at_unix"] < 0:
         errors.append("FAIL_CLOSED: issued_at_unix deve ser inteiro não negativo")
@@ -432,7 +432,7 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
                 if receipt["currency"] != "BRL":
                     errors.append("FAIL_CLOSED: Pix Automático/MED 2.0 exige moeda BRL")
                     st_ok = False
-                if not isinstance(e2e, str) or not PIX_E2E_RE.match(e2e):
+                if not isinstance(e2e, str) or not PIX_E2E_RE.fullmatch(e2e):
                     errors.append(
                         "FAIL_CLOSED: pix_end_to_end_id obrigatório e deve seguir formato BCB (32 chars iniciando em 'E')"
                     )

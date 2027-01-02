@@ -1,16 +1,18 @@
 """Testes de consumidor, contratos RC-M11 e integração CLI/HTTP para RC-LAB-002.
 
 Cobre:
-- Contratos obrigatórios de interface RC-M11 do RC-LAB-002 (`Lab002DimensionalScopeEnvelope`,
-  `Lab002HoldoutFailureRateReport`, `Lab002BaselineComparisonRecord`) e validações fail-closed;
+- Contratos obrigatórios de interface RC-M11 (`Mechanics2DScopeEnvelope`,
+  `Mechanics2DHoldoutFailureReport`, `Mechanics2DBaselineComparison`) e validações fail-closed;
 - Execução determinística ponta-a-ponta de `run_rc_lab_002` comparando modelos
   especialista vs. unificado contra baselines cinemático e aleatório em dados 2D;
 - Rejeição fail-closed de entradas 3D em domínio, serviço HTTP e CLI
-  (`run-lab --lab RC-LAB-002 --dimensions 3`).
+  (`run-lab --lab RC-LAB-002 --dimensions 3`);
+- Verificação AST contra definições top-level duplicadas/sombreadas em `reality_compiler`.
 """
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import math
@@ -27,15 +29,15 @@ if _PYTHON_ROOT not in sys.path:
 
 from reality_compiler.evaluation_revision import (  # noqa: E402
     EmpiricalValidityStatus,
-    Lab002BaselineComparisonRecord,
-    Lab002DimensionalScopeEnvelope,
-    Lab002HoldoutFailureRateReport,
     RealityCompilerEvaluationError,
     ScopeBoundaryError,
 )
 from reality_compiler.lab_002_mechanics_2d import (  # noqa: E402
     RC_LAB_002_ID,
     MaterialRegime2D,
+    Mechanics2DBaselineComparison,
+    Mechanics2DHoldoutFailureReport,
+    Mechanics2DScopeEnvelope,
     default_2d_scope_envelope,
     run_rc_lab_002,
 )
@@ -50,8 +52,9 @@ from reality_compiler.service_cli import (  # noqa: E402
 
 
 def test_dimensional_scope_envelope_accepts_2d_and_rejects_3d_fail_closed() -> None:
-    """Lab002DimensionalScopeEnvelope valida 2D e rejeita 3D ou eixo 'z' em modo fail-closed."""
+    """Mechanics2DScopeEnvelope valida 2D e rejeita 3D ou eixo 'z' em modo fail-closed."""
     envelope = default_2d_scope_envelope()
+    assert isinstance(envelope, Mechanics2DScopeEnvelope)
     assert envelope.allowed_dimensions == 2
     assert envelope.coordinate_axes == ("x", "y")
 
@@ -70,11 +73,11 @@ def test_dimensional_scope_envelope_accepts_2d_and_rejects_3d_fail_closed() -> N
 
 
 def test_rc_m11_holdout_and_baseline_contracts_fail_closed() -> None:
-    """Lab002HoldoutFailureRateReport e Lab002BaselineComparisonRecord rejeitam métricas inconsistentes."""
+    """Mechanics2DHoldoutFailureReport e Mechanics2DBaselineComparison rejeitam métricas inconsistentes."""
     valid_hash = "a" * 64
     token_hash = "b" * 64
 
-    report = Lab002HoldoutFailureRateReport(
+    report = Mechanics2DHoldoutFailureReport(
         model_id="m-spec",
         model_family="regime_specialist_ols_2d",
         model_role="specialist",
@@ -93,7 +96,7 @@ def test_rc_m11_holdout_and_baseline_contracts_fail_closed() -> None:
 
     # Taxa de falha inconsistente com failed_samples / total_samples deve ser rejeitada.
     with pytest.raises(RealityCompilerEvaluationError, match="failure_rate"):
-        Lab002HoldoutFailureRateReport(
+        Mechanics2DHoldoutFailureReport(
             model_id="m-bad",
             model_family="shared_linear_ols_2d",
             model_role="unified",
@@ -111,7 +114,7 @@ def test_rc_m11_holdout_and_baseline_contracts_fail_closed() -> None:
 
     # NaN deve ser rejeitado fail-closed.
     with pytest.raises(RealityCompilerEvaluationError):
-        Lab002HoldoutFailureRateReport(
+        Mechanics2DHoldoutFailureReport(
             model_id="m-nan",
             model_family="shared_linear_ols_2d",
             model_role="unified",
@@ -127,9 +130,9 @@ def test_rc_m11_holdout_and_baseline_contracts_fail_closed() -> None:
             status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
         )
 
-    # Lab002BaselineComparisonRecord rejeita beats_baseline inconsistente.
+    # Mechanics2DBaselineComparison rejeita beats_baseline inconsistente.
     with pytest.raises(RealityCompilerEvaluationError, match="beats_baseline"):
-        Lab002BaselineComparisonRecord(
+        Mechanics2DBaselineComparison(
             candidate_model_id="m-cand",
             candidate_role="specialist",
             baseline_model_id="m-base",
@@ -146,9 +149,7 @@ def test_rc_m11_holdout_and_baseline_contracts_fail_closed() -> None:
 
     # Envelope malformado também falha fail-closed.
     with pytest.raises(ScopeBoundaryError):
-        Lab002DimensionalScopeEnvelope(
-            domain_id="bad", allowed_dimensions=2, coordinate_axes=("x",)
-        )
+        Mechanics2DScopeEnvelope(domain_id="bad", allowed_dimensions=2, coordinate_axes=("x",))
 
 
 @pytest.mark.parametrize("seed", [42, 7, 99])
@@ -322,3 +323,25 @@ def test_http_and_subprocess_cli_rc_lab_002() -> None:
     assert proc_3d.returncode == EXIT_EPISTEMIC_OR_GATE_REJECTED
     parsed_3d_err = json.loads(proc_3d.stderr)
     assert parsed_3d_err["error"]["code"] == "DIMENSIONAL_SCOPE_REJECTED"
+
+
+def test_no_duplicate_top_level_definitions_in_reality_compiler_modules() -> None:
+    """Garante via AST que nenhum módulo de reality_compiler sombreia classes ou funções top-level."""
+    pkg_dir = Path(__file__).resolve().parents[1]
+    py_files = sorted(pkg_dir.glob("*.py"))
+    assert py_files, "Nenhum módulo Python encontrado em python/reality_compiler."
+
+    duplicates_by_file: dict[str, dict[str, int]] = {}
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        counts: dict[str, int] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                counts[node.name] = counts.get(node.name, 0) + 1
+        dups = {name: count for name, count in counts.items() if count > 1}
+        if dups:
+            duplicates_by_file[py_file.name] = dups
+
+    assert duplicates_by_file == {}, (
+        f"Definições top-level duplicadas/sombreadas detectadas: {duplicates_by_file}"
+    )

@@ -82,13 +82,42 @@
           "expected_status": 200
         },
         {
-          "name": "work_simple",
+          "name": "work",
           "method": "POST",
-          "path": "/v1/work/simple",
+          "path": "/v1/work",
           "requires_auth": true,
           "body": {
-            "prompt": "Validar orçamento SLO do pipeline governado.",
-            "capability": "inference"
+            "intent": {
+              "requested_by": "slo-probe",
+              "intent_type": "Simulate",
+              "target": [
+                1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1
+              ],
+              "parameters_digest": [
+                2, 2, 2, 2, 2, 2, 2, 2,
+                2, 2, 2, 2, 2, 2, 2, 2,
+                2, 2, 2, 2, 2, 2, 2, 2,
+                2, 2, 2, 2, 2, 2, 2, 2
+              ],
+              "context_refs": [],
+              "request_identity": [
+                3, 3, 3, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3,
+                3, 3, 3, 3, 3, 3, 3, 3
+              ],
+              "claimed_created_at": 1735689600
+            },
+            "telemetry": {
+              "cpu_usage": 25.0,
+              "network_latency": 15.0,
+              "active_connections": 10.0,
+              "memory_usage": 30.0,
+              "external_goal": "Validar orçamento SLO do pipeline governado."
+            }
           },
           "expected_status": 200
         }

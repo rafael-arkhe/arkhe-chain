@@ -249,6 +249,155 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             pw_runs,
         )
 
+    def test_reality_compiler_ci_unified_python_and_browser_bridge_contract(self) -> None:
+        import check_workflow_permissions as cwp  # noqa: PLC0415
+
+        wf_path = WORKFLOWS_DIR / "python-monorepo-ci.yml"
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+
+        jobs = doc.get("jobs", {})
+        self.assertIn("changes", jobs)
+        self.assertIn("reality-compiler-tests", jobs)
+        self.assertNotIn(
+            "reality-compiler-browser-bridge-tests",
+            jobs,
+            "reality-compiler-browser-bridge-tests deve estar consolidado em reality-compiler-tests",
+        )
+
+        detect_steps = [
+            step
+            for step in jobs["changes"].get("steps", [])
+            if isinstance(step, dict) and step.get("id") == "detect"
+        ]
+        self.assertEqual(len(detect_steps), 1)
+        extra_paths = str(detect_steps[0].get("with", {}).get("extra-paths", ""))
+        self.assertIn("browser/arkhe-agi-browser/cognitive_research_bridge.mjs", extra_paths)
+        self.assertIn(
+            "browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs",
+            extra_paths,
+        )
+
+        sha40_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+
+        rc_job = jobs["reality-compiler-tests"]
+        self.assertEqual(rc_job.get("permissions"), {"contents": "read"})
+        self.assertEqual(rc_job.get("needs"), "changes")
+        self.assertIn("needs.changes.outputs.affected == 'true'", str(rc_job.get("if", "")))
+        self.assertEqual(rc_job.get("runs-on"), "ubuntu-latest")
+        self.assertGreater(int(str(rc_job.get("timeout-minutes", 0))), 0)
+        self.assertNotEqual(rc_job.get("continue-on-error"), True)
+
+        rc_steps = rc_job.get("steps", [])
+        self.assertIsInstance(rc_steps, list)
+        rc_checkout = [
+            step
+            for step in rc_steps
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        rc_setup_python = [
+            step
+            for step in rc_steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-python@")
+        ]
+        rc_setup_node = [
+            step
+            for step in rc_steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-node@")
+        ]
+        self.assertEqual(len(rc_checkout), 1)
+        self.assertRegex(str(rc_checkout[0].get("uses", "")), sha40_re)
+        self.assertIs(rc_checkout[0].get("with", {}).get("persist-credentials"), False)
+        self.assertEqual(len(rc_setup_python), 1)
+        self.assertRegex(str(rc_setup_python[0].get("uses", "")), sha40_re)
+        self.assertEqual(len(rc_setup_node), 1)
+        self.assertRegex(str(rc_setup_node[0].get("uses", "")), sha40_re)
+        self.assertEqual(str(rc_setup_node[0].get("with", {}).get("node-version")), "24")
+
+        rc_runs = "\n".join(
+            str(step.get("run", ""))
+            for step in rc_steps
+            if isinstance(step, dict) and step.get("run")
+        )
+        self.assertIn(
+            "node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs",
+            rc_runs,
+        )
+        bridge_test_steps = [
+            (job_name, step)
+            for job_name, job_cfg in jobs.items()
+            if isinstance(job_cfg, dict)
+            for step in job_cfg.get("steps", [])
+            if isinstance(step, dict)
+            and "cognitive_research_bridge.test.mjs" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(bridge_test_steps),
+            1,
+            "cognitive_research_bridge.test.mjs deve ser executado em exatamente um passo no workflow",
+        )
+        self.assertEqual(bridge_test_steps[0][0], "reality-compiler-tests")
+
+        rc_lab_002_steps = [
+            step
+            for step in rc_steps
+            if isinstance(step, dict) and "run-lab --lab RC-LAB-002" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(rc_lab_002_steps),
+            1,
+            "Verificação de RC-LAB-002 deve estar deduplicada em um único passo",
+        )
+        rc_lab_002_run = str(rc_lab_002_steps[0].get("run", ""))
+        self.assertEqual(
+            len(
+                re.findall(r"run-lab --lab RC-LAB-002 --seed 42(?!\s+--dimensions)", rc_lab_002_run)
+            ),
+            1,
+        )
+        self.assertEqual(
+            rc_lab_002_run.count("run-lab --lab RC-LAB-002 --seed 42 --dimensions 3"),
+            1,
+        )
+
+    def test_reality_compiler_ci_enforces_python_o_gate_for_emw_suites(self) -> None:
+        import check_workflow_permissions as cwp  # noqa: PLC0415
+
+        wf_path = WORKFLOWS_DIR / "python-monorepo-ci.yml"
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+
+        py_job = doc.get("jobs", {}).get("reality-compiler-tests", {})
+        py_steps = py_job.get("steps", [])
+        self.assertIsInstance(py_steps, list)
+
+        expected_cmd = "PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests"
+        matching_steps = [
+            step
+            for step in py_steps
+            if isinstance(step, dict) and str(step.get("run", "")).strip() == expected_cmd
+        ]
+        self.assertEqual(
+            len(matching_steps),
+            1,
+            "Job `reality-compiler-tests` deve executar toda a suíte "
+            "`python/reality_compiler/tests` (incluindo `test_emw_*.py`) em passo único sob `python -O`.",
+        )
+        redundant_steps = [
+            step
+            for step in py_steps
+            if isinstance(step, dict)
+            and "python/reality_compiler/tests/test_" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            redundant_steps,
+            [],
+            "Job `reality-compiler-tests` não deve duplicar sub-suítes individuais de "
+            "`python/reality_compiler/tests/` fora do passo único sob `python -O`.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

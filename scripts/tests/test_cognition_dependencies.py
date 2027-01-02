@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_boundaries
+import cognition_ci
 from cognition_dependencies import audit_cognition_graph, parse_cargo_tree_packages
 
 
@@ -259,7 +261,12 @@ class CognitionDependenciesTests(unittest.TestCase):
         self.assertIn("unapproved cognition dependency: arkhe-agi-lean-bridge", errors_wrong_source)
 
     def test_repository_cognition_boundaries_pass(self):
-        self.assertEqual(check_boundaries.check_boundaries(self.root), [])
+        self.assertEqual(
+            check_boundaries.check_boundaries(self.root),
+            [],
+            "nenhuma dependência resolvida no Cargo.lock para o fechamento de cognition/ "
+            "pode ficar fora da allowlist config/cognition-dependencies.json",
+        )
 
     def test_forbidden_barrier_and_crypto_crates_never_enter_cognition(self):
         forbidden = {"arkhe-barrier", "arkhe-safety-mcu", "x25519-dalek"}
@@ -302,4 +309,365 @@ class CognitionDependenciesTests(unittest.TestCase):
             forbidden & closure_names,
             set(),
             "forbidden barrier/crypto crates must never appear in the cognition/ transitive closure",
+        )
+
+    @staticmethod
+    def _extract_top_level_block(workflow_text: str, key: str) -> str:
+        match = re.search(
+            rf"^{re.escape(key)}:\n(.*?)(?=^[A-Za-z0-9_-]+:|\Z)",
+            workflow_text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _extract_indented_block(block_text: str, key: str, indent: int = 2) -> str:
+        prefix = " " * indent
+        match = re.search(
+            rf"^{prefix}{re.escape(key)}:[^\n]*\n(.*?)(?=^{prefix}[A-Za-z0-9_-]+:|\Z)",
+            block_text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        return match.group(1) if match else ""
+
+    def _assert_pull_request_triggers_on_cargo_lock(self, workflow_name: str, workflow_text: str):
+        on_block = self._extract_top_level_block(workflow_text, "on")
+        self.assertTrue(on_block, f"{workflow_name} must define an `on:` trigger block")
+        self.assertRegex(
+            on_block,
+            r"(?m)^  pull_request:",
+            f"{workflow_name} must trigger on pull_request events",
+        )
+        pr_block = self._extract_indented_block(on_block, "pull_request", indent=2)
+        paths_block = self._extract_indented_block(pr_block, "paths", indent=4)
+        if paths_block:
+            self.assertRegex(
+                paths_block,
+                r"""(?m)^\s*-\s*['"]?Cargo\.lock['"]?\s*$""",
+                f"{workflow_name} pull_request paths filter must include Cargo.lock",
+            )
+        paths_ignore_block = self._extract_indented_block(pr_block, "paths-ignore", indent=4)
+        if paths_ignore_block:
+            self.assertNotRegex(
+                paths_ignore_block,
+                r"""(?m)^\s*-\s*['"]?Cargo\.lock['"]?\s*$""",
+                f"{workflow_name} pull_request paths-ignore must not exclude Cargo.lock",
+            )
+
+    def test_ci_workflows_trigger_cognition_boundaries_on_cargo_lock_changes(self):
+        # 1. Unified CI workflow (.github/workflows/ci.yml) runs cognition-gates (dependencies)
+        #    on every pull_request (including Dependabot Cargo.lock updates).
+        ci_workflow = (self.root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self._assert_pull_request_triggers_on_cargo_lock(".github/workflows/ci.yml", ci_workflow)
+
+        ci_jobs = self._extract_top_level_block(ci_workflow, "jobs")
+        cognition_gates = self._extract_indented_block(ci_jobs, "cognition-gates", indent=2)
+        self.assertIn("dependencies", cognition_gates)
+        self.assertIn("scripts/cognition_ci.py gate", cognition_gates)
+
+        dep_commands = [" ".join(cmd) for _name, cmd in cognition_ci.GATES["dependencies"]]
+        self.assertTrue(
+            any("scripts/check_boundaries.py" in cmd for cmd in dep_commands),
+            "cognition_ci.GATES['dependencies'] must invoke scripts/check_boundaries.py",
+        )
+        self.assertTrue(
+            any("test_cognition_dependencies.py" in cmd for cmd in dep_commands),
+            "cognition_ci.GATES['dependencies'] must invoke test_cognition_dependencies.py",
+        )
+
+        # 2. Fast Cargo lockfile gate in .github/workflows/monorepo-ci.yml must also execute
+        #    scripts/check_boundaries.py and scripts/tests/test_cognition_dependencies.py on
+        #    any pull_request that touches Cargo.lock.
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self._assert_pull_request_triggers_on_cargo_lock(
+            ".github/workflows/monorepo-ci.yml", monorepo_workflow
+        )
+
+        monorepo_jobs = self._extract_top_level_block(monorepo_workflow, "jobs")
+        metadata_gate = self._extract_indented_block(
+            monorepo_jobs, "workspace-metadata-gate", indent=2
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            metadata_gate,
+            "monorepo-ci.yml workspace-metadata-gate must run scripts/check_boundaries.py",
+        )
+        self.assertIn(
+            "scripts/tests/test_cognition_dependencies.py",
+            metadata_gate,
+            "monorepo-ci.yml workspace-metadata-gate must run scripts/tests/test_cognition_dependencies.py",
+        )
+
+        detect_changes = self._extract_indented_block(monorepo_jobs, "detect-changes", indent=2)
+        self.assertIn(
+            r"Cargo\.lock",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track Cargo.lock",
+        )
+        self.assertIn(
+            r"config/cognition-dependencies\.json",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track config/cognition-dependencies.json",
+        )
+
+    def test_check_boundaries_ci_parity_with_precommit_and_agents(self):
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            monorepo_workflow,
+            "monorepo-ci.yml must invoke scripts/check_boundaries.py",
+        )
+
+        precommit_text = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        hook_match = re.search(
+            r"(?ms)^(?P<indent>\s*)-\s+id:\s*check-boundaries\s*\n"
+            r"(?P<body>.*?)(?=^(?P=indent)-\s+id:|^\s*-\s+repo:|\Z)",
+            precommit_text,
+        )
+        self.assertIsNotNone(
+            hook_match,
+            ".pre-commit-config.yaml must register a check-boundaries hook for scripts/check_boundaries.py",
+        )
+        hook_body = hook_match.group("body")
+        self.assertRegex(
+            hook_body,
+            r"(?m)^\s+entry:\s*python3 scripts/check_boundaries\.py\s*$",
+            "check-boundaries pre-commit hook must invoke python3 scripts/check_boundaries.py",
+        )
+        self.assertRegex(
+            hook_body,
+            r"(?m)^\s+pass_filenames:\s*false\s*$",
+            "check-boundaries pre-commit hook must set pass_filenames: false",
+        )
+
+        agents_text = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 scripts/check_boundaries.py",
+            agents_text,
+            "AGENTS.md must document python3 scripts/check_boundaries.py",
+        )
+
+    def test_arkhe_strict_json_and_verify_core_closure_within_allowlist(self):
+        approved = json.loads(
+            (self.root / "config/cognition-dependencies.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            approved.get("arkhe-strict-json"),
+            {
+                "manifest": "kernel/arkhe-strict-json/Cargo.toml",
+                "source": None,
+                "version": "0.1.0",
+            },
+            "arkhe-strict-json must be registered in config/cognition-dependencies.json",
+        )
+
+        # 1. arkhe-strict-json must not introduce signing, crypto, or barrier crates.
+        forbidden_for_strict_json = {
+            "arkhe-barrier",
+            "arkhe-safety-mcu",
+            "arkhe-wormgraph",
+            "x25519-dalek",
+            "ed25519-dalek",
+            "ed25519",
+            "ecdsa",
+            "k256",
+            "p256",
+            "ring",
+            "aws-lc-rs",
+            "fips204",
+        }
+        raw_strict_tree = subprocess.check_output(
+            [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                "arkhe-strict-json",
+                "-e",
+                "normal,build,dev",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            cwd=self.root,
+            text=True,
+        )
+        strict_closure = parse_cargo_tree_packages(raw_strict_tree)
+        strict_names = {name for name, _version in strict_closure}
+        self.assertEqual(
+            forbidden_for_strict_json & strict_names,
+            set(),
+            "arkhe-strict-json must never pull signing, crypto, or barrier crates",
+        )
+
+        strict_src = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((self.root / "kernel/arkhe-strict-json/src").rglob("*.rs"))
+        )
+        for token in ["SigningKey", "Keypair::sign", "ed25519_dalek::Signer"]:
+            self.assertNotIn(
+                token,
+                strict_src,
+                f"arkhe-strict-json source must not contain signing capability token {token}",
+            )
+
+        # 2. The normal+build transitive closure of arkhe-verify-core must include
+        #    arkhe-strict-json, exclude forbidden barrier/crypto crates, and stay
+        #    entirely within config/cognition-dependencies.json.
+        raw_verify_tree = subprocess.check_output(
+            [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                "arkhe-verify-core",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            cwd=self.root,
+            text=True,
+        )
+        verify_closure = parse_cargo_tree_packages(raw_verify_tree)
+        verify_names = {name for name, _version in verify_closure}
+        self.assertIn(
+            "arkhe-strict-json",
+            verify_names,
+            "arkhe-verify-core transitive closure must include arkhe-strict-json",
+        )
+        forbidden_for_verify = {
+            "arkhe-barrier",
+            "arkhe-safety-mcu",
+            "arkhe-wormgraph",
+            "x25519-dalek",
+        }
+        self.assertEqual(
+            forbidden_for_verify & verify_names,
+            set(),
+            "arkhe-verify-core transitive closure must not introduce forbidden barrier/crypto crates",
+        )
+
+        unapproved: list[str] = []
+        for pkg_name, pkg_version in sorted(verify_closure):
+            entry = approved.get(pkg_name)
+            entries = entry if isinstance(entry, list) else ([entry] if entry is not None else [])
+            if not any(item.get("version") == pkg_version for item in entries):
+                unapproved.append(f"{pkg_name}@{pkg_version}")
+        self.assertEqual(
+            unapproved,
+            [],
+            "arkhe-verify-core transitive closure must remain inside config/cognition-dependencies.json",
+        )
+
+    def _assert_pull_request_triggers_on_path_prefix(
+        self, workflow_name: str, workflow_text: str, path_prefix: str
+    ):
+        on_block = self._extract_top_level_block(workflow_text, "on")
+        self.assertTrue(on_block, f"{workflow_name} must define an `on:` trigger block")
+        self.assertRegex(
+            on_block,
+            r"(?m)^  pull_request:",
+            f"{workflow_name} must trigger on pull_request events",
+        )
+        pr_block = self._extract_indented_block(on_block, "pull_request", indent=2)
+        paths_block = self._extract_indented_block(pr_block, "paths", indent=4)
+        if paths_block:
+            top_prefix = path_prefix.split("/", 1)[0] + "/"
+            self.assertTrue(
+                any(
+                    candidate in paths_block
+                    for candidate in (
+                        path_prefix,
+                        top_prefix,
+                        f"{path_prefix}**",
+                        f"{top_prefix}**",
+                    )
+                ),
+                f"{workflow_name} pull_request paths filter must cover {path_prefix}",
+            )
+        paths_ignore_block = self._extract_indented_block(pr_block, "paths-ignore", indent=4)
+        if paths_ignore_block:
+            top_prefix = path_prefix.split("/", 1)[0] + "/"
+            for candidate in (path_prefix, top_prefix):
+                self.assertNotIn(
+                    candidate,
+                    paths_ignore_block,
+                    f"{workflow_name} pull_request paths-ignore must not exclude {path_prefix}",
+                )
+
+    def test_ci_workflows_and_precommit_validate_boundaries_for_kernel_and_verification_crates(
+        self,
+    ):
+        required_prefixes = ("kernel/", "verification/crates/")
+
+        ci_workflow = (self.root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        for prefix in required_prefixes:
+            self._assert_pull_request_triggers_on_path_prefix(
+                ".github/workflows/ci.yml", ci_workflow, prefix
+            )
+            self._assert_pull_request_triggers_on_path_prefix(
+                ".github/workflows/monorepo-ci.yml", monorepo_workflow, prefix
+            )
+
+        monorepo_jobs = self._extract_top_level_block(monorepo_workflow, "jobs")
+        metadata_gate = self._extract_indented_block(
+            monorepo_jobs, "workspace-metadata-gate", indent=2
+        )
+        self.assertNotRegex(
+            metadata_gate,
+            r"(?m)^    if:",
+            "monorepo-ci.yml workspace-metadata-gate must run unconditionally on pull_request",
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            metadata_gate,
+            "monorepo-ci.yml workspace-metadata-gate must run scripts/check_boundaries.py",
+        )
+
+        detect_changes = self._extract_indented_block(monorepo_jobs, "detect-changes", indent=2)
+        self.assertIn(
+            "kernel/",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track kernel/ crates",
+        )
+        self.assertIn(
+            "verification/",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track verification/ crates",
+        )
+
+        precommit_text = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        hook_match = re.search(
+            r"(?ms)^(?P<indent>\s*)-\s+id:\s*check-boundaries\s*\n"
+            r"(?P<body>.*?)(?=^(?P=indent)-\s+id:|^\s*-\s+repo:|\Z)",
+            precommit_text,
+        )
+        self.assertIsNotNone(hook_match)
+        files_match = re.search(
+            r"""(?m)^\s+files:\s*['"](?P<pattern>.+?)['"]\s*$""",
+            hook_match.group("body"),
+        )
+        self.assertIsNotNone(
+            files_match,
+            "check-boundaries pre-commit hook must declare a files regex",
+        )
+        files_pattern = files_match.group("pattern")
+        self.assertIsNotNone(
+            re.search(files_pattern, "kernel/arkhe-strict-json/Cargo.toml"),
+            "check-boundaries pre-commit hook files regex must match kernel/ crates",
+        )
+        self.assertIsNotNone(
+            re.search(files_pattern, "verification/crates/arkhe-verify-core/Cargo.toml"),
+            "check-boundaries pre-commit hook files regex must match verification/crates/ crates",
         )

@@ -2,6 +2,7 @@
 """Controlled delegation demo for a real repository audit and portable verification."""
 
 import argparse
+import binascii
 import hashlib
 import json
 import os
@@ -17,8 +18,12 @@ from contextlib import closing
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from verify_federation_contract import loads_strict_json_object
+
+_LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
 
 ACTION = "run_chain_gate"
+MAX_JSON_BYTES = 4 * 1024 * 1024
 GRANT_FIELDS = {
     "version",
     "task_id",
@@ -67,32 +72,47 @@ def write_json(path, value):
         stream.write(canonical(value) + b"\n")
 
 
+def _loads_strict_json_object(raw_bytes, *, context="JSON"):
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ValueError("JSON input must be bytes")
+    if len(raw_bytes) > MAX_JSON_BYTES:
+        raise ValueError("JSON resource limit")
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise ValueError("invalid UTF-8 JSON") from error
+    return loads_strict_json_object(raw_text, context=context)
+
+
 def read_json(path):
     path = Path(path)
-    if path.stat().st_size > 4 * 1024 * 1024:
+    if path.stat().st_size > MAX_JSON_BYTES:
         raise ValueError("JSON resource limit")
-
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    return json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    return _loads_strict_json_object(path.read_bytes(), context=str(path))
 
 
 def sign(body, key):
     return {"body": body, "signature": key.sign(canonical(body)).hex()}
 
 
+def _decode_strict_hex(value, expected_bytes):
+    if type(expected_bytes) is not int or expected_bytes < 0:
+        raise ValueError("invalid expected hex length")
+    if (
+        not isinstance(value, str)
+        or len(value) != expected_bytes * 2
+        or not all(ch in _LOWER_HEX_DIGITS for ch in value)
+    ):
+        raise ValueError("invalid hex encoding")
+    return binascii.unhexlify(value.encode("ascii"))
+
+
 def verify_signature(envelope, public):
-    if set(envelope) != {"body", "signature"}:
+    if not isinstance(envelope, dict) or set(envelope) != {"body", "signature"}:
         raise ValueError("signed envelope schema")
     try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public)).verify(
-            bytes.fromhex(envelope["signature"]), canonical(envelope["body"])
+        Ed25519PublicKey.from_public_bytes(_decode_strict_hex(public, 32)).verify(
+            _decode_strict_hex(envelope["signature"], 64), canonical(envelope["body"])
         )
     except Exception as error:
         raise ValueError("invalid signature") from error
@@ -295,7 +315,7 @@ def ledger_call(binary, operation, payload, directory=None):
         raise ValueError(
             "ledger rejected evidence: " + result.stderr.decode(errors="replace")[-1000:]
         )
-    return json.loads(result.stdout)
+    return _loads_strict_json_object(result.stdout, context=f"ledger {operation} stdout")
 
 
 def verify_bundle(bundle, trust_path, pinned_trust_digest, binary):
@@ -303,7 +323,7 @@ def verify_bundle(bundle, trust_path, pinned_trust_digest, binary):
     trust_bytes = Path(trust_path).read_bytes()
     if digest(trust_bytes) != pinned_trust_digest:
         raise ValueError("trust root substitution")
-    trust = json.loads(trust_bytes)
+    trust = _loads_strict_json_object(trust_bytes, context="trust root")
     envelope = read_json(bundle / "grant.json")
     plan = read_json(bundle / "plan.json")
     signed_receipt = read_json(bundle / "receipt.json")
@@ -519,7 +539,9 @@ def run_demo(repo, output, binary, max_seconds):
                 "offline process verification failed: "
                 + verification.stderr.decode(errors="replace")[-1000:]
             )
-        verified = json.loads(verification.stdout)
+        verified = _loads_strict_json_object(
+            verification.stdout, context="offline verification stdout"
+        )
         write_json(output / "verification.json", verified)
         completed = True
         return verified

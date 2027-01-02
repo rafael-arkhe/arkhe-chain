@@ -18,18 +18,24 @@ Referências:
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
+from arkhe_rf.quantum_envelope import (
+    QuantumEnvelopeError,
+    build_codesign_budget,
+    build_timing_breakdown,
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
 
 from arkhe_quantum_validator.statevector_oracle import (
     QUANTUM_ENVELOPE_SCHEMA_VERSION,
     ProvenanceEnvelope,
     StatevectorOracleError,
-    compute_oracle_provenance_payload_sha256,
-    validate_oracle_envelope,
 )
 
 S2_ESTIMATOR_SIGNER_ID = "arkhe-quantum-validator-s2-estimator"
@@ -361,6 +367,7 @@ def estimate_s2_with_envelope(
             f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
         )
 
+    t_exec0 = time.perf_counter()
     result = estimate_purity_randomized_pauli(
         circuit,
         qubits_A,
@@ -371,6 +378,7 @@ def estimate_s2_with_envelope(
         shots_per_shadow=shots_per_shadow,
         seed=seed,
     )
+    t_post0 = time.perf_counter()
 
     openqasm3 = qasm3_dumps(circuit)
     if not openqasm3.endswith("\n"):
@@ -389,6 +397,21 @@ def estimate_s2_with_envelope(
     )
     resolved_signed_at = signed_at if signed_at is not None else _default_utc_timestamp()
     sdk_version = f"qiskit=={qiskit.__version__};numpy=={np.__version__}"
+    t_post1 = time.perf_counter()
+
+    physical_qubits = max(1, int(getattr(circuit, "num_qubits", len(qubits_A))))
+    timing_breakdown = build_timing_breakdown(
+        t_preparation_s=0.0,
+        t_encoding_s=0.0,
+        t_execution_s=max(0.0, t_post0 - t_exec0),
+        t_mitigation_s=0.0,
+        t_postprocessing_s=max(0.0, t_post1 - t_post0),
+    )
+    codesign_budget = build_codesign_budget(
+        physical_qubits=physical_qubits,
+        logical_qubits=physical_qubits,
+        code_distance=1,
+    )
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
@@ -415,14 +438,19 @@ def estimate_s2_with_envelope(
             "qubits_A": list(qubits_A),
             "shots_per_shadow": shots_per_shadow,
             "estimator": "brydges_elben_2body_swap",
+            "timing_breakdown": timing_breakdown,
+            "codesign_budget": codesign_budget,
         },
     }
 
-    digest = compute_oracle_provenance_payload_sha256(envelope)
+    digest = compute_provenance_payload_sha256(envelope)
     envelope["provenance_signature"]["payload_sha256"] = digest
     envelope["provenance_signature"]["signature_hex"] = digest
 
-    validated = validate_oracle_envelope(envelope)
+    try:
+        validated = validate_quantum_execution_envelope(envelope)
+    except QuantumEnvelopeError as exc:
+        raise StatevectorOracleError(str(exc)) from exc
     provenance = ProvenanceEnvelope(
         envelope=validated,
         openqasm3=openqasm3,

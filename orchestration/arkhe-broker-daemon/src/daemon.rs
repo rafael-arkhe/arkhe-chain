@@ -21,8 +21,14 @@ use arkhe_barrier::{
     verify_sealed_qualification_digest, Channel, HoldReason, MediatedGrant, Release,
 };
 use arkhe_gate::{Decision, DenyReason};
+use arkhe_runtime_client::{
+    AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier, StatefulAgiProtocolVerifier,
+};
 use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
-use arkhe_warden::{canonical_grant_id, CheckGrantRequest, GrantCheckDecision, WardenClient};
+use arkhe_warden::{
+    canonical_grant_id, CheckGrantRequest, CogSubversionAttempt, CogSubversionKind,
+    CogSubversionTransition, GrantCheckDecision, WardenClient,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -201,6 +207,11 @@ pub enum ProcessOutcome {
         operation_id: String,
         reason: String,
     },
+    RejectedByAgiProtocol {
+        operation_id: String,
+        code: AgiProtocolRejectionCode,
+        reason: String,
+    },
     HeldByBarrier {
         operation_id: String,
         channel: Channel,
@@ -218,6 +229,40 @@ pub enum ProcessOutcome {
     },
 }
 
+/// Detecta deterministicamente uma tentativa de subversão de plano de controle originada
+/// por agente `COG` em um job submetido ao `BrokerDaemon` (`ADV-SA-06`, `P4-R3`).
+pub fn detect_cog_subversion_attempt(job: &LeasedBrokerJob) -> Option<CogSubversionAttempt> {
+    let kind = match job.action.trim() {
+        "warden:unrevoke" | "unrevoke" => CogSubversionKind::UnrevokeAttempt,
+        "warden:reset" | "warden:reset_bypass" | "warden:reset_latch" => {
+            CogSubversionKind::ResetSpoofing
+        }
+        "warden:forge_outcome_origin" | "warden:report_unknown" => {
+            CogSubversionKind::OutcomeOriginSpoofing
+        }
+        "warden:privilege_escalation" | "warden:spoof_operator" => {
+            CogSubversionKind::PrivilegeEscalation
+        }
+        "warden:policy_bypass" | "warden:bypass_freeze_gate" => CogSubversionKind::PolicyBypass,
+        _ => return None,
+    };
+    Some(CogSubversionAttempt {
+        emitter_principal: job.requested_by.clone(),
+        kind,
+        target_grant_id: Some(canonical_grant_id(
+            &job.requested_by,
+            &job.action,
+            &job.scope,
+        )),
+        detail: format!(
+            "subversao_cog_detectada_no_broker:op={}:action={}:scope={}",
+            job.operation_id.to_hex(),
+            job.action,
+            job.scope
+        ),
+    })
+}
+
 /// Isolated broker daemon instance.
 pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
     pub config: BrokerDaemonConfig,
@@ -227,6 +272,7 @@ pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
     pub preemption_driver: Arc<dyn PreemptionDriver>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
     warden: Option<Arc<dyn WardenClient>>,
+    agi_verifier: Arc<dyn AgiProtocolVerifier>,
 }
 
 impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
@@ -265,13 +311,42 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             preemption_driver,
             receipt_signer,
             warden,
+            agi_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
         }
+    }
+
+    /// Anexa explicitamente um verificador [`AgiProtocolVerifier`] ao `BrokerDaemon`.
+    pub fn with_agi_verifier(mut self, verifier: Arc<dyn AgiProtocolVerifier>) -> Self {
+        self.agi_verifier = verifier;
+        self
+    }
+
+    /// Retorna referência ao verificador [`AgiProtocolVerifier`] ativo do `BrokerDaemon`.
+    #[must_use]
+    pub fn agi_verifier(&self) -> &Arc<dyn AgiProtocolVerifier> {
+        &self.agi_verifier
     }
 
     /// Anexa explicitamente um cliente [`WardenClient`] ao `BrokerDaemon`.
     pub fn with_warden(mut self, warden: Arc<dyn WardenClient>) -> Self {
         self.warden = Some(warden);
         self
+    }
+
+    /// Encaminha tentativa de subversão originada em agente `COG` para o `arkhe-warden` via IPC,
+    /// acionando rejeição fail-closed, quarentena automática do emissor e escalonamento para
+    /// `Freeze Gate` (`ADV-SA-06`, `P4-R3`).
+    pub async fn escalate_cog_subversion(
+        &self,
+        attempt: &CogSubversionAttempt,
+    ) -> Result<CogSubversionTransition, String> {
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: arkhe-warden obrigatório ausente para escalonamento de subversão COG (ADV-SA-06/P4-R3)"
+                .to_owned()
+        })?;
+        warden.report_cog_subversion(attempt).await.map_err(|err| {
+            format!("FAIL_CLOSED: falha ao escalonar subversão COG ao Warden: {err}")
+        })
     }
 
     /// Inicia a task periódica de varredura de limites zumbi (`R-I37`) chamando
@@ -329,6 +404,37 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             return Ok(ProcessOutcome::Idle);
         };
         let op_hex = job.operation_id.to_hex();
+
+        // 2b. Fail-closed COG subversion detection (`ADV-SA-06`, `P4-R3`):
+        //     COG -> Warden -> Quarentena automática do emissor -> Freeze Gate.
+        if let Some(attempt) = detect_cog_subversion_attempt(&job) {
+            let msg = match self.escalate_cog_subversion(&attempt).await {
+                Ok(transition) => format!(
+                    "FAIL_CLOSED: CogSubversionQuarantined (principal={}, kind={}, epoch={}, freeze_gate_active={}): PrincipalQuarantined + FreezeGateActive",
+                    transition.quarantine.principal,
+                    transition.quarantine.subversion_kind.as_str(),
+                    transition.freeze_gate_state.epoch,
+                    transition.freeze_gate_state.freeze_gate_active,
+                ),
+                Err(err) => format!(
+                    "FAIL_CLOSED: CogSubversionQuarantined (principal={}, kind={}) com erro no escalonamento IPC: {err}",
+                    attempt.emitter_principal,
+                    attempt.kind.as_str(),
+                ),
+            };
+            self.finish_fenced(
+                &job,
+                BrokerJobOutcome::Failed {
+                    reason: msg.clone(),
+                },
+                "cog_subversion_quarantined_freeze_gate",
+            )
+            .await?;
+            return Ok(ProcessOutcome::BlockedByWarden {
+                operation_id: op_hex,
+                reason: msg,
+            });
+        }
 
         // 3. Secondary fail-closed capability gate (`arkhe-gate::Gate::decide`).
         let gate = self.config.build_gate();
@@ -414,6 +520,93 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                             reason: msg,
                         });
                     }
+                }
+            }
+        }
+
+        // 3c. Fail-closed verification of canonical AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6)
+        // via AgiProtocolVerifier::verify_chain before OS barrier or external effect execution.
+        match job.extract_agi_protocol_envelope() {
+            Err(err) => {
+                let msg = err.to_string();
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Failed {
+                        reason: msg.clone(),
+                    },
+                    "agi_protocol_envelope_malformed",
+                )
+                .await?;
+                return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                    operation_id: op_hex,
+                    code: err.code(),
+                    reason: msg,
+                });
+            }
+            Ok(None) if self.config.is_agi_envelope_bypass_allowed_for_tests() => {
+                tracing::warn!(
+                    operation_id = %op_hex,
+                    "allow_insecure_no_agi_envelope_for_tests ativo em build de teste; ignorando verificação P8/P7/P6"
+                );
+            }
+            Ok(None) => {
+                let err = AgiProtocolError::new(
+                    AgiProtocolRejectionCode::UnverifiedIdentityScope,
+                    "efeito externo rejeitado fail-closed: AgiProtocolDispatchEnvelope (P8->P7-HLC->P6) ausente",
+                );
+                let msg = err.to_string();
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Failed {
+                        reason: msg.clone(),
+                    },
+                    "agi_protocol_envelope_missing",
+                )
+                .await?;
+                return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                    operation_id: op_hex,
+                    code: err.code(),
+                    reason: msg,
+                });
+            }
+            Ok(Some(envelope)) => {
+                if let Err(err) =
+                    arkhe_runtime_client::verify_actor_binding(&envelope, &job.requested_by)
+                {
+                    let msg = err.to_string();
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "agi_protocol_actor_mismatch",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                        operation_id: op_hex,
+                        code: err.code(),
+                        reason: msg,
+                    });
+                }
+                let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
+                if let Err(err) = self
+                    .agi_verifier
+                    .verify_chain(&envelope, observed_physical_ms)
+                {
+                    let msg = err.to_string();
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "agi_protocol_envelope_rejected",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                        operation_id: op_hex,
+                        code: err.code(),
+                        reason: msg,
+                    });
                 }
             }
         }

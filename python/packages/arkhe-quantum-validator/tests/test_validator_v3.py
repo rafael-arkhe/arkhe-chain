@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
-import hashlib
+import copy
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import pytest
 import qiskit
+from arkhe_rf.quantum_envelope import (
+    QuantumEnvelopeError,
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
 from qiskit.quantum_info import Statevector
 
-from arkhe_quantum_validator.statevector_oracle import (
-    StatevectorOracleError,
-    compute_oracle_provenance_payload_sha256,
-    validate_oracle_envelope,
-)
+from arkhe_quantum_validator.statevector_oracle import StatevectorOracleError
 from arkhe_quantum_validator.validator_v3 import QuantumResilienceValidatorV3
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -29,26 +31,6 @@ def _load_schema_validator() -> jsonschema.Draft202012Validator:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
     return jsonschema.Draft202012Validator(schema)
-
-
-def _rust_parity_provenance_sha256(envelope: dict) -> str:
-    """Replica exatamente compute_provenance_payload_sha256 de arkhe-verify-core/src/quantum_envelope.rs."""
-    metadata = {
-        "authority_eligible": envelope["authority_eligible"],
-        "backend_name": envelope["backend_name"],
-        "calibration_timestamp": envelope["calibration_timestamp"],
-        "circuit_hash": envelope["circuit_hash"],
-        "circuit_ir_format": envelope["circuit_ir_format"],
-        "execution_regime": envelope["execution_regime"],
-        "noise_model_applied": envelope["noise_model_applied"],
-        "provider": envelope["provider"],
-        "schema_version": envelope["schema_version"],
-        "sdk_version": envelope["sdk_version"],
-        "seed": envelope["seed"],
-        "shots": envelope["shots"],
-    }
-    canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
 
 
 def _vector_from_bitstring(bitstring: str) -> list[float]:
@@ -105,6 +87,19 @@ def test_qiskit_decomposition_arbitrary_target() -> None:
         assert result["is_resilient"] is True
 
 
+def _strip_volatile_timing_from_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Remove apenas timing_breakdown real e assinatura dependente dele para comparar determinismo."""
+    cleaned = copy.deepcopy(result)
+    for key in ("quantum_execution_envelope", "execution_envelope"):
+        env = cleaned.get(key)
+        if isinstance(env, dict):
+            payload = env.get("payload")
+            if isinstance(payload, dict):
+                payload.pop("timing_breakdown", None)
+            env.pop("provenance_signature", None)
+    return cleaned
+
+
 def test_validate_custom_latent_vector_and_determinism() -> None:
     validator = QuantumResilienceValidatorV3(use_ancilla=False)
     latent_vector = [1, 0, 1, 0, 1, 0]
@@ -128,7 +123,13 @@ def test_validate_custom_latent_vector_and_determinism() -> None:
     assert first["marked_state"] == "101010"
     assert first["fidelity"] > 0.9
     assert first["is_resilient"] is True
-    assert first == second
+    assert "timing_breakdown" in first["quantum_execution_envelope"]["payload"]
+    assert "timing_breakdown" in second["quantum_execution_envelope"]["payload"]
+    assert (
+        first["quantum_execution_envelope"]["payload"]["codesign_budget"]
+        == second["quantum_execution_envelope"]["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_result(first) == _strip_volatile_timing_from_result(second)
 
 
 def test_validate_ancilla_default_target_succeeds() -> None:
@@ -147,7 +148,13 @@ def test_validate_ancilla_default_target_succeeds() -> None:
     assert first["decomposition"] == "ancilla"
     assert first["fidelity"] > 0.9
     assert first["is_resilient"] is True
-    assert first == second
+    assert "timing_breakdown" in first["quantum_execution_envelope"]["payload"]
+    assert "timing_breakdown" in second["quantum_execution_envelope"]["payload"]
+    assert (
+        first["quantum_execution_envelope"]["payload"]["codesign_budget"]
+        == second["quantum_execution_envelope"]["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_result(first) == _strip_volatile_timing_from_result(second)
 
 
 def test_validate_deterministic_with_seed() -> None:
@@ -234,12 +241,15 @@ def test_validator_emits_schema_valid_envelope_and_supports_noisy_regime() -> No
     env_ideal = ideal["quantum_execution_envelope"]
     assert ideal["execution_envelope"] == env_ideal
     schema_validator.validate(env_ideal)
-    validate_oracle_envelope(env_ideal)
-    expected_ideal_digest = _rust_parity_provenance_sha256(env_ideal)
+    validate_quantum_execution_envelope(env_ideal)
+    expected_ideal_digest = compute_provenance_payload_sha256(env_ideal)
     assert env_ideal["provenance_signature"]["payload_sha256"] == expected_ideal_digest
     assert env_ideal["provenance_signature"]["signature_hex"] == expected_ideal_digest
     assert env_ideal["provenance_signature"]["signer_id"] == "arkhe-quantum-validator-v3"
-    assert compute_oracle_provenance_payload_sha256(env_ideal) == expected_ideal_digest
+    tampered_ideal = copy.deepcopy(env_ideal)
+    tampered_ideal["payload"]["fidelity"] = 0.0
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256 divergente"):
+        validate_quantum_execution_envelope(tampered_ideal)
     assert env_ideal["execution_regime"] == "local_aer_ideal"
     assert env_ideal["provider"] == "qiskit_aer_simulator"
     assert env_ideal["backend_name"] == "aer_simulator"
@@ -273,10 +283,14 @@ def test_validator_emits_schema_valid_envelope_and_supports_noisy_regime() -> No
     env_noisy = noisy["quantum_execution_envelope"]
     assert noisy["execution_envelope"] == env_noisy
     schema_validator.validate(env_noisy)
-    validate_oracle_envelope(env_noisy)
-    expected_noisy_digest = _rust_parity_provenance_sha256(env_noisy)
+    validate_quantum_execution_envelope(env_noisy)
+    expected_noisy_digest = compute_provenance_payload_sha256(env_noisy)
     assert env_noisy["provenance_signature"]["payload_sha256"] == expected_noisy_digest
     assert env_noisy["provenance_signature"]["signature_hex"] == expected_noisy_digest
+    tampered_noisy = copy.deepcopy(env_noisy)
+    tampered_noisy["payload"]["fidelity"] = 0.0
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256 divergente"):
+        validate_quantum_execution_envelope(tampered_noisy)
     assert env_noisy["execution_regime"] == "local_aer_noisy"
     assert env_noisy["provider"] == "qiskit_aer_simulator"
     assert env_noisy["backend_name"] == "aer_simulator"
@@ -364,9 +378,9 @@ def test_validator_emits_schema_valid_ideal_envelope() -> None:
         envelope = result["execution_envelope"]
         assert result["quantum_execution_envelope"] == envelope
         schema_validator.validate(envelope)
-        validate_oracle_envelope(envelope)
+        validate_quantum_execution_envelope(envelope)
 
-        assert envelope["schema_version"] == "1.0.0"
+        assert envelope["schema_version"] == "1.1.0"
         assert envelope["execution_regime"] == "local_aer_ideal"
         assert envelope["provider"] == "qiskit_aer_simulator"
         assert envelope["backend_name"] == "aer_simulator"
@@ -381,7 +395,7 @@ def test_validator_emits_schema_valid_ideal_envelope() -> None:
         assert envelope["authority_eligible"] is False
 
         sig = envelope["provenance_signature"]
-        expected_digest = compute_oracle_provenance_payload_sha256(envelope)
+        expected_digest = compute_provenance_payload_sha256(envelope)
         assert sig["algorithm"] == "sha256-envelope-digest-v1"
         assert sig["payload_sha256"] == expected_digest
         assert sig["signature_hex"] == expected_digest

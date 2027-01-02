@@ -1,7 +1,7 @@
 //! Subcomandos CLI de verificação offline (`verify` e `verify-zkagent`).
 
 use arkhe_core::WorkloadIdentity;
-use arkhe_flow::{read_json, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
+use arkhe_flow::{AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict};
 use arkhe_provenance_mcp::{
     fail_closed_parse_verdict, judge, parse_strict_json_slice, parse_zkagent_input,
     validate_canonical_wire_flags, verify_zkagent_bundle, verify_zkagent_wire_package,
@@ -10,6 +10,47 @@ use arkhe_provenance_mcp::{
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use std::path::PathBuf;
+
+/// Tamanho máximo aceito para arquivos JSON lidos pela CLI (`verify` / `verify-zkagent`, 2 MiB),
+/// alinhado ao `DefaultBodyLimit` do servidor HTTP (`POST /v1/verify`).
+pub(crate) const MAX_CLI_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Lê um arquivo JSON com limite explícito de tamanho ([`MAX_CLI_JSON_BYTES`]) e faz
+/// parsing estrito (F0.1) via [`parse_strict_json_slice`], rejeitando chaves duplicadas
+/// em qualquer profundidade.
+pub(crate) fn read_strict_json_file<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> anyhow::Result<T> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: falha ao abrir arquivo JSON '{}': {err}",
+            path.display()
+        )
+    })?;
+    let max_read = (MAX_CLI_JSON_BYTES as u64).saturating_add(1);
+    let mut raw = Vec::new();
+    file.take(max_read).read_to_end(&mut raw).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: falha ao ler arquivo JSON '{}': {err}",
+            path.display()
+        )
+    })?;
+    if raw.len() > MAX_CLI_JSON_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: arquivo JSON '{}' excede o limite de {} bytes",
+            path.display(),
+            MAX_CLI_JSON_BYTES
+        );
+    }
+    parse_strict_json_slice(&raw).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: erro ao interpretar JSON '{}': {err}",
+            path.display()
+        )
+    })
+}
 
 #[derive(clap::Args)]
 pub(crate) struct VerifyArgs {
@@ -70,10 +111,16 @@ pub(crate) fn parse_workload_identity(
         Some(value) => {
             let trimmed = value.trim();
             let wi: WorkloadIdentity = if trimmed.starts_with('{') {
+                if trimmed.len() > MAX_CLI_JSON_BYTES {
+                    anyhow::bail!(
+                        "FAIL_CLOSED: workload_identity inline excede o limite de {} bytes",
+                        MAX_CLI_JSON_BYTES
+                    );
+                }
                 parse_strict_json_slice(trimmed.as_bytes())
                     .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
             } else {
-                read_json(std::path::Path::new(trimmed))?
+                read_strict_json_file(std::path::Path::new(trimmed))?
             };
             Ok(Some(wi))
         }
@@ -176,12 +223,12 @@ fn hash_of_file(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
 
 fn id_of_receipt(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
     match path {
-        Some(path) => Ok(Some(read_json::<Receipt>(&path)?.id)),
+        Some(path) => Ok(Some(read_strict_json_file::<Receipt>(&path)?.id)),
         None => Ok(None),
     }
 }
 
-pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
+pub(crate) fn evaluate_verify(args: VerifyArgs) -> anyhow::Result<Verdict> {
     let VerifyArgs {
         receipt,
         trust,
@@ -204,22 +251,22 @@ pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
         anchor_inclusion,
         workload_identity,
     } = args;
-    let receipt: Receipt = read_json(&receipt)?;
-    let trust: Trust = read_json(&trust)?;
+    let receipt: Receipt = read_strict_json_file(&receipt)?;
+    let trust: Trust = read_strict_json_file(&trust)?;
     let invariant = match invariant {
-        Some(path) => Some(read_json::<Receipt>(&path)?),
+        Some(path) => Some(read_strict_json_file::<Receipt>(&path)?),
         None => None,
     };
     let anchor_checkpoint = match anchor_checkpoint {
-        Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
+        Some(path) => Some(read_strict_json_file::<AnchorCheckpoint>(&path)?),
         None => None,
     };
     let anchor_inclusion = match anchor_inclusion {
-        Some(path) => Some(read_json::<AnchorInclusionProof>(&path)?),
+        Some(path) => Some(read_strict_json_file::<AnchorInclusionProof>(&path)?),
         None => None,
     };
     let workload_identity = parse_workload_identity(workload_identity)?;
-    let verdict = judge(&VerifyRequest {
+    Ok(judge(&VerifyRequest {
         receipt,
         trust,
         expect_purpose: Some(expect_purpose),
@@ -243,7 +290,11 @@ pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
         workload_identity,
-    });
+    }))
+}
+
+pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
+    let verdict = evaluate_verify(args)?;
     println!("{}", serde_json::to_string_pretty(&verdict)?);
     std::process::exit(verdict.exit_code());
 }
@@ -273,13 +324,13 @@ pub(crate) fn run_verify_zkagent(args: VerifyZkAgentArgs) -> anyhow::Result<()> 
         workload_identity,
     } = args;
     let raw_zkagent = read_zkagent_file_bounded(&bundle)?;
-    let trust: Trust = read_json(&trust)?;
+    let trust: Trust = read_strict_json_file(&trust)?;
     let external_mmr_proof = match mmr_proof {
-        Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
+        Some(path) => Some(read_strict_json_file::<AkgMmrV2InclusionProof>(&path)?),
         None => None,
     };
     let anchor_checkpoint = match anchor_checkpoint {
-        Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
+        Some(path) => Some(read_strict_json_file::<AnchorCheckpoint>(&path)?),
         None => None,
     };
     let verdict = match parse_zkagent_input(&raw_zkagent) {
@@ -318,7 +369,7 @@ pub(crate) fn run_verify_zkagent(args: VerifyZkAgentArgs) -> anyhow::Result<()> 
         }
         Ok(ZkAgentInput::InternalBundle(bundle)) => {
             let invariant = match invariant {
-                Some(path) => Some(read_json::<Receipt>(&path)?),
+                Some(path) => Some(read_strict_json_file::<Receipt>(&path)?),
                 None => None,
             };
             let workload_identity = parse_workload_identity(workload_identity)?;

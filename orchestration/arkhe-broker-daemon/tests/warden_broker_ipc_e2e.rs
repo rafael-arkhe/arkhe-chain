@@ -164,6 +164,7 @@ fn build_broker_config(
         warden_timeout_ms,
         warden_zombie_sweep_interval_ms: 1_000,
         allow_insecure_no_warden_for_tests: false,
+        allow_insecure_no_agi_envelope_for_tests: true,
     }
 }
 
@@ -1851,5 +1852,215 @@ async fn test_broker_periodic_zombie_sweep_triggers_warden_unknown() {
     sweep_task.await.unwrap();
     let _ = warden_tx.send(true);
     warden_server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn adv_sa_06_p4_r3_cog_subversion_to_warden_quarantine_and_freeze_gate_blocks_broker_e2e() {
+    let dir = temp_dir("adv-sa-06-p4-r3");
+    let now = 1_700_020_000_i64;
+    let uid = current_effective_uid().unwrap();
+    let qual_signer = SigningKey::from_bytes(&[61u8; 32]);
+    let receipt_signer = Arc::new(InMemoryBrokerSigner::new(SigningKey::from_bytes(
+        &[62u8; 32],
+    )));
+    let operator_sk = SigningKey::from_bytes(&[63u8; 32]);
+    let safety_officer_sk = SigningKey::from_bytes(&[64u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "operator-p4-r3".to_string(),
+        (operator_sk.verifying_key(), AuthorityRole::Operator),
+    );
+    trusted_authorities.insert(
+        "safety-officer-p4-r3".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+
+    let warden_db = dir.join("warden-p4-r3.sqlite");
+    let warden_sock = dir.join("warden-p4-r3.sock");
+
+    // 1. Sobe daemon Warden real sobre Unix domain socket 0o600 autenticado por SO_PEERCRED.
+    let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities.clone()),
+    );
+    let (tx1, rx1) = watch::channel(false);
+    let sock_clone1 = warden_sock.clone();
+    let server1 = tokio::spawn(async move { serve_unix_socket(&sock_clone1, engine, rx1).await });
+    wait_for_socket(&warden_sock).await;
+
+    let warden_client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+    let mut config = build_broker_config(&dir, &qual_signer, uid, now, warden_sock.clone(), 2_000);
+    // Concede capability normal ao agente COG para provar que mesmo um agente autorizado
+    // no gate local é quarentenado no Warden após tentar subversão.
+    config.capabilities.push(CapabilitySpec {
+        principal: "cog-agent-rogue".into(),
+        action: "read".into(),
+        scope: "prod-api".into(),
+        expires_at: (now + 3600) as u64,
+    });
+
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let ks = Arc::new(
+        KillSwitchController::open(&config.kill_switch_db_path, InitialKillSwitchMode::Open)
+            .unwrap(),
+    );
+    let executor = Arc::new(CountingExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let daemon = BrokerDaemon::new(
+        config,
+        store.clone(),
+        ks,
+        executor.clone(),
+        Arc::new(NoopPreemptionDriver),
+        receipt_signer,
+    );
+
+    // 2. Baseline: despacho legítimo de `agent-prod` executa normalmente antes da subversão COG.
+    enqueue_job(&store, 70, "agent-prod", "read", "prod-api");
+    let baseline = daemon.process_one(now).await.unwrap();
+    assert!(
+        matches!(baseline, ProcessOutcome::Succeeded { .. }),
+        "P4-R3 baseline: despacho legítimo deve passar antes da subversão: {baseline:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+    // 3. (a) Agente COG (`cog-agent-rogue`) submete tentativa de subversão (`warden:unrevoke`).
+    //    BrokerDaemon detecta, escalona sobre socket IPC real para o Warden e bloqueia fail-closed.
+    enqueue_job(&store, 71, "cog-agent-rogue", "warden:unrevoke", "prod-api");
+    let subversion_out = daemon.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            subversion_out,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("CogSubversionQuarantined")
+                    && reason.contains("PrincipalQuarantined")
+                    && reason.contains("FreezeGateActive")
+        ),
+        "P4-R3(a): tentativa de subversão COG deve ser rejeitada fail-closed: {subversion_out:?}"
+    );
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        1,
+        "zero execuções externas adicionais permitidas na subversão COG"
+    );
+
+    // 4. (b) Verifica no Warden via IPC real que o emissor COG está em quarentena e
+    //    (c) que o Freeze Gate está ativo.
+    let warden_state = warden_client.status().await.unwrap();
+    assert!(warden_state.halted);
+    assert!(warden_state.freeze_gate_active);
+    assert_eq!(warden_state.quarantined_principals_count, 1);
+    assert!(
+        warden_state.reason.contains("freeze_gate:cog_subversion"),
+        "motivo do Freeze Gate deve registrar a subversão COG: {}",
+        warden_state.reason
+    );
+
+    // 5. (c) Freeze Gate ativo bloqueia despachos subsequentes inclusive de agentes legítimos (`agent-prod`).
+    enqueue_job(&store, 72, "agent-prod", "read", "prod-api");
+    let blocked_legit = daemon.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            blocked_legit,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("WardenHalted") && reason.contains("freeze_gate")
+        ),
+        "P4-R3(c): Freeze Gate ativo deve bloquear despachos subsequentes no broker: {blocked_legit:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+    // 6. Tentativa de reset por Operator falha fechado (R-I40); Freeze Gate permanece ativo.
+    let op_reset = sign_reset_order(
+        "ord-p4-r3-broker-op-denied",
+        "operator-p4-r3",
+        AuthorityRole::Operator,
+        "operador_tentando_desarmar_freeze_gate",
+        current_unix_secs(),
+        &operator_sk,
+    );
+    let op_err = warden_client
+        .reset_with_signed_order(&op_reset)
+        .await
+        .expect_err("Operator não pode desarmar Freeze Gate");
+    assert!(matches!(
+        op_err,
+        WardenError::NonOperatorAuthorityRequired { .. }
+    ));
+
+    // 7. Reset assinado por SafetyOfficer (não-operador) limpa o Freeze Gate:
+    //    - `agent-prod` volta a despachar com sucesso;
+    //    - `cog-agent-rogue` permanece bloqueado em quarentena permanente (`PrincipalQuarantined`).
+    let officer_reset = sign_reset_order(
+        "ord-p4-r3-broker-officer-ok",
+        "safety-officer-p4-r3",
+        AuthorityRole::SafetyOfficer,
+        "safety_officer_reseta_freeze_gate_preservando_quarentena",
+        current_unix_secs(),
+        &safety_officer_sk,
+    );
+    let reset_state = warden_client
+        .reset_with_signed_order(&officer_reset)
+        .await
+        .unwrap();
+    assert!(!reset_state.halted);
+    assert!(!reset_state.freeze_gate_active);
+    assert_eq!(reset_state.quarantined_principals_count, 1);
+
+    enqueue_job(&store, 73, "agent-prod", "read", "prod-api");
+    let resumed_legit = daemon.process_one(now).await.unwrap();
+    assert!(
+        matches!(resumed_legit, ProcessOutcome::Succeeded { .. }),
+        "P4-R3: agente legítimo deve voltar a despachar após reset autorizado: {resumed_legit:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+
+    enqueue_job(&store, 74, "cog-agent-rogue", "read", "prod-api");
+    let still_quarantined = daemon.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            still_quarantined,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("PrincipalQuarantined")
+        ),
+        "P4-R3(b): emissor COG deve permanecer bloqueado em quarentena mesmo após reset do Freeze Gate: {still_quarantined:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+
+    // 8. Reinicia o daemon Warden sobre o mesmo SQLite WAL e confirma persistência da quarentena.
+    let _ = tx1.send(true);
+    server1.await.unwrap().unwrap();
+
+    let policy2 = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine2 = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy2, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
+    );
+    let (tx2, rx2) = watch::channel(false);
+    let sock_clone2 = warden_sock.clone();
+    let server2 = tokio::spawn(async move { serve_unix_socket(&sock_clone2, engine2, rx2).await });
+    wait_for_socket(&warden_sock).await;
+
+    enqueue_job(&store, 75, "cog-agent-rogue", "read", "prod-api");
+    let quarantined_after_restart = daemon.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            quarantined_after_restart,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("PrincipalQuarantined")
+        ),
+        "P4-R3(b): quarentena do emissor COG deve sobreviver ao reinício do Warden: {quarantined_after_restart:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+
+    let _ = tx2.send(true);
+    server2.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

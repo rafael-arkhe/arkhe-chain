@@ -646,6 +646,38 @@ pub struct AstDissociationCriteria {
     pub tau_status: TauEpistemicStatus,
 }
 
+impl AstDissociationCriteria {
+    /// Valida em modo fail-closed todos os limiares `f64` dos critérios de
+    /// dissociação funcional (finitude e domínio matemático válido).
+    pub fn validate(&self) -> Result<(), AstDissociationError> {
+        crate::validate_p_value_threshold(self.max_p_value, "criteria.max_p_value")
+            .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_unit_interval_threshold(
+            self.min_first_order_completion,
+            "criteria.min_first_order_completion",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_unit_interval_threshold(
+            self.max_first_order_drift,
+            "criteria.max_first_order_drift",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_positive_bounded_threshold(
+            self.min_correlation_drop,
+            2.0,
+            "criteria.min_correlation_drop",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        crate::validate_positive_bounded_threshold(
+            self.min_calibration_drop,
+            1.0,
+            "criteria.min_calibration_drop",
+        )
+        .map_err(AstDissociationError::InvalidConfig)?;
+        Ok(())
+    }
+}
+
 impl Default for AstDissociationCriteria {
     fn default() -> Self {
         Self {
@@ -698,14 +730,7 @@ impl AstDissociationConfig {
                 "steps_per_seed deve ser >= 8 para medir correlação e transições".into(),
             ));
         }
-        if !self.criteria.max_p_value.is_finite()
-            || self.criteria.max_p_value <= 0.0
-            || self.criteria.max_p_value >= 1.0
-        {
-            return Err(AstDissociationError::InvalidConfig(
-                "criteria.max_p_value deve estar no intervalo aberto (0.0, 1.0)".into(),
-            ));
-        }
+        self.criteria.validate()?;
         Ok(())
     }
 }
@@ -958,6 +983,7 @@ impl AstDissociationReport {
                 required,
             });
         }
+        criteria.validate()?;
 
         let fo_c: Vec<f64> = coupled
             .iter()

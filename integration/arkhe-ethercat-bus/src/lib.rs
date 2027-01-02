@@ -38,7 +38,8 @@ pub use barrier::{
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use daemon::{
-    DaemonConfig, DaemonError, EtherCatDaemonHandle, IPC_COMMAND_POOL_SLOTS,
+    DaemonConfig, DaemonError, EtherCatDaemonHandle, UdsServerLimits,
+    DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS, DEFAULT_MAX_IPC_CLIENTS, IPC_COMMAND_POOL_SLOTS,
     MAX_CONTROL_SLOTS_PER_TICK, MAX_STEP_ACTIONS_PER_TICK,
 };
 pub use ipc::{
@@ -74,9 +75,11 @@ pub use ros2_bridge::{
     DEFAULT_ROS2_NONCE_TTL_MS, MAX_ACTIVE_ROS2_NONCES, MAX_ROS2_COMMAND_AGE_NS,
     ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
+pub use safety_mcu::LocalSimMcuAuditSigner;
 pub use safety_mcu::{
-    safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
-    SafetyMcuEtherCatBridge,
+    safety_limits_from_actuator_map, FailClosedMcuAuditSigner, McuAuditSigner, McuAuditSignerError,
+    SafetyMcuBusError, SafetyMcuCycleReport, SafetyMcuEtherCatBridge,
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,

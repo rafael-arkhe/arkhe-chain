@@ -8,13 +8,11 @@ COPY . .
 
 RUN cargo build --release --locked -p arkhe-runtime --bin arkhe-runtime -p arkhe-safety-gateway --bin arkhe-safety-gateway
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
+FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /src/arkhe-chain/target/release/arkhe-runtime /usr/local/bin/arkhe-runtime
 COPY --from=builder /src/arkhe-chain/target/release/arkhe-safety-gateway /usr/local/bin/arkhe-safety-gateway
 
 USER 65532:65532
 EXPOSE 8788 50054 50055
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 CMD ["/usr/local/bin/arkhe-runtime", "--probe-readyz"]
 ENTRYPOINT ["/usr/local/bin/arkhe-runtime"]

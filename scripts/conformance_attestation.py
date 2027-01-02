@@ -20,13 +20,15 @@ import base64
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import subprocess
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -63,8 +65,94 @@ OID_FULCIO_SOURCE_REPOSITORY_URI = ObjectIdentifier("1.3.6.1.4.1.57264.1.12")
 OID_FULCIO_SOURCE_REPOSITORY_DIGEST = ObjectIdentifier("1.3.6.1.4.1.57264.1.13")
 OID_FULCIO_SOURCE_REPOSITORY_REF = ObjectIdentifier("1.3.6.1.4.1.57264.1.16")
 
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+ISO_UTC_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float`, rejeitando overflow IEEE-754 não-finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            "FAIL_CLOSED: literal numérico JSON não-finito (overflow IEEE-754) "
+            f"proibido pela disciplina AACA/F0.1: {token!r}"
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida pela disciplina AACA/F0.1"
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (literais e colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        if nfc_key in seen_nfc:
+            raise ValueError(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC "
+                f"proibida pela disciplina AACA/F0.1: {nfc_key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1) usando apenas stdlib."""
+    if not isinstance(raw_text, str):
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, "
+            f"obtido {type(raw_text).__name__}"
+        )
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+        ) from exc
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_float=_parse_strict_finite_float,
+    )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def utc_now_iso() -> str:
@@ -194,20 +282,16 @@ def extract_fulcio_oidc_claims(cert: x509.Certificate) -> dict[str, Any]:
     except x509.ExtensionNotFound:
         san_uris = []
 
-    issuer = (
-        _get_unrecognized_ext_str(cert, OID_FULCIO_ISSUER_V2)
-        or _get_unrecognized_ext_str(cert, OID_FULCIO_ISSUER_V1)
+    issuer = _get_unrecognized_ext_str(cert, OID_FULCIO_ISSUER_V2) or _get_unrecognized_ext_str(
+        cert, OID_FULCIO_ISSUER_V1
     )
     workflow_uri = (
-        san_uris[0]
-        if san_uris
-        else _get_unrecognized_ext_str(cert, OID_FULCIO_BUILD_SIGNER_URI)
+        san_uris[0] if san_uris else _get_unrecognized_ext_str(cert, OID_FULCIO_BUILD_SIGNER_URI)
     )
     source_repo_uri = _get_unrecognized_ext_str(cert, OID_FULCIO_SOURCE_REPOSITORY_URI)
-    source_repo_digest = (
-        _get_unrecognized_ext_str(cert, OID_FULCIO_SOURCE_REPOSITORY_DIGEST)
-        or _get_unrecognized_ext_str(cert, OID_FULCIO_GITHUB_WORKFLOW_SHA)
-    )
+    source_repo_digest = _get_unrecognized_ext_str(
+        cert, OID_FULCIO_SOURCE_REPOSITORY_DIGEST
+    ) or _get_unrecognized_ext_str(cert, OID_FULCIO_GITHUB_WORKFLOW_SHA)
     source_repo_ref = _get_unrecognized_ext_str(cert, OID_FULCIO_SOURCE_REPOSITORY_REF)
     runner_env = _get_unrecognized_ext_str(cert, OID_FULCIO_RUNNER_ENVIRONMENT)
 
@@ -235,7 +319,9 @@ def _verify_signature_with_cert(cert: x509.Certificate, sig_bytes: bytes, data: 
     elif isinstance(pub_key, rsa.RSAPublicKey):
         pub_key.verify(sig_bytes, data, padding.PKCS1v15(), hashes.SHA256())
     else:
-        raise ValueError(f"Tipo de chave pública não suportado no certificado Fulcio: {type(pub_key).__name__}")
+        raise ValueError(
+            f"Tipo de chave pública não suportado no certificado Fulcio: {type(pub_key).__name__}"
+        )
 
 
 def _verify_cert_signed_by_ca(leaf_cert: x509.Certificate, ca_cert: x509.Certificate) -> None:
@@ -268,8 +354,8 @@ def load_oidc_policy(path: Path) -> tuple[dict[str, Any], list[str]]:
     if not path.exists():
         return {}, [f"Registro de política OIDC ausente: {path}"]
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return {}, [f"Registro de política OIDC corrompido ({path}): {exc}"]
 
     if not isinstance(raw, dict):
@@ -305,7 +391,9 @@ def _extract_leaf_certificate(verification_material: dict[str, Any]) -> x509.Cer
                     raw_b64 = candidate
 
     if not raw_b64:
-        raise ValueError("verificationMaterial sem certificado X.509 Fulcio em 'certificate' ou 'x509CertificateChain'")
+        raise ValueError(
+            "verificationMaterial sem certificado X.509 Fulcio em 'certificate' ou 'x509CertificateChain'"
+        )
 
     der_bytes = base64.b64decode(raw_b64, validate=True)
     return x509.load_der_x509_certificate(der_bytes)
@@ -395,9 +483,7 @@ def verify_sigstore_conformance_bundle(
     policies = oidc_policy.get("policies")
     repo_policy = policies.get(expected_repository) if isinstance(policies, dict) else None
     if not isinstance(repo_policy, dict):
-        errors.append(
-            f"Repositório '{expected_repository}' não autorizado na política OIDC"
-        )
+        errors.append(f"Repositório '{expected_repository}' não autorizado na política OIDC")
         return None, provenance, errors
 
     allowed_components = repo_policy.get("components")
@@ -406,7 +492,9 @@ def verify_sigstore_conformance_bundle(
             f"Componente '{expected_component}' não autorizado na política OIDC para '{expected_repository}'"
         )
 
-    expected_repo_uri = repo_policy.get("source_repository_uri") or f"https://github.com/{expected_repository}"
+    expected_repo_uri = (
+        repo_policy.get("source_repository_uri") or f"https://github.com/{expected_repository}"
+    )
     actual_repo_uri = claims.get("source_repository_uri")
     if actual_repo_uri != expected_repo_uri:
         errors.append(
@@ -552,15 +640,13 @@ def verify_sigstore_conformance_bundle(
     try:
         _verify_signature_with_cert(leaf_cert, sig_bytes, pae_bytes)
     except InvalidSignature:
-        errors.append(
-            "Assinatura DSSE Sigstore INVÁLIDA (possível adulteração de conteúdo)"
-        )
+        errors.append("Assinatura DSSE Sigstore INVÁLIDA (possível adulteração de conteúdo)")
     except Exception as exc:
         errors.append(f"Erro ao verificar assinatura DSSE: {exc}")
 
     # 5. Decodificação do in-toto Statement v1 e validação do predicado
     try:
-        statement = json.loads(payload_bytes.decode("utf-8"))
+        statement = loads_strict_json(payload_bytes.decode("utf-8"))
     except Exception as exc:
         errors.append(f"Statement in-toto JSON inválido no payload DSSE: {exc}")
         return None, provenance, errors
@@ -596,9 +682,7 @@ def verify_sigstore_conformance_bundle(
     else:
         pred_age = (reference_now - pred_dt).total_seconds()
         if pred_age > max_age_seconds:
-            errors.append(
-                f"Atestação expirada (idade={int(pred_age)}s > TTL={max_age_seconds}s)"
-            )
+            errors.append(f"Atestação expirada (idade={int(pred_age)}s > TTL={max_age_seconds}s)")
         if pred_age < -max_clock_skew_seconds:
             errors.append(
                 f"Atestação com timestamp no futuro além do skew permitido "
@@ -691,9 +775,7 @@ def build_sigstore_bundle_for_testing(
             critical=True,
         )
         .add_extension(
-            x509.UnrecognizedExtension(
-                OID_FULCIO_ISSUER_V2, _encode_der_utf8_string(oidc_issuer)
-            ),
+            x509.UnrecognizedExtension(OID_FULCIO_ISSUER_V2, _encode_der_utf8_string(oidc_issuer)),
             critical=False,
         )
         .add_extension(
@@ -732,7 +814,7 @@ def build_sigstore_bundle_for_testing(
     leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
 
     canonical_predicate = json.dumps(
-        predicate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        predicate, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
     predicate_sha256 = hashlib.sha256(canonical_predicate).hexdigest()
 
@@ -748,7 +830,7 @@ def build_sigstore_bundle_for_testing(
         "predicate": predicate,
     }
     payload_bytes = json.dumps(
-        statement, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        statement, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
     pae = dsse_pae(DSSE_IN_TOTO_PAYLOAD_TYPE, payload_bytes)
     sig_bytes = leaf_key.sign(pae, ec.ECDSA(hashes.SHA256()))
@@ -766,7 +848,9 @@ def build_sigstore_bundle_for_testing(
                 },
                 "inclusionProof": {
                     "logIndex": "100001",
-                    "rootHash": base64.b64encode(hashlib.sha256(sig_bytes).digest()).decode("ascii"),
+                    "rootHash": base64.b64encode(hashlib.sha256(sig_bytes).digest()).decode(
+                        "ascii"
+                    ),
                     "treeSize": "100002",
                     "hashes": [],
                 },

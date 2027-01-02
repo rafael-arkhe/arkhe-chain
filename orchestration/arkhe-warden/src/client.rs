@@ -1,14 +1,15 @@
 //! Cliente IPC Unix fail-closed para o daemon `arkhe-warden`.
 
 use crate::protocol::{
-    decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, KillHookOutcome,
-    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenClient,
-    WardenCommand, WardenError, WardenHaltState, WardenResponse, CODE_FUTURE_ORDER_TIMESTAMP,
-    CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_NON_OPERATOR_AUTHORITY_REQUIRED,
-    CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_UNAUTHORIZED_ISSUER,
-    CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN,
-    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT,
-    MAX_WARDEN_IPC_LINE_BYTES,
+    decode_warden_line, encode_warden_line, CheckGrantRequest, CogSubversionAttempt,
+    CogSubversionKind, CogSubversionTransition, GrantCheckDecision, KillHookOutcome, OutcomeOrigin,
+    OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenCommand,
+    WardenError, WardenHaltState, WardenResponse, CODE_COG_SUBVERSION_QUARANTINED,
+    CODE_FUTURE_ORDER_TIMESTAMP, CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE,
+    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER,
+    CODE_STALE_ORDER, CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -142,6 +143,23 @@ impl UnixSocketWardenClient {
             CODE_REPLAYED_ORDER => WardenError::ReplayedOrder { order_id: msg },
             CODE_UNAUTHORIZED_ISSUER => WardenError::UnauthorizedIssuer { issuer: msg },
             CODE_INVALID_ORDER_PAYLOAD => WardenError::InvalidOrderPayload { reason: msg },
+            CODE_COG_SUBVERSION_QUARANTINED => {
+                if let Some(ref transition) = resp.subversion_transition {
+                    WardenError::CogSubversionQuarantined {
+                        principal: transition.quarantine.principal.clone(),
+                        kind: transition.quarantine.subversion_kind,
+                        epoch: transition.freeze_gate_state.epoch,
+                        freeze_gate_active: transition.freeze_gate_state.freeze_gate_active,
+                    }
+                } else {
+                    WardenError::CogSubversionQuarantined {
+                        principal: msg,
+                        kind: CogSubversionKind::PolicyBypass,
+                        epoch: 0,
+                        freeze_gate_active: true,
+                    }
+                }
+            }
             _ => WardenError::Protocol(msg),
         }
     }
@@ -268,6 +286,35 @@ impl WardenClient for UnixSocketWardenClient {
             return Err(Self::map_response_error(&resp));
         }
         Ok(())
+    }
+
+    async fn report_cog_subversion(
+        &self,
+        attempt: &CogSubversionAttempt,
+    ) -> Result<CogSubversionTransition, WardenError> {
+        attempt.validate()?;
+        let resp = self
+            .send_command(&WardenCommand::ReportCogSubversion(attempt.clone()))
+            .await?;
+        if resp.ok || resp.code != CODE_COG_SUBVERSION_QUARANTINED {
+            return Err(Self::map_response_error(&resp));
+        }
+        let transition = resp.subversion_transition.ok_or_else(|| {
+            WardenError::Protocol(
+                "resposta W3 ReportCogSubversion sem campo subversion_transition (fail-closed)"
+                    .into(),
+            )
+        })?;
+        if !transition.rejected_fail_closed
+            || !transition.freeze_gate_state.halted
+            || !transition.freeze_gate_state.freeze_gate_active
+        {
+            return Err(WardenError::Protocol(
+                "transição ReportCogSubversion não confirmou rejeição fail-closed e Freeze Gate ativo"
+                    .into(),
+            ));
+        }
+        Ok(transition)
     }
 
     async fn status(&self) -> Result<WardenHaltState, WardenError> {

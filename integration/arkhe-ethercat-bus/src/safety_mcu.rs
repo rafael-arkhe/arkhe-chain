@@ -23,8 +23,133 @@ use arkhe_safety_mcu::{
     CanFdCommandKind, CanFdIntentFrame, CycleOutcome, McuCommandError, SafetyMcuController,
     SignedContainmentEventFrame,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use thiserror::Error;
+
+/// Erro fail-closed retornado por backends de assinatura de auditoria do MCU ([`McuAuditSigner`]).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum McuAuditSignerError {
+    #[error(
+        "backend de assinatura de auditoria MCU (HSM/TPM ou proxy de hardware) indisponível em modo produção"
+    )]
+    BackendUnavailable,
+    #[error("falha ao provisionar chave de assinatura de auditoria MCU: {0}")]
+    ProvisioningFailed(String),
+    #[error("falha ao assinar payload de auditoria MCU: {0}")]
+    SigningFailed(String),
+}
+
+/// Contrato de assinatura de auditoria do MCU de segurança (`SafetyMcuEtherCatBridge`).
+///
+/// Substitui `ed25519_dalek::SigningKey` cru na construção de [`SafetyMcuEtherCatBridge`],
+/// permitindo injeção de backend HSM/TPM ou proxy de hardware em produção e restringindo
+/// chaves `SigningKey` locais em memória a `sim-test-only` / `test`.
+pub trait McuAuditSigner: Send + Sync {
+    /// Retorna a chave pública Ed25519 correspondente à identidade do MCU de segurança.
+    fn verifying_key(&self) -> Result<VerifyingKey, McuAuditSignerError>;
+
+    /// Assina um payload canônico de auditoria do MCU de segurança.
+    fn sign_audit_payload(&self, payload: &[u8]) -> Result<Signature, McuAuditSignerError>;
+
+    /// Provisiona a chave de assinatura do controlador embarcado STM32H7 quando suportado
+    /// pelo backend (ex.: simulação em memória ou proxy de hardware autenticado).
+    ///
+    /// Implementações fail-closed sem backend HSM/TPM conectado retornam
+    /// [`McuAuditSignerError::BackendUnavailable`].
+    fn provision_controller_signing_key(&self) -> Result<SigningKey, McuAuditSignerError>;
+}
+
+/// Assinador fail-closed padrão para produção quando nenhum backend HSM/TPM ou proxy
+/// de hardware foi injetado explicitamente.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailClosedMcuAuditSigner;
+
+impl McuAuditSigner for FailClosedMcuAuditSigner {
+    fn verifying_key(&self) -> Result<VerifyingKey, McuAuditSignerError> {
+        Err(McuAuditSignerError::BackendUnavailable)
+    }
+
+    fn sign_audit_payload(&self, _payload: &[u8]) -> Result<Signature, McuAuditSignerError> {
+        Err(McuAuditSignerError::BackendUnavailable)
+    }
+
+    fn provision_controller_signing_key(&self) -> Result<SigningKey, McuAuditSignerError> {
+        Err(McuAuditSignerError::BackendUnavailable)
+    }
+}
+
+/// Assinador local baseado em `ed25519_dalek::SigningKey` em memória, restrito estritamente
+/// a builds de teste e simulação (`sim-test-only`).
+#[cfg(any(test, feature = "sim-test-only"))]
+#[derive(Clone)]
+pub struct LocalSimMcuAuditSigner {
+    signing_key: SigningKey,
+}
+
+#[cfg(any(test, feature = "sim-test-only"))]
+impl LocalSimMcuAuditSigner {
+    /// Constrói um assinador de simulação a partir de uma [`SigningKey`] explícita.
+    pub fn new(signing_key: SigningKey) -> Self {
+        Self { signing_key }
+    }
+
+    /// Constrói um assinador de simulação a partir de uma seed de 32 bytes.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    /// Gera um assinador efêmero por instância para simulação/testes, sem qualquer
+    /// chave estática hardcoded.
+    pub fn ephemeral_for_simulation() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static EPHEMERAL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        let mut seed = [0u8; 32];
+        #[cfg(unix)]
+        let filled_from_os = {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut seed))
+                .is_ok()
+        };
+        #[cfg(not(unix))]
+        let filled_from_os = false;
+
+        if !filled_from_os {
+            let seq = EPHEMERAL_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&pid.to_le_bytes());
+            hasher.update(&seq.to_le_bytes());
+            hasher.update(&nanos.to_le_bytes());
+            seed = *hasher.finalize().as_bytes();
+        }
+        Self::from_seed(seed)
+    }
+}
+
+#[cfg(any(test, feature = "sim-test-only"))]
+impl McuAuditSigner for LocalSimMcuAuditSigner {
+    fn verifying_key(&self) -> Result<VerifyingKey, McuAuditSignerError> {
+        Ok(self.signing_key.verifying_key())
+    }
+
+    fn sign_audit_payload(&self, payload: &[u8]) -> Result<Signature, McuAuditSignerError> {
+        use ed25519_dalek::Signer;
+        Ok(self.signing_key.sign(payload))
+    }
+
+    fn provision_controller_signing_key(&self) -> Result<SigningKey, McuAuditSignerError> {
+        Ok(self.signing_key.clone())
+    }
+}
 
 /// Error returned by the [`SafetyMcuEtherCatBridge`].
 #[derive(Debug, Error)]
@@ -33,6 +158,8 @@ pub enum SafetyMcuBusError {
     McuRejected(McuCommandError),
     #[error("invalid authorized step request: {0}")]
     InvalidStepRequest(String),
+    #[error("erro no assinador de auditoria do MCU de segurança: {0}")]
+    AuditSigner(#[from] McuAuditSignerError),
     #[error("EtherCAT master error: {0}")]
     Master(#[from] MasterError),
 }
@@ -78,17 +205,27 @@ pub struct SafetyMcuEtherCatBridge<T: RedundantRingTransport> {
 }
 
 impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
-    /// Construct a bridge with immutable 33-DOF per-joint limits derived from `EtherCatMaster`.
+    /// Constrói a ponte com limites imutáveis de 33 DOF derivados de `EtherCatMaster`
+    /// e assinador de auditoria injetado via [`McuAuditSigner`] (fail-closed).
     pub fn new(
         mut master: EtherCatMaster<T>,
-        mcu_signing_key: SigningKey,
+        audit_signer: &dyn McuAuditSigner,
         governance_verifying_key: VerifyingKey,
-    ) -> Self {
+    ) -> Result<Self, SafetyMcuBusError> {
+        let expected_vk = audit_signer.verifying_key()?;
+        let mcu_signing_key = audit_signer.provision_controller_signing_key()?;
+        if mcu_signing_key.verifying_key() != expected_vk {
+            return Err(SafetyMcuBusError::AuditSigner(
+                McuAuditSignerError::ProvisioningFailed(
+                    "chave pública provisionada diverge de McuAuditSigner::verifying_key()".into(),
+                ),
+            ));
+        }
         master.set_external_watchdog_managed(true);
         let limits = safety_limits_from_actuator_map(master.actuator_map());
         let mcu =
             SafetyMcuController::new_stm32h7(limits, mcu_signing_key, governance_verifying_key);
-        Self {
+        Ok(Self {
             mcu,
             master,
             clamped_scratch: [ClampedJointCommand::default(); DOF_COUNT],
@@ -96,7 +233,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             double_link_fault_latched: false,
             deenergized_preempted: false,
             heartbeat_seq: 0,
-        }
+        })
     }
 
     /// Registra heartbeat de cliente no MCU de segurança (suprimido se houver falha dupla de enlace).
@@ -405,10 +542,11 @@ mod tests {
 
     #[test]
     fn safety_mcu_bridge_rejects_unverified_or_stale_dual_channel_torque() {
-        let mcu_key = SigningKey::from_bytes(&[0x51; 32]);
+        let mcu_signer = LocalSimMcuAuditSigner::from_seed([0x51; 32]);
         let gov_key = SigningKey::from_bytes(&[0x52; 32]);
         let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-        let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+        let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+            .expect("assinador de simulação deve construir SafetyMcuEtherCatBridge");
         bridge.reset_after_operator_reconciliation();
 
         let intent_digest = [0x99; 32];
@@ -489,5 +627,23 @@ mod tests {
             ))
         ));
         assert!(!bridge.mcu().is_contactor_energized());
+    }
+
+    #[test]
+    fn safety_mcu_bridge_fails_closed_with_fail_closed_audit_signer() {
+        let gov_key = SigningKey::from_bytes(&[0x53; 32]);
+        let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let err = match SafetyMcuEtherCatBridge::new(
+            master,
+            &FailClosedMcuAuditSigner,
+            gov_key.verifying_key(),
+        ) {
+            Ok(_) => panic!("FailClosedMcuAuditSigner deve falhar fechado sem backend HSM/TPM"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            SafetyMcuBusError::AuditSigner(McuAuditSignerError::BackendUnavailable)
+        ));
     }
 }

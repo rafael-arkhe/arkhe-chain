@@ -240,6 +240,10 @@ struct ActivateRequest {
 fn parse_creem_license(body: &[u8]) -> Result<CreemLicense, &'static str> {
     let value = parse_json_value_no_duplicate_keys(body).map_err(|err| match err {
         StrictJsonParseError::DuplicateKey(_) => "duplicate JSON key in provider response",
+        StrictJsonParseError::MaxDepthExceeded { .. } => {
+            "provider response JSON exceeds maximum depth"
+        }
+        StrictJsonParseError::TrailingData(_) => "trailing data in provider response JSON",
         StrictJsonParseError::Syntax(_) => "invalid JSON in provider response",
     })?;
     serde_json::from_value(value).map_err(|_| "unexpected provider response")
@@ -299,6 +303,12 @@ where
         let value = parse_json_value_no_duplicate_keys(&bytes).map_err(|err| match err {
             StrictJsonParseError::DuplicateKey(_) => {
                 refuse(StatusCode::BAD_REQUEST, "duplicate JSON key")
+            }
+            StrictJsonParseError::MaxDepthExceeded { .. } => {
+                refuse(StatusCode::BAD_REQUEST, "JSON nesting depth exceeded")
+            }
+            StrictJsonParseError::TrailingData(_) => {
+                refuse(StatusCode::BAD_REQUEST, "trailing data in JSON payload")
             }
             StrictJsonParseError::Syntax(_) => {
                 refuse(StatusCode::BAD_REQUEST, "invalid JSON payload")

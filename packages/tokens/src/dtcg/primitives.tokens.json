@@ -94,6 +94,32 @@
       "govtech-accent-ink": { "$type": "color", "$value": "#14532d" },
       "govtech-sidebar-indicator": { "$type": "color", "$value": "#86efac" },
       "govtech-sidebar-badge": { "$type": "color", "$value": "#166534" }
+    },
+    "craft": {
+      "chart-dark-surface": { "$type": "color", "$value": "#0b1220" },
+      "chart-dark-border": { "$type": "color", "$value": "#5b7390" },
+      "chart-dark-gridline": { "$type": "color", "$value": "#5c738f" },
+      "chart-dark-axis": { "$type": "color", "$value": "#94a3b8" },
+      "chart-dark-primary": { "$type": "color", "$value": "#38bdf8" },
+      "chart-dark-secondary": { "$type": "color", "$value": "#2dd4bf" },
+      "chart-dark-success": { "$type": "color", "$value": "#34d399" },
+      "chart-dark-warning": { "$type": "color", "$value": "#fbbf24" },
+      "chart-dark-danger": { "$type": "color", "$value": "#f87171" },
+      "skeleton-dark-base": { "$type": "color", "$value": "#162235" },
+      "skeleton-dark-highlight": { "$type": "color", "$value": "#243652" },
+      "skeleton-dark-border": { "$type": "color", "$value": "#5b7390" },
+      "chart-light-surface": { "$type": "color", "$value": "#f8fafc" },
+      "chart-light-border": { "$type": "color", "$value": "#5b768c" },
+      "chart-light-gridline": { "$type": "color", "$value": "#64748b" },
+      "chart-light-axis": { "$type": "color", "$value": "#475569" },
+      "chart-light-primary": { "$type": "color", "$value": "#0369a1" },
+      "chart-light-secondary": { "$type": "color", "$value": "#0f766e" },
+      "chart-light-success": { "$type": "color", "$value": "#047857" },
+      "chart-light-warning": { "$type": "color", "$value": "#b45309" },
+      "chart-light-danger": { "$type": "color", "$value": "#b91c1c" },
+      "skeleton-light-base": { "$type": "color", "$value": "#e2e8f0" },
+      "skeleton-light-highlight": { "$type": "color", "$value": "#cbd5e1" },
+      "skeleton-light-border": { "$type": "color", "$value": "#5b768c" }
     }
   },
   "typography": {

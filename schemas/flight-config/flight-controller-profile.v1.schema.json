@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/flight-config/flight-controller-profile.v1.schema.json",
   "title": "Perfil de Controlador de Voo FPV (Betaflight / iNav)",
-  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR e modo ARM configurado em AUX1.",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR1234, modo ARM configurado em AUX1 e, para `firmware.family == \"Betaflight\"` (independentemente de `source_format`), UART Serial RX ativa e protocolo de motor DShot.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -21,6 +21,7 @@
     "source_format": {
       "type": "string",
       "enum": [
+        "betaflight_diff_all",
         "diff_all",
         "manual_json"
       ],
@@ -32,6 +33,16 @@
     "receiver": {
       "$ref": "#/$defs/receiver_config"
     },
+    "motor_protocol": {
+      "type": "string",
+      "enum": [
+        "DSHOT150",
+        "DSHOT300",
+        "DSHOT600",
+        "DSHOT1200"
+      ],
+      "description": "Protocolo digital DShot obrigatório para acionamento de ESC/motores (Etapa 5)."
+    },
     "failsafe": {
       "$ref": "#/$defs/failsafe_config"
     },
@@ -42,6 +53,44 @@
       "$ref": "#/$defs/battery_config"
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "firmware": {
+            "properties": {
+              "family": {
+                "const": "Betaflight"
+              }
+            },
+            "required": [
+              "family"
+            ]
+          }
+        },
+        "required": [
+          "firmware"
+        ]
+      },
+      "then": {
+        "required": [
+          "motor_protocol"
+        ],
+        "properties": {
+          "receiver": {
+            "required": [
+              "serial_rx_uarts"
+            ],
+            "properties": {
+              "serial_rx_uarts": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "firmware_info": {
       "type": "object",
@@ -77,7 +126,8 @@
       "additionalProperties": false,
       "required": [
         "protocol",
-        "channel_map"
+        "channel_map",
+        "aux_channel_order"
       ],
       "properties": {
         "protocol": {
@@ -88,7 +138,21 @@
         "channel_map": {
           "type": "string",
           "const": "AETR",
-          "description": "Ordem canônica de canais exigida (Aileron, Elevator, Throttle, Rudder)."
+          "description": "Ordem canônica dos 4 canais primários exigida (Aileron, Elevator, Throttle, Rudder)."
+        },
+        "aux_channel_order": {
+          "type": "string",
+          "const": "1234",
+          "description": "Ordem canônica dos 4 canais auxiliares (AUX1..AUX4) em `map AETR1234`, impedindo remapeamento silencioso de AUX."
+        },
+        "serial_rx_uarts": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uniqueItems": true,
+          "description": "Lista ordenada de índices de portas UART com bit `Serial RX` (bitmask 64) ativo sob estado last-write-wins."
         }
       }
     },

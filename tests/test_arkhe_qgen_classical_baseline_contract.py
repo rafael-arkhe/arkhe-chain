@@ -2,20 +2,28 @@
 
 Guardrail mecânico:
   - A remoção, ausência, truncamento, corrupção ou promoção prematura de qualquer trava em
-    `docs/contracts/ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1.md` falha esta suíte
+    `docs/contracts/ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1.md` ou no schema
+    `docs/contracts/ARKHE-QGEN-CLASSICAL-BASELINE-MANIFEST-001.schema.json` falha esta suíte
     imediatamente.
 """
 
 from __future__ import annotations
 
+import copy
+import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = (
     REPO_ROOT / "docs" / "contracts" / "ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1.md"
+)
+SCHEMA_PATH = (
+    REPO_ROOT / "docs" / "contracts" / "ARKHE-QGEN-CLASSICAL-BASELINE-MANIFEST-001.schema.json"
 )
 
 CONTRACT_ID = "ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1"
@@ -576,4 +584,266 @@ def test_validator_rejects_missing_coordinate_mixing_prohibition() -> None:
     errors = validate_contract_text(corrupted)
     assert any("GRCh38 e T2T-CHM13" in err for err in errors), (
         f"Remoção da proibição de mistura de coordenadas deveria falhar, obtido: {errors}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Validação JSON Schema Draft 2020-12 fail-closed de baseline_manifest.json
+# ---------------------------------------------------------------------------
+
+
+def _load_baseline_manifest_schema(path: Path = SCHEMA_PATH) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Schema JSON obrigatório ausente: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _iter_object_schemas(node: Any, path: str = "$") -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(node, dict):
+        if node.get("type") == "object":
+            found.append((path, node))
+        for key, value in node.items():
+            found.extend(_iter_object_schemas(value, f"{path}.{key}"))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            found.extend(_iter_object_schemas(item, f"{path}[{idx}]"))
+    return found
+
+
+def _build_valid_baseline_manifest(
+    pipeline_id: str = "QGEN-CLASSICAL-DV-001",
+    outcome_state: str = "INDETERMINATE_EXECUTION_NOT_PERFORMED",
+) -> dict[str, Any]:
+    if pipeline_id == "QGEN-CLASSICAL-DV-001":
+        tool_versions: dict[str, str] = {
+            "bwa_mem2": "BWA-MEM2 2.3",
+            "samtools": "SAMtools 1.25",
+            "htslib": "HTSlib 1.25",
+            "bcftools": "BCFtools 1.25",
+            "deepvariant": "DeepVariant 1.10.0",
+            "deepvariant_model_type": "MODEL_TYPE=WGS",
+            "happy": "PENDING_PIN",
+            "tool_versions_status": "CANDIDATE",
+        }
+    else:
+        tool_versions = {
+            "bwa_mem2": "BWA-MEM2 2.3",
+            "samtools": "SAMtools 1.25",
+            "gatk_haplotypecaller": "GATK HaplotypeCaller 4.7.0.0",
+            "happy": "PENDING_PIN",
+            "tool_versions_status": "CANDIDATE",
+        }
+
+    return {
+        "schema_version": "arkhe.qgen.classical-baseline-manifest.v0.1",
+        "contract_id": CONTRACT_ID,
+        "research_question_id": RESEARCH_QUESTION_ID,
+        "pipeline_id": pipeline_id,
+        "run_id": f"draft-{pipeline_id.lower()}-001",
+        "execution_status": "NOT_PERFORMED",
+        "outcome_state": outcome_state,
+        "timestamp_utc_start": "NOT_PERFORMED",
+        "timestamp_utc_end": "NOT_PERFORMED",
+        "sample_id": "HG002/NA24385",
+        "coverage_target": "APPROXIMATELY_30X",
+        "fastq_r1_uri": "NOT_PINNED",
+        "fastq_r1_sha256": "NOT_AVAILABLE",
+        "fastq_r2_uri": "NOT_PINNED",
+        "fastq_r2_sha256": "NOT_AVAILABLE",
+        "reference_assembly_id": "GRCh38",
+        "reference_fasta_sha256": "NOT_AVAILABLE",
+        "truth_set_id": "GIAB_V4.2.1",
+        "truth_vcf_sha256": "NOT_AVAILABLE",
+        "truth_bed_sha256": "NOT_AVAILABLE",
+        "workflow_engine_id_and_version": "NOT_SELECTED",
+        "tool_versions_manifest": tool_versions,
+        "container_image_digests": {
+            "status": "NOT_PINNED",
+            "pinned_count": 0,
+        },
+        "evaluator_happy_version_and_digest": "PENDING_PIN",
+        "target_environment_profile": {
+            "platform_profile": "ARKHE_LINUX_TARGET",
+            "os": "UBUNTU_26.04_LTS",
+            "arch": "AMD64",
+            "isolation": "OCI_CONTAINERIZED",
+            "cpu": "16 vCPU",
+            "ram": "64 GiB RAM",
+            "storage": "500 GB",
+            "cross_assembly_mixing_prohibited": True,
+            "prohibited_reference_assemblies": ["T2T-CHM13", "T2T-HG002 v1.1"],
+        },
+        "accuracy_metrics_summary": {
+            "results_status": "NONE",
+            "primary_metrics": {
+                "Precision": "NOT_COMPUTED",
+                "Recall": "NOT_COMPUTED",
+                "F1": "NOT_COMPUTED",
+            },
+            "complementary_metrics": {code: "NOT_COMPUTED" for code in COMPLEMENTARY_METRIC_CODES},
+        },
+        "computational_metrics_summary": {
+            "results_status": "NONE",
+            "resource_metrics": {code: "NOT_COMPUTED" for code in COMPUTATIONAL_METRIC_CODES},
+        },
+    }
+
+
+def test_baseline_manifest_schema_exists_is_draft_2020_12_and_strictly_closed() -> None:
+    """Valida meta-schema Draft 2020-12, 27 campos M-01..M-27 e additionalProperties: false."""
+    schema = _load_baseline_manifest_schema()
+    assert schema.get("$schema") == "https://json-schema.org/draft/2020-12/schema"
+    Draft202012Validator.check_schema(schema)
+
+    assert tuple(schema["required"]) == MANIFEST_FIELDS
+    assert len(schema["required"]) == 27
+    assert schema["$defs"]["indeterminate_outcome_state"]["enum"] == list(
+        INDETERMINATE_OUTCOME_STATES
+    )
+    assert schema["$defs"]["failure_outcome_state"]["enum"] == list(FAILURE_OUTCOME_STATES)
+    assert schema["$defs"]["positive_outcome_state"]["enum"] == list(POSITIVE_OUTCOME_STATES)
+
+    object_nodes = _iter_object_schemas(schema)
+    assert len(object_nodes) >= 10
+    for node_path, node in object_nodes:
+        assert node.get("additionalProperties") is False, (
+            f"{SCHEMA_PATH.name}:{node_path} deve declarar `additionalProperties: false`."
+        )
+
+    raw_schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+    assert not HEX_64_PATTERN.search(raw_schema_text), (
+        "Schema de baseline_manifest.json não deve conter hashes SHA-256 presumidos."
+    )
+
+
+def test_missing_baseline_manifest_schema_fails_closed(tmp_path: Path) -> None:
+    """Simula remoção do schema de baseline_manifest.json e confirma falha imediata."""
+    missing = tmp_path / SCHEMA_PATH.name
+    with pytest.raises(FileNotFoundError):
+        _load_baseline_manifest_schema(missing)
+
+
+@pytest.mark.parametrize("pipeline_id", ["QGEN-CLASSICAL-DV-001", "QGEN-CLASSICAL-GATK-001"])
+@pytest.mark.parametrize("outcome_state", INDETERMINATE_OUTCOME_STATES)
+def test_baseline_manifest_schema_accepts_valid_draft_fixtures(
+    pipeline_id: str,
+    outcome_state: str,
+) -> None:
+    """Fixtures positivas dos dois pipelines e dos 5 estados INDETERMINATE_* passam validação."""
+    validator = Draft202012Validator(_load_baseline_manifest_schema())
+    payload = _build_valid_baseline_manifest(
+        pipeline_id=pipeline_id,
+        outcome_state=outcome_state,
+    )
+    errors = list(validator.iter_errors(payload))
+    assert not errors, f"Fixture positiva deveria passar, mas falhou: {errors}"
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "schema_version",
+        "pipeline_id",
+        "reference_assembly_id",
+        "truth_set_id",
+        "computational_metrics_summary",
+    ],
+)
+def test_baseline_manifest_schema_rejects_missing_required_field(missing_field: str) -> None:
+    """Omissão de qualquer campo obrigatório M-01..M-27 é rejeitada em modo fail-closed."""
+    validator = Draft202012Validator(_load_baseline_manifest_schema())
+    payload = _build_valid_baseline_manifest()
+    del payload[missing_field]
+    errors = list(validator.iter_errors(payload))
+    assert any(err.validator == "required" for err in errors), (
+        f"Ausência de {missing_field} deveria falhar validação required."
+    )
+
+
+@pytest.mark.parametrize(
+    "nested_path",
+    [
+        (),
+        ("tool_versions_manifest",),
+        ("container_image_digests",),
+        ("target_environment_profile",),
+        ("accuracy_metrics_summary",),
+        ("accuracy_metrics_summary", "primary_metrics"),
+        ("accuracy_metrics_summary", "complementary_metrics"),
+        ("computational_metrics_summary",),
+        ("computational_metrics_summary", "resource_metrics"),
+    ],
+)
+def test_baseline_manifest_schema_rejects_additional_properties_everywhere(
+    nested_path: tuple[str, ...],
+) -> None:
+    """Propriedades extras são bloqueadas em todos os níveis de objeto."""
+    validator = Draft202012Validator(_load_baseline_manifest_schema())
+    payload = _build_valid_baseline_manifest()
+    target: dict[str, Any] = payload
+    for key in nested_path:
+        target = target[key]
+    target["unexpected_extra_field"] = "injected"
+
+    errors = list(validator.iter_errors(payload))
+    assert any(err.validator == "additionalProperties" for err in errors), (
+        f"Propriedade extra em {'.'.join(nested_path) or '$'} deveria ser rejeitada."
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_path", "bad_value"),
+    [
+        (("reference_assembly_id",), "T2T-CHM13"),
+        (("reference_assembly_id",), "T2T-HG002 v1.1"),
+        (("truth_set_id",), "GIAB_V5.0Q"),
+        (("target_environment_profile", "cross_assembly_mixing_prohibited"), False),
+        (("execution_status",), "PERFORMED"),
+        (("outcome_state",), "PIPELINE_VALIDATED_WITHIN_SCOPE"),
+        (("outcome_state",), "REPRODUCED_WITHIN_TOLERANCE"),
+        (("workflow_engine_id_and_version",), "Nextflow 25.04"),
+        (("evaluator_happy_version_and_digest",), "hap.py 0.3.15"),
+        (("fastq_r1_sha256",), "a" * 64),
+        (("fastq_r2_sha256",), "b" * 64),
+        (("reference_fasta_sha256",), "c" * 64),
+        (("truth_vcf_sha256",), "d" * 64),
+        (("truth_bed_sha256",), "e" * 64),
+        (("container_image_digests", "status"), "PINNED"),
+        (("accuracy_metrics_summary", "results_status"), "AVAILABLE"),
+        (("computational_metrics_summary", "results_status"), "AVAILABLE"),
+    ],
+)
+def test_baseline_manifest_schema_rejects_mixing_promotion_and_presumed_hashes(
+    field_path: tuple[str, ...],
+    bad_value: Any,
+) -> None:
+    """Schema bloqueia mistura GRCh38/T2T, promoção prematura e hashes SHA-256 presumidos."""
+    validator = Draft202012Validator(_load_baseline_manifest_schema())
+    payload = _build_valid_baseline_manifest()
+    target: dict[str, Any] = payload
+    for key in field_path[:-1]:
+        target = target[key]
+    target[field_path[-1]] = bad_value
+
+    errors = list(validator.iter_errors(payload))
+    assert errors, f"Mutação {'.'.join(field_path)}={bad_value!r} deveria falhar validação."
+
+
+def test_baseline_manifest_schema_rejects_pipeline_tool_manifest_mismatch() -> None:
+    """Schema impede parear pipeline_id de DeepVariant com tool_versions_manifest de GATK e vice-versa."""
+    validator = Draft202012Validator(_load_baseline_manifest_schema())
+    dv_payload = _build_valid_baseline_manifest("QGEN-CLASSICAL-DV-001")
+    gatk_payload = _build_valid_baseline_manifest("QGEN-CLASSICAL-GATK-001")
+
+    mismatched_dv = copy.deepcopy(dv_payload)
+    mismatched_dv["tool_versions_manifest"] = copy.deepcopy(gatk_payload["tool_versions_manifest"])
+    assert list(validator.iter_errors(mismatched_dv)), (
+        "DV com manifesto de ferramentas GATK deveria falhar validação."
+    )
+
+    mismatched_gatk = copy.deepcopy(gatk_payload)
+    mismatched_gatk["tool_versions_manifest"] = copy.deepcopy(dv_payload["tool_versions_manifest"])
+    assert list(validator.iter_errors(mismatched_gatk)), (
+        "GATK com manifesto de ferramentas DV deveria falhar validação."
     )

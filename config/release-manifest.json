@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "2dc57fde5ae689fdbf0f9e52b608d9d97e6d2a8d15f28100f54b901b2a7ce4b7"
+    "manifest_content_sha256": "1dd052464f50f67466c194e96495e5fb590bd21cd959ca574199a5f06916d871"
   },
   "interfaces": [
     {
@@ -163,22 +163,22 @@
           "id": "root-docker-compose",
           "path": "docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "c0c1d92f515081ffe6c356732e44c7d5bcc94b18101f4a62474862991588b4ce",
-          "size_bytes": 9683
+          "sha256": "be083122a793046e90d0d6427845555562d82e1a73248c5985a4fcf93aec2455",
+          "size_bytes": 9617
         },
         {
           "id": "ops-runtime-dockerfile",
           "path": "ops/runtime/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "7b66f46dd76e1402b919cdd3af91aa45a97ad5169dad4c0d55fdc1c4b459d356",
-          "size_bytes": 1377
+          "sha256": "441eabb864930e97ba7dbbe593829dc5af686b5decf004e92f41ab347f7aaa8f",
+          "size_bytes": 1315
         },
         {
           "id": "ops-mcp-dockerfile",
           "path": "ops/mcp/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "846c6f4ad3fc1bc2416e8becaaaaa18043dd4d0003645f8898f2e3428d801695",
-          "size_bytes": 398
+          "sha256": "3ca061dd852595e71b69768985dee8a91679052fc27a198d28a79334f63e2028",
+          "size_bytes": 333
         },
         {
           "id": "ops-health-agent-dockerfile",
@@ -212,8 +212,8 @@
           "id": "federation-runtime-dockerfile",
           "path": "deploy/federation/Dockerfile.arkhe-runtime",
           "kind": "dockerfile",
-          "sha256": "814924a04106a0c8c057fbaadd7fab78744ede0da6c17d28da0810e033f558d8",
-          "size_bytes": 794
+          "sha256": "896f5ac6aa7384e5bb47cd5a2d501b26f18c4bc3bc9f7dbc03c46ddeeb9dc1cc",
+          "size_bytes": 817
         }
       ],
       "smoke_test": {
@@ -250,8 +250,8 @@
           "id": "runtime-openapi",
           "path": "orchestration/arkhe-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "32fc9744f3b515b3209c5bd96759aab7dba0738a18efd55c4c3197d0e8860728",
-          "size_bytes": 33852
+          "sha256": "b2c54f776ead4d3a275955a7798e3d32c6ba0a67ff41224c699717d7922b01ca",
+          "size_bytes": 31365
         },
         {
           "id": "arkhe-ask-openapi",
@@ -319,8 +319,8 @@
           "id": "mcp-server-entrypoint",
           "path": "integrations/mcp-server/src/index.js",
           "kind": "mcp-server-source",
-          "sha256": "8b5c3392785e22613a53e051406a6ab15a33043af483ac1ca011d27142a39974",
-          "size_bytes": 13780
+          "sha256": "a7abfb3e4f4e3432e6156ef398dc509635d522120e29c17efaa49ed99e56dc53",
+          "size_bytes": 15147
         },
         {
           "id": "verify-mcp-package",
@@ -382,7 +382,7 @@
           "id": "runtime-client-rust-sdk",
           "path": "orchestration/arkhe-runtime-client/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "f553e2d74231a7e45c49fd9e2755d723786a1dc8a22367a56ba028a54ab94133",
+          "sha256": "90155f7e8cd6163fc4fadb2ea6afc5691b27f19e64380661e9c824cbfb931636",
           "size_bytes": 770
         },
         {

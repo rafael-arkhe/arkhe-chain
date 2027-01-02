@@ -19,10 +19,10 @@ from typing import Any, Literal, Protocol, runtime_checkable
 # Constantes de política, escopo e schemas canônicos (v0.6.16 / v0.6.17)
 # ---------------------------------------------------------------------------
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
-_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_HEX128_RE = re.compile(r"\A[0-9a-f]{128}\Z")
+_COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+_SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 POLICY_VERSION = "ocrh-policy-v0.6.16"
 AUTHORITY_SCOPE = "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM"
@@ -527,7 +527,7 @@ class SignedPlatformAttestation:
             raise IntegrityError(
                 f"INVALID_PLATFORM_ATTESTATION_PLATFORM_INFO ({self.platform_info!r})"
             )
-        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.match(self.commit_sha):
+        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.fullmatch(self.commit_sha):
             raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_COMMIT_SHA ({self.commit_sha!r})")
         if not isinstance(self.executed, bool):
             raise IntegrityError(f"PLATFORM_ATTESTATION_EXECUTED_MUST_BE_BOOL ({self.executed!r})")
@@ -535,13 +535,13 @@ class SignedPlatformAttestation:
             raise IntegrityError(f"PLATFORM_ATTESTATION_PASSED_MUST_BE_BOOL ({self.passed!r})")
         if self.passed and not self.executed:
             raise IntegrityError("PLATFORM_ATTESTATION_PASSED_WITHOUT_EXECUTION")
-        if not isinstance(self.lock_probe_sha256, str) or not _HEX64_RE.match(
+        if not isinstance(self.lock_probe_sha256, str) or not _HEX64_RE.fullmatch(
             self.lock_probe_sha256
         ):
             raise IntegrityError(
                 f"INVALID_PLATFORM_ATTESTATION_LOCK_PROBE_SHA256 ({self.lock_probe_sha256!r})"
             )
-        if not isinstance(self.signer_principal_id, str) or not _SAFE_ID_RE.match(
+        if not isinstance(self.signer_principal_id, str) or not _SAFE_ID_RE.fullmatch(
             self.signer_principal_id
         ):
             raise IntegrityError(
@@ -549,7 +549,7 @@ class SignedPlatformAttestation:
             )
         if not isinstance(self.signer_role, str) or self.signer_role not in VALID_ROLES:
             raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_SIGNER_ROLE ({self.signer_role!r})")
-        if not isinstance(self.signature_ed25519, str) or not _HEX128_RE.match(
+        if not isinstance(self.signature_ed25519, str) or not _HEX128_RE.fullmatch(
             self.signature_ed25519
         ):
             raise IntegrityError("INVALID_PLATFORM_ATTESTATION_SIGNATURE_HEX")
@@ -624,7 +624,7 @@ class SignedAdversarialResultsAttestation:
             raise IntegrityError(
                 f"INVALID_ADVERSARIAL_ATTESTATION_DOMAIN_TAG ({self.domain_tag!r})"
             )
-        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.match(self.commit_sha):
+        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.fullmatch(self.commit_sha):
             raise IntegrityError(
                 f"INVALID_ADVERSARIAL_ATTESTATION_COMMIT_SHA ({self.commit_sha!r})"
             )
@@ -648,7 +648,7 @@ class SignedAdversarialResultsAttestation:
                 raise IntegrityError(
                     f"ADVERSARIAL_ATTESTATION_INVALID_FAULT_OUTCOME ({boundary}={outcome!r})"
                 )
-        if not isinstance(self.signer_key_id, str) or not _SAFE_ID_RE.match(self.signer_key_id):
+        if not isinstance(self.signer_key_id, str) or not _SAFE_ID_RE.fullmatch(self.signer_key_id):
             raise IntegrityError(
                 f"INVALID_ADVERSARIAL_ATTESTATION_SIGNER_KEY_ID ({self.signer_key_id!r})"
             )
@@ -656,7 +656,7 @@ class SignedAdversarialResultsAttestation:
             raise IntegrityError(
                 f"INVALID_ADVERSARIAL_ATTESTATION_SIGNER_ROLE ({self.signer_role!r})"
             )
-        if not isinstance(self.signature_hex, str) or not _HEX128_RE.match(self.signature_hex):
+        if not isinstance(self.signature_hex, str) or not _HEX128_RE.fullmatch(self.signature_hex):
             raise IntegrityError("INVALID_ADVERSARIAL_ATTESTATION_SIGNATURE_HEX")
 
     def unsigned_payload_dict(self) -> dict[str, Any]:
@@ -838,11 +838,11 @@ def _is_pos_int(val: object) -> bool:
 
 
 def _is_hex64(val: object) -> bool:
-    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+    return isinstance(val, str) and bool(_HEX64_RE.fullmatch(val))
 
 
 def _is_safe_id(val: object) -> bool:
-    return isinstance(val, str) and bool(_SAFE_ID_RE.match(val))
+    return isinstance(val, str) and bool(_SAFE_ID_RE.fullmatch(val))
 
 
 def _is_abs_path_str(val: object) -> bool:
@@ -932,7 +932,7 @@ def validate_rotation_intent_v0617(intent: object) -> dict[str, Any]:
     if not _is_pos_int(cp.get("anchor_epoch")):
         raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_ANCHOR_EPOCH")
     sig_hex = cp.get("signature_ed25519")
-    if not isinstance(sig_hex, str) or not _HEX128_RE.match(sig_hex):
+    if not isinstance(sig_hex, str) or not _HEX128_RE.fullmatch(sig_hex):
         raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_SIGNATURE_HEX")
     return intent
 

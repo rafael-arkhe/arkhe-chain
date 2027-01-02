@@ -68,13 +68,13 @@ DOMAIN_P03_EAS_SIG = b"ARKHE:SOVEREIGNTY:P03:EAS_SIG:v1\0"
 DOMAIN_P05_CONTEXT_MANIFEST = b"ARKHE:SOVEREIGNTY:P05:CONTEXT_MANIFEST:v1\0"
 DOMAIN_P05_ACTION_ENVELOPE = b"ARKHE:SOVEREIGNTY:P05:ACTION_ENVELOPE:v1\0"
 
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-HEX32_0X_RE = re.compile(r"^0x[0-9a-f]{64}$")
-EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
-DID_RE = re.compile(r"^did:(key|web|arkhe):[A-Za-z0-9._:%-]+$")
-CID_RE = re.compile(r"^(bafy|bafk|Qm)[A-Za-z0-9]{16,}$")
-HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?$")
-PUBKEY_HEX_RE = re.compile(r"^(0x)?([0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{66})$")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+HEX32_0X_RE = re.compile(r"\A0x[0-9a-f]{64}\Z")
+EVM_ADDRESS_RE = re.compile(r"\A0x[0-9a-fA-F]{40}\Z")
+DID_RE = re.compile(r"\Adid:(key|web|arkhe):[A-Za-z0-9._:%-]+\Z")
+CID_RE = re.compile(r"\A(bafy|bafk|Qm)[A-Za-z0-9]{16,}\Z")
+HTTPS_URL_RE = re.compile(r"\Ahttps://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
+PUBKEY_HEX_RE = re.compile(r"\A(0x)?([0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{66})\Z")
 
 ERC4337_ACCOUNT_REQUIRED_KEYS: frozenset[str] = frozenset(
     {"entryPoint", "accountAddress", "chainId"}
@@ -433,11 +433,11 @@ def _is_non_empty_str(value: Any) -> bool:
 
 
 def _is_valid_did(value: Any) -> bool:
-    return isinstance(value, str) and bool(DID_RE.match(value))
+    return isinstance(value, str) and bool(DID_RE.fullmatch(value))
 
 
 def _is_valid_evm_address(value: Any) -> bool:
-    return isinstance(value, str) and bool(EVM_ADDRESS_RE.match(value))
+    return isinstance(value, str) and bool(EVM_ADDRESS_RE.fullmatch(value))
 
 
 def _is_valid_guardian(value: Any) -> bool:
@@ -654,7 +654,7 @@ def verify_sovereign_identity_binding(
                 seen_key_ids.add(key_id)
 
             pubkey = sk.get("public_key_hex")
-            if not isinstance(pubkey, str) or not PUBKEY_HEX_RE.match(pubkey):
+            if not isinstance(pubkey, str) or not PUBKEY_HEX_RE.fullmatch(pubkey):
                 errors.append(f"FAIL_CLOSED [{label}]: public_key_hex inválido: {pubkey!r}")
 
             scope = sk.get("scope")
@@ -705,7 +705,7 @@ def verify_sovereign_identity_binding(
     # Digest canônico do vínculo P-01
     binding_digest = doc.get("binding_digest")
     computed_digest: str | None = None
-    if not isinstance(binding_digest, str) or not SHA256_HEX_RE.match(binding_digest):
+    if not isinstance(binding_digest, str) or not SHA256_HEX_RE.fullmatch(binding_digest):
         errors.append(
             f"FAIL_CLOSED [P-01]: binding_digest deve ser SHA-256 hex minúsculo de 64 caracteres (obtido {binding_digest!r})"
         )
@@ -746,7 +746,7 @@ def verify_credible_exit_car_bundle(
         errors.append(f"FAIL_CLOSED [P-02]: DID inválido: {did!r}")
 
     root_cid = doc.get("root_cid")
-    if not isinstance(root_cid, str) or not CID_RE.match(root_cid):
+    if not isinstance(root_cid, str) or not CID_RE.fullmatch(root_cid):
         errors.append(f"FAIL_CLOSED [P-02]: root_cid inválido: {root_cid!r}")
 
     source_count = doc.get("source_record_count")
@@ -784,7 +784,7 @@ def verify_credible_exit_car_bundle(
             errors.extend(_check_closed_keys(block, CAR_BLOCK_REQUIRED_KEYS, label=label))
 
             cid = block.get("cid")
-            if not isinstance(cid, str) or not CID_RE.match(cid):
+            if not isinstance(cid, str) or not CID_RE.fullmatch(cid):
                 errors.append(f"FAIL_CLOSED [{label}]: CID inválido: {cid!r}")
             elif cid in seen_cids:
                 errors.append(f"FAIL_CLOSED [{label}]: CID duplicado no pacote CAR: {cid!r}")
@@ -793,7 +793,7 @@ def verify_credible_exit_car_bundle(
 
             declared_sha = block.get("sha256")
             payload_hex = block.get("payload_hex")
-            if not isinstance(declared_sha, str) or not SHA256_HEX_RE.match(declared_sha):
+            if not isinstance(declared_sha, str) or not SHA256_HEX_RE.fullmatch(declared_sha):
                 errors.append(
                     f"FAIL_CLOSED [{label}]: sha256 deve ser hex minúsculo de 64 caracteres"
                 )
@@ -824,7 +824,7 @@ def verify_credible_exit_car_bundle(
             else:
                 total_block_records += rec_count
 
-        if isinstance(root_cid, str) and CID_RE.match(root_cid) and root_cid not in seen_cids:
+        if isinstance(root_cid, str) and CID_RE.fullmatch(root_cid) and root_cid not in seen_cids:
             errors.append(
                 f"FAIL_CLOSED [P-02]: bloco raiz root_cid ({root_cid}) ausente na lista de blocos CAR"
             )
@@ -856,11 +856,11 @@ def verify_credible_exit_car_bundle(
 
         prev_ep = transition.get("previous_endpoint")
         new_ep = transition.get("new_endpoint")
-        if not isinstance(prev_ep, str) or not HTTPS_URL_RE.match(prev_ep):
+        if not isinstance(prev_ep, str) or not HTTPS_URL_RE.fullmatch(prev_ep):
             errors.append(
                 f"FAIL_CLOSED [P-02]: previous_endpoint deve ser URL HTTPS válida (obtido {prev_ep!r})"
             )
-        if not isinstance(new_ep, str) or not HTTPS_URL_RE.match(new_ep):
+        if not isinstance(new_ep, str) or not HTTPS_URL_RE.fullmatch(new_ep):
             errors.append(
                 f"FAIL_CLOSED [P-02]: new_endpoint deve ser URL HTTPS válida (obtido {new_ep!r})"
             )
@@ -898,7 +898,7 @@ def verify_credible_exit_car_bundle(
             errors.append("FAIL_CLOSED [P-02]: signer_key_id deve ser string não vazia")
 
         sig_hex = transition.get("signature_hex")
-        if not isinstance(sig_hex, str) or not SHA256_HEX_RE.match(sig_hex):
+        if not isinstance(sig_hex, str) or not SHA256_HEX_RE.fullmatch(sig_hex):
             errors.append(
                 "FAIL_CLOSED [P-02]: signature_hex deve ser hex minúsculo de 64 caracteres"
             )
@@ -912,7 +912,7 @@ def verify_credible_exit_car_bundle(
     # Digest do manifesto CAR
     car_digest = doc.get("car_manifest_digest")
     computed_digest: str | None = None
-    if not isinstance(car_digest, str) or not SHA256_HEX_RE.match(car_digest):
+    if not isinstance(car_digest, str) or not SHA256_HEX_RE.fullmatch(car_digest):
         errors.append(
             "FAIL_CLOSED [P-02]: car_manifest_digest deve ser SHA-256 hex minúsculo de 64 caracteres"
         )
@@ -957,11 +957,11 @@ def verify_portable_eas_attestation(
     uid = doc.get("uid")
     schema_uid = doc.get("schema_uid")
     ref_uid = doc.get("ref_uid")
-    if not isinstance(uid, str) or not HEX32_0X_RE.match(uid):
+    if not isinstance(uid, str) or not HEX32_0X_RE.fullmatch(uid):
         errors.append(f"FAIL_CLOSED [P-03]: uid EAS inválido (esperado 0x + 64 hex): {uid!r}")
-    if not isinstance(schema_uid, str) or not HEX32_0X_RE.match(schema_uid):
+    if not isinstance(schema_uid, str) or not HEX32_0X_RE.fullmatch(schema_uid):
         errors.append(f"FAIL_CLOSED [P-03]: schema_uid EAS inválido: {schema_uid!r}")
-    if not isinstance(ref_uid, str) or not HEX32_0X_RE.match(ref_uid):
+    if not isinstance(ref_uid, str) or not HEX32_0X_RE.fullmatch(ref_uid):
         errors.append(f"FAIL_CLOSED [P-03]: ref_uid EAS inválido: {ref_uid!r}")
 
     if expected_schema_uid is not None and schema_uid != expected_schema_uid:
@@ -1030,13 +1030,13 @@ def verify_portable_eas_attestation(
         )
 
     canonical_digest = doc.get("canonical_digest")
-    if not isinstance(canonical_digest, str) or not SHA256_HEX_RE.match(canonical_digest):
+    if not isinstance(canonical_digest, str) or not SHA256_HEX_RE.fullmatch(canonical_digest):
         errors.append(
             "FAIL_CLOSED [P-03]: canonical_digest deve ser SHA-256 hex minúsculo de 64 caracteres"
         )
 
     sig_hex = doc.get("signature_hex")
-    if not isinstance(sig_hex, str) or not SHA256_HEX_RE.match(sig_hex):
+    if not isinstance(sig_hex, str) or not SHA256_HEX_RE.fullmatch(sig_hex):
         errors.append("FAIL_CLOSED [P-03]: signature_hex deve ser hex minúsculo de 64 caracteres")
 
     computed_digest: str | None = None
@@ -1056,7 +1056,7 @@ def verify_portable_eas_attestation(
             )
         if (
             isinstance(sig_hex, str)
-            and SHA256_HEX_RE.match(sig_hex)
+            and SHA256_HEX_RE.fullmatch(sig_hex)
             and isinstance(attester_key, (bytes, bytearray))
             and len(attester_key) > 0
         ):
@@ -1101,14 +1101,14 @@ def verify_plural_public_action_envelope(
     if not _is_strict_int(gov_epoch) or gov_epoch < 1:
         errors.append("FAIL_CLOSED [P-05.context_manifest]: governance_epoch deve ser inteiro >= 1")
     rules_digest = ctx_doc.get("rules_digest")
-    if not isinstance(rules_digest, str) or not SHA256_HEX_RE.match(rules_digest):
+    if not isinstance(rules_digest, str) or not SHA256_HEX_RE.fullmatch(rules_digest):
         errors.append(
             "FAIL_CLOSED [P-05.context_manifest]: rules_digest deve ser SHA-256 hex minúsculo de 64 caracteres"
         )
 
     ctx_manifest_digest = ctx_doc.get("manifest_digest")
     computed_ctx_digest = compute_p05_context_manifest_digest(ctx_doc)
-    if not isinstance(ctx_manifest_digest, str) or not SHA256_HEX_RE.match(ctx_manifest_digest):
+    if not isinstance(ctx_manifest_digest, str) or not SHA256_HEX_RE.fullmatch(ctx_manifest_digest):
         errors.append(
             "FAIL_CLOSED [P-05.context_manifest]: manifest_digest deve ser SHA-256 hex minúsculo de 64 caracteres"
         )
@@ -1139,7 +1139,7 @@ def verify_plural_public_action_envelope(
         errors.append(f"FAIL_CLOSED [P-05.action]: actor_did inválido: {actor_did!r}")
 
     action_ctx_digest = action_doc.get("plural_public_context_digest")
-    if not isinstance(action_ctx_digest, str) or not SHA256_HEX_RE.match(action_ctx_digest):
+    if not isinstance(action_ctx_digest, str) or not SHA256_HEX_RE.fullmatch(action_ctx_digest):
         errors.append(
             "FAIL_CLOSED [P-05.action]: plural_public_context_digest ausente ou inválido "
             "(exigido SHA-256 hex minúsculo de 64 caracteres)"
@@ -1160,7 +1160,7 @@ def verify_plural_public_action_envelope(
 
     envelope_digest = action_doc.get("envelope_digest")
     computed_env_digest: str | None = None
-    if not isinstance(envelope_digest, str) or not SHA256_HEX_RE.match(envelope_digest):
+    if not isinstance(envelope_digest, str) or not SHA256_HEX_RE.fullmatch(envelope_digest):
         errors.append(
             "FAIL_CLOSED [P-05.action]: envelope_digest deve ser SHA-256 hex minúsculo de 64 caracteres"
         )

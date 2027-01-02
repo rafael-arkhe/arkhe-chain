@@ -60,6 +60,7 @@ class InterruptAuthority:
         epoch_id: int = 0,
         replay_registry: DitlReplayRegistry | None = None,
     ) -> None:
+        validated_epoch_id = require_strict_non_neg_int(epoch_id, "epoch_id")
         if replay_registry is not None and not isinstance(replay_registry, DitlReplayRegistry):
             raise ValueError(
                 "invalid_ditl_replay_registry: expected DitlReplayRegistry or None, "
@@ -67,7 +68,7 @@ class InterruptAuthority:
             )
         self._lock = threading.RLock()
         self.graduated_response = GraduatedResponse(initial_stage)
-        self.epoch_id = require_strict_non_neg_int(epoch_id, "epoch_id")
+        self.epoch_id = validated_epoch_id
         self.replay_registry: DitlReplayRegistry = (
             replay_registry if replay_registry is not None else DitlReplayRegistry()
         )

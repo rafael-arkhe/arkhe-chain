@@ -34,6 +34,9 @@ export type P2PErrorCode =
   | "KEY_EXTRACTABLE_VIOLATION"
   | "IDENTITY_NOT_INITIALIZED"
   | "INVALID_DID_FORMAT"
+  | "UNSUPPORTED_IDENTITY_ALGORITHM"
+  | "INVALID_IDENTITY_KEY_MATERIAL"
+  | "PQC_PROVIDER_UNAVAILABLE"
   | "RELAY_NOT_ALLOWLISTED"
   | "INSECURE_RELAY_SCHEME"
   | "HANDSHAKE_CHALLENGE_INVALID"
@@ -60,24 +63,107 @@ export class FailClosedBrowserP2PError extends Error {
 export type IdentityStorageBackend = "indexeddb" | "ephemeral-webcrypto";
 
 /**
- * Registro público da identidade DID/Ed25519 do Browser Node.
- * Nunca contém material de chave privada (apenas chave pública e metadados).
+ * Conjunto fechado de algoritmos de identidade suportados no Browser Node (Lote 1 PQC pós-2027).
+ * Qualquer valor fora deste conjunto DEVE ser rejeitado fail-closed.
+ */
+export type IdentityAlgorithm =
+  | "ED25519"
+  | "HYBRID_ED25519_ML_DSA_65"
+  | "ML_DSA_65";
+
+export const SUPPORTED_IDENTITY_ALGORITHMS: readonly IdentityAlgorithm[] = Object.freeze([
+  "ED25519",
+  "HYBRID_ED25519_ML_DSA_65",
+  "ML_DSA_65",
+] as const);
+
+/** Comprimento exato em bytes das chaves públicas por algoritmo (FIPS 204 para ML-DSA-65). */
+export const IDENTITY_PUBLIC_KEY_LENGTHS: Readonly<Record<IdentityAlgorithm, number>> =
+  Object.freeze({
+    ED25519: 32,
+    ML_DSA_65: 1952,
+    HYBRID_ED25519_ML_DSA_65: 1984,
+  });
+
+/** Versão canônica do schema crypto-ágil de identidade persistida em IndexedDB. */
+export const IDENTITY_SCHEMA_VERSION = 2 as const;
+
+/**
+ * Material de chave PQC (ML-DSA-65 / FIPS 204) persistido no registro crypto-ágil de identidade.
+ * Nunca deve ser exposto em `BrowserIdentityRecord` ou telemetria.
+ */
+export interface PqcKeyMaterial {
+  readonly algorithm: "ML_DSA_65";
+  /** Chave pública ML-DSA-65 bruta (exatamente 1952 bytes). */
+  readonly publicKeyRaw: Uint8Array;
+  /**
+   * Handle opaco ou material de chave privada mantido sob custódia do provedor PQC/IndexedDB.
+   * Nunca exportado para `BrowserIdentityRecord` nem para logs/telemetria.
+   */
+  readonly privateKeyHandle?: CryptoKey | Uint8Array;
+}
+
+/**
+ * Registro versionado (v2) persistido em IndexedDB para identidades crypto-ágeis.
+ */
+export interface IdentityRecord {
+  readonly schemaVersion: typeof IDENTITY_SCHEMA_VERSION;
+  readonly algorithm: IdentityAlgorithm;
+  readonly createdAt: string;
+  /** Presente quando o registro foi migrado automaticamente do formato legado v1 (`primary-ed25519`). */
+  readonly migratedFromVersion?: 1;
+  /** Par WebCrypto Ed25519 não-extraível (presente em `ED25519` e `HYBRID_ED25519_ML_DSA_65`). */
+  readonly ed25519KeyPair?: CryptoKeyPair;
+  /** Material ML-DSA-65 (presente em `HYBRID_ED25519_ML_DSA_65` e `ML_DSA_65`). */
+  readonly pqcKeyMaterial?: PqcKeyMaterial;
+}
+
+/**
+ * Provedor plugável para geração, assinatura e verificação PQC (ML-DSA-65 / FIPS 204)
+ * quando o navegador ainda não expõe ML-DSA-65 nativamente na SubtleCrypto.
+ */
+export interface PqcIdentityProvider {
+  readonly algorithm: "ML_DSA_65";
+  generateKeyMaterial(): Promise<PqcKeyMaterial>;
+  sign(payload: Uint8Array, material: PqcKeyMaterial): Promise<Uint8Array>;
+  verify(
+    payload: Uint8Array,
+    signature: Uint8Array,
+    publicKeyRaw: Uint8Array
+  ): Promise<boolean>;
+}
+
+/**
+ * Registro público da identidade DID crypto-ágil do Browser Node.
+ * Nunca contém material de chave privada (apenas chaves públicas e metadados).
  */
 export interface BrowserIdentityRecord {
-  /** Identificador descentralizado W3C `did:key:z6Mk...` derivado da chave pública Ed25519. */
+  /** Identificador descentralizado W3C `did:key:z6Mk...` (ou `did:arkhe:ml-dsa-65:...` em modo PQC puro). */
   readonly did: string;
-  /** Algoritmo criptográfico da chave local. */
-  readonly keyAlgorithm: "Ed25519";
+  /** Versão do schema de persistência de identidade (`2`). */
+  readonly schemaVersion: typeof IDENTITY_SCHEMA_VERSION;
+  /** Algoritmo canônico crypto-ágil da identidade. */
+  readonly algorithm: IdentityAlgorithm;
+  /** Algoritmo criptográfico da chave local (mantém `"Ed25519"` em modo legado/ED25519 por retrocompatibilidade). */
+  readonly keyAlgorithm: "Ed25519" | "HYBRID_ED25519_ML_DSA_65" | "ML_DSA_65";
   /** Garantia em tipo e runtime de que a chave privada WebCrypto é não-extraível. */
   readonly extractable: false;
-  /** Chave pública Ed25519 bruta (32 bytes). */
+  /** Chave pública primária bruta (32 bytes Ed25519 para ED25519/HYBRID, 1952 bytes para ML_DSA_65). */
   readonly publicKeyRaw: Uint8Array;
-  /** Chave pública Ed25519 em hexadecimal (64 caracteres). */
+  /** Chave pública primária em hexadecimal. */
   readonly publicKeyHex: string;
-  /** Origem de persistência do par de chaves WebCrypto. */
+  /** Chave pública ML-DSA-65 bruta (1952 bytes) quando `algorithm` inclui PQC. */
+  readonly pqcPublicKeyRaw?: Uint8Array;
+  /** Chave pública ML-DSA-65 em hexadecimal quando `algorithm` inclui PQC. */
+  readonly pqcPublicKeyHex?: string;
+  /** Chave pública composta canônica (32B para ED25519, 1952B para ML_DSA_65, 1984B para HYBRID_ED25519_ML_DSA_65). */
+  readonly compositePublicKeyRaw: Uint8Array;
+  /** Origem de persistência do par de chaves. */
   readonly storageBackend: IdentityStorageBackend;
   /** Instante ISO-8601 UTC de criação da identidade na sessão/armazenamento. */
   readonly createdAt: string;
+  /** Indica se este registro foi migrado de um slot legado v1 (`primary-ed25519`) sem perda de dados. */
+  readonly migratedFromLegacy?: boolean;
 }
 
 /**

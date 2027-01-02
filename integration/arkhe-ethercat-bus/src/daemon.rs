@@ -10,8 +10,7 @@ use crate::barrier::SafeStopMode;
 #[cfg(not(feature = "sim-test-only"))]
 use crate::ipc::IPC_ERR_FAULT_INJECTION_DISABLED;
 use crate::ipc::{
-    decode_ethercat_ipc_json, AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary,
-    MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "sim-test-only"))]
@@ -22,15 +21,23 @@ use crate::ring::{
     EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
     EtherCrabTransportError, RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
-use crate::safety_mcu::{SafetyMcuBusError, SafetyMcuEtherCatBridge};
+#[cfg(any(test, feature = "sim-test-only"))]
+use crate::safety_mcu::LocalSimMcuAuditSigner;
+use crate::safety_mcu::{
+    FailClosedMcuAuditSigner, McuAuditSigner, McuAuditSignerError, SafetyMcuBusError,
+    SafetyMcuEtherCatBridge,
+};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+pub use arkhe_safety_transport::UdsServerLimits;
+use arkhe_safety_transport::{
+    current_effective_uid, read_strict_json_line_with_timeout, HardenedConnectionGuard,
+    HardenedUnixConnection, HardenedUnixListener, HardenedUnixListenerConfig, TransportError,
+    DEFAULT_HARDENED_SOCKET_MODE, DEFAULT_UDS_WRITE_TIMEOUT,
+};
+use ed25519_dalek::VerifyingKey;
 use std::cell::UnsafeCell;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -38,6 +45,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::io::BufReader as AsyncBufReader;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::watch;
 
 /// Capacidade fixa de slots pré-alocados do pool IPC entre clientes e o laço RT de 1 kHz.
 pub const IPC_COMMAND_POOL_SLOTS: usize = 64;
@@ -45,6 +55,12 @@ pub const IPC_COMMAND_POOL_SLOTS: usize = 64;
 pub const MAX_STEP_ACTIONS_PER_TICK: usize = 1;
 /// Limite máximo de slots de controle consumidos por tick de 1 ms no laço RT.
 pub const MAX_CONTROL_SLOTS_PER_TICK: usize = 8;
+/// Limite padrão de clientes IPC simultâneos aceitos pelo servidor UDS do daemon.
+pub const DEFAULT_MAX_IPC_CLIENTS: usize =
+    arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS;
+/// Timeout padrão de ociosidade por conexão IPC em milissegundos.
+pub const DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS: u64 =
+    arkhe_safety_transport::DEFAULT_UDS_IDLE_READ_TIMEOUT.as_millis() as u64;
 
 // Máquina de estados fechada de cada `CommandSlot` (todas as transições concorrentes via CAS):
 // - `SLOT_FREE -> SLOT_WRITING`: produtor reivindica slot livre (`CAS AcqRel/Relaxed`).
@@ -333,21 +349,14 @@ impl FixedIpcCommandPool {
         }
     }
 
-    /// Reivindica um slot livre, publica o comando e aguarda a resposta `Copy` do laço RT.
-    pub(crate) fn submit_and_wait(
+    /// Preenche o slot exclusivo em estado `SLOT_WRITING` e publica `SLOT_PENDING`.
+    fn publish_slot_command(
         &self,
+        slot: &CommandSlot,
         command: RtCommand,
         auth_payload: Option<Box<AuthorizationRequest>>,
         cause: Option<&str>,
-        timeout: Duration,
-    ) -> Result<RtReply, &'static str> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err("daemon_unavailable");
-        }
-        let deadline = Instant::now() + timeout;
-        let slot_idx = self.claim_free_slot(deadline)?;
-        let slot = &self.slots[slot_idx];
-
+    ) {
         // SAFETY: Este produtor detém propriedade exclusiva do slot no estado `SLOT_WRITING`.
         unsafe {
             *slot.command.get() = command;
@@ -373,6 +382,24 @@ impl FixedIpcCommandPool {
 
         self.total_enqueued.fetch_add(1, Ordering::Relaxed);
         slot.state.store(SLOT_PENDING, Ordering::Release);
+    }
+
+    /// Reivindica um slot livre, publica o comando e aguarda a resposta `Copy` do laço RT.
+    #[cfg(any(test, feature = "sim-test-only"))]
+    pub(crate) fn submit_and_wait(
+        &self,
+        command: RtCommand,
+        auth_payload: Option<Box<AuthorizationRequest>>,
+        cause: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RtReply, &'static str> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("daemon_unavailable");
+        }
+        let deadline = Instant::now() + timeout;
+        let slot_idx = self.claim_free_slot(deadline)?;
+        let slot = &self.slots[slot_idx];
+        self.publish_slot_command(slot, command, auth_payload, cause);
 
         let mut spins = 0u32;
         loop {
@@ -410,6 +437,86 @@ impl FixedIpcCommandPool {
         }
     }
 
+    /// Versão assíncrona e cancellation-safe de `submit_and_wait` para o runtime
+    /// `current_thread` da thread `arkhe-ethercat-ipc`, cedendo ao agendador Tokio
+    /// sem bloquear o laço de `accept()` nem criar threads de SO adicionais.
+    pub(crate) async fn submit_and_wait_async(
+        &self,
+        command: RtCommand,
+        auth_payload: Option<Box<AuthorizationRequest>>,
+        cause: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RtReply, &'static str> {
+        struct AsyncSlotGuard<'a> {
+            pool: &'a FixedIpcCommandPool,
+            slot_idx: usize,
+            active: bool,
+        }
+
+        impl Drop for AsyncSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = FixedIpcCommandPool::cancel_or_collect_slot(
+                        &self.pool.slots[self.slot_idx],
+                        "daemon_unavailable",
+                    );
+                }
+            }
+        }
+
+        if self.closed.load(Ordering::Acquire) {
+            return Err("daemon_unavailable");
+        }
+        let deadline = Instant::now() + timeout;
+        let slot_idx = self.claim_free_slot_async(deadline).await?;
+        self.publish_slot_command(&self.slots[slot_idx], command, auth_payload, cause);
+
+        let mut guard = AsyncSlotGuard {
+            pool: self,
+            slot_idx,
+            active: true,
+        };
+        let mut yields = 0u32;
+        loop {
+            let st = self.slots[slot_idx].state.load(Ordering::Acquire);
+            if st == SLOT_DONE {
+                let slot = &self.slots[slot_idx];
+                // SAFETY: RT publicou `reply` com `Ordering::Release` antes de gravar `SLOT_DONE`.
+                let reply = unsafe { *slot.reply.get() };
+                unsafe {
+                    *slot.auth_staging.get() = None;
+                }
+                let res = slot.state.compare_exchange(
+                    SLOT_DONE,
+                    SLOT_FREE,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                debug_assert!(
+                    res.is_ok(),
+                    "estado inesperado ao reciclar SLOT_DONE no caminho normal assíncrono: {res:?}"
+                );
+                guard.active = false;
+                return Ok(reply);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                guard.active = false;
+                return Self::cancel_or_collect_slot(&self.slots[slot_idx], "daemon_unavailable");
+            }
+            if Instant::now() >= deadline {
+                guard.active = false;
+                return Self::cancel_or_collect_slot(&self.slots[slot_idx], "rt_timeout");
+            }
+            if yields < 4 {
+                yields += 1;
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "sim-test-only"))]
     fn claim_free_slot(&self, deadline: Instant) -> Result<usize, &'static str> {
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -430,6 +537,29 @@ impl FixedIpcCommandPool {
                 return Err("rt_pool_full");
             }
             thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    async fn claim_free_slot_async(&self, deadline: Instant) -> Result<usize, &'static str> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("daemon_unavailable");
+            }
+            let start = self.alloc_cursor.fetch_add(1, Ordering::Relaxed) % IPC_COMMAND_POOL_SLOTS;
+            for offset in 0..IPC_COMMAND_POOL_SLOTS {
+                let idx = (start + offset) % IPC_COMMAND_POOL_SLOTS;
+                if self.slots[idx]
+                    .state
+                    .compare_exchange(SLOT_FREE, SLOT_WRITING, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Ok(idx);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("rt_pool_full");
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -648,6 +778,10 @@ impl SimIpcCommandPool {
 pub enum DaemonError {
     #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
+    #[error("chave privada Ed25519 do MCU inválida ou ausente (esperados 32 bytes não nulos)")]
+    InvalidMcuSigningKey,
+    #[error("limites do servidor IPC UDS inválidos: {0}")]
+    InvalidIpcLimits(String),
     #[error(
         "modo de simulação indisponível em build de produção (habilite feature `sim-test-only`)"
     )]
@@ -664,6 +798,8 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
+    #[error("falha no assinador de auditoria do MCU de segurança: {0}")]
+    McuAuditSigner(#[from] McuAuditSignerError),
     #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
     RealtimeSchedulingFailed {
         thread: String,
@@ -676,11 +812,15 @@ pub enum DaemonError {
 pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
+    /// Seed privada Ed25519 (32 bytes não nulos) do MCU de segurança.
+    /// Obrigatória em modo produção (`simulate == false`); em simulação (`sim-test-only`),
+    /// `None` gera uma chave efêmera por instância.
+    pub mcu_signing_key: Option<[u8; 32]>,
     pub watchdog_timeout_ms: u64,
     pub watchdog_active_stop_ms: u64,
     pub watchdog_guided_falling_ms: u64,
@@ -693,9 +833,63 @@ pub struct DaemonConfig {
     pub lower_primary_interface: String,
     pub lower_secondary_interface: String,
     pub realtime: bool,
+    pub ipc_limits: UdsServerLimits,
+    /// Backend explícito de assinatura de auditoria do MCU (HSM/TPM ou proxy de hardware).
+    ///
+    /// Em modo produção (`simulate = false`), `None` falha fechado via
+    /// [`FailClosedMcuAuditSigner`] sem jamais derivar chave estática hardcoded.
+    pub mcu_audit_signer: Option<Arc<dyn McuAuditSigner>>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("socket_path", &self.socket_path)
+            .field("expected_peer_uid", &self.expected_peer_uid)
+            .field("verifying_key", &self.verifying_key)
+            .field("watchdog_timeout_ms", &self.watchdog_timeout_ms)
+            .field("watchdog_active_stop_ms", &self.watchdog_active_stop_ms)
+            .field(
+                "watchdog_guided_falling_ms",
+                &self.watchdog_guided_falling_ms,
+            )
+            .field("watchdog_de_energized_ms", &self.watchdog_de_energized_ms)
+            .field("cycle_period_us", &self.cycle_period_us)
+            .field("pdu_timeout_us", &self.pdu_timeout_us)
+            .field("simulate", &self.simulate)
+            .field("upper_primary_interface", &self.upper_primary_interface)
+            .field("upper_secondary_interface", &self.upper_secondary_interface)
+            .field("lower_primary_interface", &self.lower_primary_interface)
+            .field("lower_secondary_interface", &self.lower_secondary_interface)
+            .field("realtime", &self.realtime)
+            .field("ipc_limits", &self.ipc_limits)
+            .field(
+                "mcu_signing_key_configured",
+                &self.mcu_signing_key.is_some(),
+            )
+            .field(
+                "mcu_audit_signer_configured",
+                &self.mcu_audit_signer.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl DaemonConfig {
+    /// Limites operacionais fail-closed padrão do servidor IPC UDS do daemon EtherCAT.
+    pub fn default_ipc_limits() -> UdsServerLimits {
+        UdsServerLimits {
+            max_line_bytes: MAX_IPC_FRAME_BYTES,
+            ..UdsServerLimits::default()
+        }
+    }
+
+    /// Injeta um backend explícito [`McuAuditSigner`] (ex.: HSM/TPM ou proxy de hardware).
+    pub fn with_mcu_audit_signer(mut self, signer: Arc<dyn McuAuditSigner>) -> Self {
+        self.mcu_audit_signer = Some(signer);
+        self
+    }
+
     /// Cria configuração padrão de produção (hardware real EtherCrab em grupos duplos 18 + 15 DOF, fail-closed).
     pub fn hardware(
         socket_path: PathBuf,
@@ -709,6 +903,7 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
+            mcu_signing_key: None,
             watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
             watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
@@ -721,6 +916,8 @@ impl DaemonConfig {
             lower_primary_interface,
             lower_secondary_interface,
             realtime: true,
+            ipc_limits: Self::default_ipc_limits(),
+            mcu_audit_signer: None,
         }
     }
 
@@ -731,6 +928,7 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
+            mcu_signing_key: None,
             watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
             watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
@@ -743,6 +941,8 @@ impl DaemonConfig {
             lower_primary_interface: String::new(),
             lower_secondary_interface: String::new(),
             realtime: false,
+            ipc_limits: Self::default_ipc_limits(),
+            mcu_audit_signer: None,
         }
     }
 }
@@ -829,12 +1029,61 @@ impl DaemonTransportOps for InMemoryRedundantRing {
 pub struct EtherCatDaemonHandle {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    ipc_shutdown_tx: watch::Sender<bool>,
     command_pool: Arc<FixedIpcCommandPool>,
     telemetry: Arc<TelemetrySeqlock>,
     rt_os_tid: Arc<AtomicU64>,
     rt_upper_thread: Option<JoinHandle<()>>,
     rt_lower_thread: Option<JoinHandle<()>>,
     ipc_thread: Option<JoinHandle<()>>,
+}
+
+fn resolve_mcu_audit_signer(
+    config: &DaemonConfig,
+    allow_raw_seed_in_seam: bool,
+) -> Result<Arc<dyn McuAuditSigner>, DaemonError> {
+    if config.mcu_signing_key == Some([0u8; 32]) {
+        return Err(DaemonError::InvalidMcuSigningKey);
+    }
+
+    if let Some(signer) = config.mcu_audit_signer.clone() {
+        if !config.simulate {
+            // Fail-closed: valida disponibilidade do assinador HSM/TPM ou proxy de hardware
+            // antes de abrir interfaces EtherCAT ou vincular socket IPC.
+            signer.verifying_key()?;
+        }
+        return Ok(signer);
+    }
+
+    if config.simulate {
+        #[cfg(any(test, feature = "sim-test-only"))]
+        {
+            let signer = match config.mcu_signing_key {
+                Some(seed) => LocalSimMcuAuditSigner::from_seed(seed),
+                None => LocalSimMcuAuditSigner::ephemeral_for_simulation(),
+            };
+            return Ok(Arc::new(signer));
+        }
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        {
+            return Err(DaemonError::SimulationDisabled);
+        }
+    }
+
+    #[cfg(any(test, feature = "sim-test-only"))]
+    if allow_raw_seed_in_seam {
+        if let Some(seed) = config.mcu_signing_key {
+            return Ok(Arc::new(LocalSimMcuAuditSigner::from_seed(seed)));
+        }
+    }
+    #[cfg(not(any(test, feature = "sim-test-only")))]
+    let _ = allow_raw_seed_in_seam;
+
+    let audit_signer: Arc<dyn McuAuditSigner> = Arc::new(FailClosedMcuAuditSigner);
+    // Fail-closed: sem backend HSM/TPM ou proxy de hardware injetado em produção,
+    // falha fechado imediatamente antes de abrir interfaces EtherCAT ou socket IPC.
+    audit_signer.verifying_key()?;
+    Ok(audit_signer)
 }
 
 impl EtherCatDaemonHandle {
@@ -845,12 +1094,17 @@ impl EtherCatDaemonHandle {
         }
         let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
+        config
+            .ipc_limits
+            .validate()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
 
         if config.simulate {
             #[cfg(any(test, feature = "sim-test-only"))]
             {
+                let audit_signer = resolve_mcu_audit_signer(&config, false)?;
                 let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-                Self::spawn_with_master(config, master, governance_vk)
+                Self::spawn_with_master(config, master, governance_vk, audit_signer)
             }
             #[cfg(not(any(test, feature = "sim-test-only")))]
             {
@@ -858,6 +1112,7 @@ impl EtherCatDaemonHandle {
                 Err(DaemonError::SimulationDisabled)
             }
         } else {
+            let audit_signer = resolve_mcu_audit_signer(&config, false)?;
             let dual_cfg = EtherCrabDualRingConfig {
                 upper: EtherCrabHardwareConfig {
                     primary_interface: config.upper_primary_interface.clone(),
@@ -880,7 +1135,7 @@ impl EtherCatDaemonHandle {
                 EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
                 true,
             );
-            Self::spawn_with_master(config, master, governance_vk)
+            Self::spawn_with_master(config, master, governance_vk, audit_signer)
         }
     }
 
@@ -895,61 +1150,135 @@ impl EtherCatDaemonHandle {
         }
         let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
+        config
+            .ipc_limits
+            .validate()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
+        let audit_signer = resolve_mcu_audit_signer(&config, true)?;
         let master = EtherCatMaster::with_transport_metadata(
             ring,
             EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
             true,
         );
-        Self::spawn_with_master(config, master, governance_vk)
+        Self::spawn_with_master(config, master, governance_vk, audit_signer)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(
         config: DaemonConfig,
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
+        audit_signer: Arc<dyn McuAuditSigner>,
     ) -> Result<Self, DaemonError> {
+        let ipc_limits = config.ipc_limits;
+        ipc_limits
+            .validate()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
+
+        let allowed_peer_uids = match config.expected_peer_uid {
+            Some(uid) => vec![uid],
+            None => vec![current_effective_uid()],
+        };
+        let listener_config = HardenedUnixListenerConfig {
+            socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids,
+            max_concurrent_connections: ipc_limits.max_concurrent_clients,
+            read_timeout: ipc_limits.idle_read_timeout,
+            write_timeout: DEFAULT_UDS_WRITE_TIMEOUT,
+        };
+        listener_config
+            .validate()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
+
         let socket_path = config.socket_path.clone();
-        if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| DaemonError::SocketBind {
-                    path: socket_path.clone(),
-                    source,
-                })?;
-            }
-        }
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-
-        let listener =
-            UnixListener::bind(&socket_path).map_err(|source| DaemonError::SocketBind {
-                path: socket_path.clone(),
-                source,
-            })?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |source| DaemonError::SocketBind {
-                path: socket_path.clone(),
-                source,
-            },
-        )?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|source| DaemonError::SocketBind {
-                path: socket_path.clone(),
-                source,
-            })?;
-
-        let mcu_seed = *blake3::hash(b"AKG:ETHERCAT:DAEMON:SAFETY_MCU_KEY:v1").as_bytes();
-        let mcu_signing_key = SigningKey::from_bytes(&mcu_seed);
         let transport_kind: Arc<str> = Arc::from(master.transport_kind());
         let initial_telemetry = master.rt_telemetry_state();
-        let bridge = SafetyMcuEtherCatBridge::new(master, mcu_signing_key, governance_vk);
+        let bridge = SafetyMcuEtherCatBridge::new(master, audit_signer.as_ref(), governance_vk)
+            .map_err(|err| match err {
+                SafetyMcuBusError::AuditSigner(signer_err) => {
+                    DaemonError::McuAuditSigner(signer_err)
+                }
+                other => DaemonError::McuAuditSigner(McuAuditSignerError::ProvisioningFailed(
+                    other.to_string(),
+                )),
+            })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_link = Arc::new(ClientLinkState::new());
         let command_pool = Arc::new(FixedIpcCommandPool::new());
         let telemetry = Arc::new(TelemetrySeqlock::new(initial_telemetry));
         let rt_os_tid = Arc::new(AtomicU64::new(0));
+
+        // Vincula o socket Unix via `HardenedUnixListener` antes de iniciar as threads RT:
+        // garante diretório `0o700`, rejeição anti-symlink/arquivo regular sem remoção indevida,
+        // `0o600` e `SO_PEERCRED` dentro do runtime `current_thread` dedicado ao IPC.
+        let ipc_shutdown = Arc::clone(&shutdown);
+        let ipc_client_link = Arc::clone(&client_link);
+        let ipc_command_pool = Arc::clone(&command_pool);
+        let ipc_telemetry = Arc::clone(&telemetry);
+        let (ipc_shutdown_tx, ipc_shutdown_rx) = watch::channel(false);
+        let (ipc_ready_tx, ipc_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let ipc_socket_path = socket_path.clone();
+        let ipc_thread = thread::Builder::new()
+            .name("arkhe-ethercat-ipc".into())
+            .spawn(move || {
+                // Runtime `current_thread` dedicado exclusivamente à thread IPC (nunca `multi_thread`,
+                // evitando contenção de workers de SO com as threads `SCHED_FIFO` de 1 kHz).
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ipc_ready_tx.send(Err(DaemonError::ThreadSpawn(err)));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let hardened_listener =
+                        match HardenedUnixListener::bind(&ipc_socket_path, listener_config) {
+                            Ok(l) => l,
+                            Err(err) => {
+                                let _ = ipc_ready_tx.send(Err(DaemonError::SocketBind {
+                                    path: ipc_socket_path,
+                                    source: std::io::Error::other(err.to_string()),
+                                }));
+                                return;
+                            }
+                        };
+                    let _ = ipc_ready_tx.send(Ok(()));
+                    run_ipc_accept_loop(
+                        hardened_listener,
+                        ipc_command_pool,
+                        ipc_telemetry,
+                        transport_kind,
+                        ipc_client_link,
+                        ipc_shutdown,
+                        ipc_shutdown_rx,
+                        ipc_limits,
+                    )
+                    .await;
+                });
+                rt.shutdown_timeout(Duration::from_millis(200));
+            })
+            .map_err(DaemonError::ThreadSpawn)?;
+
+        match ipc_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                return Err(err);
+            }
+            Err(_) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
+                    "thread IPC 'arkhe-ethercat-ipc' encerrou antes do handshake de inicialização",
+                )));
+            }
+        }
 
         let rt_upper_shutdown = Arc::clone(&shutdown);
         let rt_lower_shutdown = Arc::clone(&shutdown);
@@ -964,7 +1293,7 @@ impl EtherCatDaemonHandle {
         let realtime = config.realtime;
 
         let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
-        let rt_upper_thread = thread::Builder::new()
+        let rt_upper_thread = match thread::Builder::new()
             .name("arkhe-ethercat-rt-upper".into())
             .spawn(move || {
                 rt_tid_slot.store(current_os_thread_id(), Ordering::Release);
@@ -984,8 +1313,15 @@ impl EtherCatDaemonHandle {
                     verifying_key,
                     cycle_period_ns,
                 );
-            })
-            .map_err(DaemonError::ThreadSpawn)?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                return Err(DaemonError::ThreadSpawn(err));
+            }
+        };
 
         let (lower_ready_tx, lower_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
         let rt_lower_thread = match thread::Builder::new()
@@ -1003,8 +1339,9 @@ impl EtherCatDaemonHandle {
             Ok(handle) => handle,
             Err(err) => {
                 shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
                 let _ = rt_upper_thread.join();
-                let _ = std::fs::remove_file(&socket_path);
                 return Err(DaemonError::ThreadSpawn(err));
             }
         };
@@ -1017,16 +1354,18 @@ impl EtherCatDaemonHandle {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     shutdown.store(true, Ordering::SeqCst);
+                    let _ = ipc_shutdown_tx.send(true);
+                    let _ = ipc_thread.join();
                     let _ = rt_upper_thread.join();
                     let _ = rt_lower_thread.join();
-                    let _ = std::fs::remove_file(&socket_path);
                     return Err(err);
                 }
                 Err(_) => {
                     shutdown.store(true, Ordering::SeqCst);
+                    let _ = ipc_shutdown_tx.send(true);
+                    let _ = ipc_thread.join();
                     let _ = rt_upper_thread.join();
                     let _ = rt_lower_thread.join();
-                    let _ = std::fs::remove_file(&socket_path);
                     return Err(DaemonError::ThreadSpawn(std::io::Error::other(format!(
                         "thread RT '{label}' encerrou antes do handshake de inicialização"
                     ))));
@@ -1034,29 +1373,10 @@ impl EtherCatDaemonHandle {
             }
         }
 
-        let ipc_shutdown = Arc::clone(&shutdown);
-        let ipc_client_link = Arc::clone(&client_link);
-        let ipc_command_pool = Arc::clone(&command_pool);
-        let ipc_telemetry = Arc::clone(&telemetry);
-        let expected_peer_uid = config.expected_peer_uid;
-        let ipc_thread = thread::Builder::new()
-            .name("arkhe-ethercat-ipc".into())
-            .spawn(move || {
-                run_ipc_accept_loop(
-                    listener,
-                    ipc_command_pool,
-                    ipc_telemetry,
-                    transport_kind,
-                    ipc_client_link,
-                    ipc_shutdown,
-                    expected_peer_uid,
-                );
-            })
-            .map_err(DaemonError::ThreadSpawn)?;
-
         Ok(Self {
             socket_path,
             shutdown,
+            ipc_shutdown_tx,
             command_pool,
             telemetry,
             rt_os_tid,
@@ -1093,6 +1413,7 @@ impl EtherCatDaemonHandle {
 
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.ipc_shutdown_tx.send(true);
         self.command_pool.close();
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
@@ -1103,7 +1424,6 @@ impl EtherCatDaemonHandle {
         if let Some(handle) = self.rt_lower_thread.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -1179,36 +1499,6 @@ fn sleep_until_monotonic_abstime(target: libc::timespec) {
             break;
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
-    use std::os::unix::io::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc == 0 {
-        Some(cred.uid)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_uid(_stream: &UnixStream) -> Option<u32> {
-    None
 }
 
 #[cfg(unix)]
@@ -1465,145 +1755,140 @@ fn run_rt_loop<T: DaemonTransportOps>(
     command_pool.close();
 }
 
-fn run_ipc_accept_loop(
-    listener: UnixListener,
+#[allow(clippy::too_many_arguments)]
+async fn run_ipc_accept_loop(
+    listener: HardenedUnixListener,
     command_pool: Arc<FixedIpcCommandPool>,
     telemetry: Arc<TelemetrySeqlock>,
     transport_kind: Arc<str>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
-    expected_peer_uid: Option<u32>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ipc_limits: UdsServerLimits,
 ) {
-    while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _addr)) => {
-                if let Some(expected_uid) = expected_peer_uid {
-                    if peer_uid(&stream) != Some(expected_uid) {
-                        continue;
-                    }
-                }
-                let pool = Arc::clone(&command_pool);
-                let telem = Arc::clone(&telemetry);
-                let kind = Arc::clone(&transport_kind);
-                let link = Arc::clone(&client_link);
-                let sd = Arc::clone(&shutdown);
-                let _ = thread::Builder::new()
-                    .name("arkhe-ethercat-client".into())
-                    .spawn(move || handle_ipc_client(stream, pool, telem, kind, link, sd));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(10));
-            }
+    loop {
+        if shutdown.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            break;
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoundedLineRead {
-    Eof,
-    Line,
-    FrameTooLarge,
-}
-
-fn read_bounded_ipc_line<R: BufRead>(
-    reader: &mut R,
-    line: &mut String,
-    max_bytes: usize,
-) -> std::io::Result<BoundedLineRead> {
-    line.clear();
-    let mut buf = std::mem::take(line).into_bytes();
-    let limit = (max_bytes as u64).saturating_add(1);
-    match reader.take(limit).read_until(b'\n', &mut buf) {
-        Ok(0) => {
-            buf.clear();
-            *line = String::from_utf8(buf).expect("buffer vazio é UTF-8 válido");
-            Ok(BoundedLineRead::Eof)
-        }
-        Ok(n) if n > max_bytes => Ok(BoundedLineRead::FrameTooLarge),
-        Ok(_) => {
-            *line = String::from_utf8(buf)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-            Ok(BoundedLineRead::Line)
-        }
-        Err(err) => {
-            buf.clear();
-            *line = String::from_utf8(buf).expect("buffer vazio é UTF-8 válido");
-            Err(err)
-        }
-    }
-}
-
-fn handle_ipc_client(
-    stream: UnixStream,
-    command_pool: Arc<FixedIpcCommandPool>,
-    telemetry: Arc<TelemetrySeqlock>,
-    transport_kind: Arc<str>,
-    client_link: Arc<ClientLinkState>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let mut client_authorized_or_stepped = false;
-
-    while !shutdown.load(Ordering::Acquire) {
-        match read_bounded_ipc_line(&mut reader, &mut line, MAX_IPC_FRAME_BYTES) {
-            Ok(BoundedLineRead::Eof) => {
-                // Cliente fechou a conexão ou caiu (EOF).
-                break;
-            }
-            Ok(BoundedLineRead::FrameTooLarge) => {
-                let err = IpcResponse::Error {
-                    code: "frame_too_large".into(),
-                    message: format!("quadro IPC excede {MAX_IPC_FRAME_BYTES} bytes"),
-                };
-                let _ = write_response(&mut writer, &err);
-                break;
-            }
-            Ok(BoundedLineRead::Line) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let response = match decode_ethercat_ipc_json::<IpcRequest>(trimmed) {
-                    Ok(req) => {
-                        if matches!(
-                            req,
-                            IpcRequest::Authorize { .. }
-                                | IpcRequest::StepAction { .. }
-                                | IpcRequest::Heartbeat
-                        ) {
-                            client_authorized_or_stepped = true;
-                        }
-                        dispatch_request(&command_pool, &telemetry, &transport_kind, req)
-                    }
-                    Err(err) => IpcResponse::Error {
-                        code: "invalid_request".into(),
-                        message: format!("requisição IPC inválida: {err}"),
-                    },
-                };
-                if write_response(&mut writer, &response).is_err() {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(conn) => {
+                        let pool = Arc::clone(&command_pool);
+                        let telem = Arc::clone(&telemetry);
+                        let kind = Arc::clone(&transport_kind);
+                        let link = Arc::clone(&client_link);
+                        let sd = Arc::clone(&shutdown);
+                        let sd_rx = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            handle_ipc_client(
+                                conn,
+                                pool,
+                                telem,
+                                kind,
+                                link,
+                                sd,
+                                sd_rx,
+                                ipc_limits,
+                            )
+                            .await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ipc_client(
+    conn: HardenedUnixConnection,
+    command_pool: Arc<FixedIpcCommandPool>,
+    telemetry: Arc<TelemetrySeqlock>,
+    transport_kind: Arc<str>,
+    client_link: Arc<ClientLinkState>,
+    shutdown: Arc<AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ipc_limits: UdsServerLimits,
+) {
+    let (read_half, mut write_half, conn_guard) = conn.into_split();
+    let mut reader = AsyncBufReader::new(read_half);
+    let mut line = String::new();
+    let mut client_authorized_or_stepped = false;
+
+    while !shutdown.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
+        let read_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
                 continue;
             }
-            Err(_) => break,
+            res = read_strict_json_line_with_timeout::<_, IpcRequest>(
+                &mut reader,
+                &mut line,
+                ipc_limits.max_line_bytes,
+                conn_guard.read_timeout(),
+            ) => res,
+        };
+
+        match read_res {
+            Ok(None) => {
+                // Cliente fechou a conexão ou caiu (EOF).
+                break;
+            }
+            Ok(Some(req)) => {
+                if matches!(
+                    req,
+                    IpcRequest::Authorize { .. }
+                        | IpcRequest::StepAction { .. }
+                        | IpcRequest::Heartbeat
+                ) {
+                    client_authorized_or_stepped = true;
+                }
+                let response =
+                    dispatch_request_async(&command_pool, &telemetry, &transport_kind, req).await;
+                if write_response_async(&mut write_half, &conn_guard, &response)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(TransportError::LineTooLargeOrUnterminated { max_bytes }) => {
+                let err = IpcResponse::Error {
+                    code: "frame_too_large".into(),
+                    message: format!("quadro IPC excede {max_bytes} bytes"),
+                };
+                let _ = write_response_async(&mut write_half, &conn_guard, &err).await;
+                break;
+            }
+            Err(TransportError::InvalidJsonLine(reason)) => {
+                let err = IpcResponse::Error {
+                    code: "invalid_request".into(),
+                    message: format!("requisição IPC inválida: {reason}"),
+                };
+                if write_response_async(&mut write_half, &conn_guard, &err)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(TransportError::ReadTimeout { .. })
+            | Err(TransportError::Disconnected(_))
+            | Err(_) => {
+                // Conexão ociosa colhida fail-closed ou erro de transporte/EOF abrupto.
+                break;
+            }
         }
     }
 
@@ -1612,7 +1897,29 @@ fn handle_ipc_client(
     }
 }
 
-fn dispatch_request(
+fn map_rt_pool_result(
+    res: Result<RtReply, &'static str>,
+    transport_kind: &str,
+    fallback_cause: &str,
+) -> IpcResponse {
+    match res {
+        Ok(reply) => reply.into_ipc_response(transport_kind, fallback_cause),
+        Err("daemon_unavailable") => IpcResponse::Error {
+            code: "daemon_unavailable".into(),
+            message: "laço RT do daemon encerrado".into(),
+        },
+        Err("rt_pool_full") => IpcResponse::Error {
+            code: "rt_pool_full".into(),
+            message: "pool fixo de comandos RT saturado".into(),
+        },
+        Err(_) => IpcResponse::Error {
+            code: "rt_timeout".into(),
+            message: "tempo esgotado aguardando resposta do laço RT".into(),
+        },
+    }
+}
+
+async fn dispatch_request_async(
     command_pool: &FixedIpcCommandPool,
     telemetry: &TelemetrySeqlock,
     transport_kind: &str,
@@ -1623,6 +1930,141 @@ fn dispatch_request(
     match req {
         IpcRequest::GetSnapshot => {
             // Servido diretamente pelo seqlock lock-free sem consumir ciclos da thread RT.
+            let state = telemetry.read();
+            IpcResponse::Telemetry {
+                telemetry: Box::new(state.into_snapshot()),
+            }
+        }
+        IpcRequest::Authorize { payload } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::Authorize,
+                Some(payload),
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::StepAction { request } => {
+            let (frame, commands) = match request.into_mcu_frame_and_commands() {
+                Ok(decoded) => decoded,
+                Err(message) => {
+                    return IpcResponse::Error {
+                        code: "unauthorized_step_action".into(),
+                        message,
+                    };
+                }
+            };
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::StepAction { frame, commands },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::Heartbeat => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::Heartbeat,
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::TriggerPreemption { cause, mode } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::TriggerPreemption {
+                    mode: mode.unwrap_or(SafeStopMode::QuickStop),
+                },
+                None,
+                Some(&cause),
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::AcknowledgeReconciliation => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::AcknowledgeReconciliation,
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(feature = "sim-test-only")]
+        IpcRequest::InjectCableBreak { domain, segment } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::InjectCableBreak { domain, segment },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(feature = "sim-test-only")]
+        IpcRequest::RepairCable { domain, segment } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::RepairCable { domain, segment },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(not(feature = "sim-test-only"))]
+        IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. } => {
+            IpcResponse::Error {
+                code: IPC_ERR_FAULT_INJECTION_DISABLED.into(),
+                message: "injeção de falhas desabilitada em build de produção".into(),
+            }
+        }
+        _ => IpcResponse::Error {
+            code: "unsupported_request".into(),
+            message: "requisição IPC não suportada pelo daemon".into(),
+        },
+    }
+}
+
+async fn submit_to_rt_pool_async(
+    command_pool: &FixedIpcCommandPool,
+    transport_kind: &str,
+    command: RtCommand,
+    auth_payload: Option<Box<AuthorizationRequest>>,
+    cause: Option<&str>,
+    timeout: Duration,
+) -> IpcResponse {
+    let fallback_cause = cause.unwrap_or("ipc-preempt");
+    let res = command_pool
+        .submit_and_wait_async(command, auth_payload, cause, timeout)
+        .await;
+    map_rt_pool_result(res, transport_kind, fallback_cause)
+}
+
+#[cfg(all(test, not(feature = "sim-test-only")))]
+fn dispatch_request(
+    command_pool: &FixedIpcCommandPool,
+    telemetry: &TelemetrySeqlock,
+    transport_kind: &str,
+    req: IpcRequest,
+) -> IpcResponse {
+    const RT_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    match req {
+        IpcRequest::GetSnapshot => {
             let state = telemetry.read();
             IpcResponse::Telemetry {
                 telemetry: Box::new(state.into_snapshot()),
@@ -1681,25 +2123,6 @@ fn dispatch_request(
             None,
             RT_REPLY_TIMEOUT,
         ),
-        #[cfg(feature = "sim-test-only")]
-        IpcRequest::InjectCableBreak { domain, segment } => submit_to_rt_pool(
-            command_pool,
-            transport_kind,
-            RtCommand::InjectCableBreak { domain, segment },
-            None,
-            None,
-            RT_REPLY_TIMEOUT,
-        ),
-        #[cfg(feature = "sim-test-only")]
-        IpcRequest::RepairCable { domain, segment } => submit_to_rt_pool(
-            command_pool,
-            transport_kind,
-            RtCommand::RepairCable { domain, segment },
-            None,
-            None,
-            RT_REPLY_TIMEOUT,
-        ),
-        #[cfg(not(feature = "sim-test-only"))]
         IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. } => {
             IpcResponse::Error {
                 code: IPC_ERR_FAULT_INJECTION_DISABLED.into(),
@@ -1713,6 +2136,7 @@ fn dispatch_request(
     }
 }
 
+#[cfg(all(test, not(feature = "sim-test-only")))]
 fn submit_to_rt_pool(
     command_pool: &FixedIpcCommandPool,
     transport_kind: &str,
@@ -1722,35 +2146,27 @@ fn submit_to_rt_pool(
     timeout: Duration,
 ) -> IpcResponse {
     let fallback_cause = cause.unwrap_or("ipc-preempt");
-    match command_pool.submit_and_wait(command, auth_payload, cause, timeout) {
-        Ok(reply) => reply.into_ipc_response(transport_kind, fallback_cause),
-        Err("daemon_unavailable") => IpcResponse::Error {
-            code: "daemon_unavailable".into(),
-            message: "laço RT do daemon encerrado".into(),
-        },
-        Err("rt_pool_full") => IpcResponse::Error {
-            code: "rt_pool_full".into(),
-            message: "pool fixo de comandos RT saturado".into(),
-        },
-        Err(_) => IpcResponse::Error {
-            code: "rt_timeout".into(),
-            message: "tempo esgotado aguardando resposta do laço RT".into(),
-        },
-    }
+    let res = command_pool.submit_and_wait(command, auth_payload, cause, timeout);
+    map_rt_pool_result(res, transport_kind, fallback_cause)
 }
 
-fn write_response(writer: &mut UnixStream, response: &IpcResponse) -> std::io::Result<()> {
+async fn write_response_async(
+    writer: &mut OwnedWriteHalf,
+    conn_guard: &HardenedConnectionGuard,
+    response: &IpcResponse,
+) -> Result<(), TransportError> {
     let mut bytes = serde_json::to_vec(response)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        .map_err(|err| TransportError::InvalidJsonLine(err.to_string()))?;
     bytes.push(b'\n');
-    writer.write_all(&bytes)?;
-    writer.flush()
+    conn_guard.write_line(writer, &bytes).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arkhe_safety_mcu::CanFdCommandKind;
+    #[cfg(not(feature = "sim-test-only"))]
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn fixed_ipc_command_pool_reuses_slots_and_caps_step_actions_per_tick() {
@@ -1974,42 +2390,73 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_ipc_line_enforces_limit_without_unbounded_read() {
-        let mut line = String::new();
+    fn read_strict_ipc_line_enforces_limit_timeout_and_utf8_without_unbounded_read() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut line = String::new();
 
-        // 1. EOF imediato
-        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
-        assert_eq!(
-            read_bounded_ipc_line(&mut empty, &mut line, 16).unwrap(),
-            BoundedLineRead::Eof
-        );
-        assert!(line.is_empty());
+            // 1. EOF imediato
+            let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+            assert!(matches!(
+                read_strict_json_line_with_timeout::<_, IpcRequest>(
+                    &mut empty,
+                    &mut line,
+                    64,
+                    Duration::from_secs(1),
+                )
+                .await,
+                Ok(None)
+            ));
 
-        // 2. Linha exatamente no limite `max_bytes` (incluindo '\n')
-        let exact = b"0123456789abcde\n";
-        assert_eq!(exact.len(), 16);
-        let mut exact_reader = std::io::Cursor::new(exact.as_slice());
-        assert_eq!(
-            read_bounded_ipc_line(&mut exact_reader, &mut line, 16).unwrap(),
-            BoundedLineRead::Line
-        );
-        assert_eq!(line, "0123456789abcde\n");
+            // 2. Linha válida exatamente no limite `max_bytes` (incluindo '\n')
+            let exact = br#"{"op":"heartbeat"}
+"#;
+            let mut exact_reader = std::io::Cursor::new(exact.as_slice());
+            assert!(matches!(
+                read_strict_json_line_with_timeout::<_, IpcRequest>(
+                    &mut exact_reader,
+                    &mut line,
+                    exact.len(),
+                    Duration::from_secs(1),
+                )
+                .await,
+                Ok(Some(IpcRequest::Heartbeat))
+            ));
 
-        // 3. Quadro excedente sem '\n' interrompe leitura em `max_bytes + 1`
-        let oversized = vec![b'x'; 64];
-        let mut oversized_reader = std::io::Cursor::new(oversized);
-        assert_eq!(
-            read_bounded_ipc_line(&mut oversized_reader, &mut line, 16).unwrap(),
-            BoundedLineRead::FrameTooLarge
-        );
-        assert_eq!(oversized_reader.position(), 17);
-        assert!(line.is_empty());
+            // 3. Quadro excedente sem '\n' interrompe leitura em `max_bytes + 1`
+            let oversized = vec![b'x'; 64];
+            let mut oversized_reader = std::io::Cursor::new(oversized);
+            let err = read_strict_json_line_with_timeout::<_, IpcRequest>(
+                &mut oversized_reader,
+                &mut line,
+                16,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err,
+                TransportError::LineTooLargeOrUnterminated { max_bytes: 16 }
+            );
+            assert_eq!(oversized_reader.position(), 17);
+            assert!(line.is_empty());
 
-        // 4. UTF-8 inválido dentro do limite falha fechado com InvalidData
-        let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
-        let err = read_bounded_ipc_line(&mut bad_utf8, &mut line, 16).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(line.is_empty());
+            // 4. UTF-8 inválido dentro do limite falha fechado
+            let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+            let err = read_strict_json_line_with_timeout::<_, IpcRequest>(
+                &mut bad_utf8,
+                &mut line,
+                16,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, TransportError::Io(_)));
+            assert!(line.is_empty());
+        });
     }
 
     #[cfg(not(feature = "sim-test-only"))]
@@ -2059,6 +2506,10 @@ mod tests {
     #[cfg(not(feature = "sim-test-only"))]
     #[test]
     fn production_build_rejects_fault_injection_fail_closed_under_feature_unification() {
+        use crate::ipc::decode_ethercat_ipc_json;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
         let pool = FixedIpcCommandPool::new();
 
         let dir = tempfile::tempdir().unwrap();
@@ -2077,9 +2528,43 @@ mod tests {
         cfg.realtime = false;
         cfg.cycle_period_us = 2_000;
 
+        // 0. Modo produção (`simulate == false`) deve rejeitar fail-closed chave MCU ausente ou toda zero
+        //    (nenhuma chave privada estática hardcoded pode ser usada em produção).
+        for bad_key in [None, Some([0u8; 32])] {
+            let mut missing_key_cfg = cfg.clone();
+            missing_key_cfg.mcu_signing_key = bad_key;
+            let err = match EtherCatDaemonHandle::spawn_with_hardware_seam(
+                missing_key_cfg,
+                InMemoryRedundantRing::new(),
+            ) {
+                Ok(handle) => {
+                    handle.shutdown();
+                    panic!("produção não pode aceitar chave MCU ausente ou toda zero: {bad_key:?}");
+                }
+                Err(err) => err,
+            };
+            match bad_key {
+                None => assert!(
+                    matches!(
+                        err,
+                        DaemonError::McuAuditSigner(McuAuditSignerError::BackendUnavailable)
+                    ),
+                    "esperado DaemonError::McuAuditSigner(BackendUnavailable) para None, obtido {err:?}"
+                ),
+                Some(_) => assert!(
+                    matches!(err, DaemonError::InvalidMcuSigningKey),
+                    "esperado DaemonError::InvalidMcuSigningKey para {bad_key:?}, obtido {err:?}"
+                ),
+            }
+        }
+
+        cfg.mcu_signing_key = Some([0x5Au8; 32]);
+
         let daemon =
             EtherCatDaemonHandle::spawn_with_hardware_seam(cfg, InMemoryRedundantRing::new())
-                .expect("daemon com seam de hardware deve iniciar para teste de IPC");
+                .expect(
+                "daemon com seam de hardware e chave MCU explícita deve iniciar para teste de IPC",
+            );
         let telemetry = daemon.telemetry_seqlock();
 
         let mut client = UnixStream::connect(&sock).unwrap();

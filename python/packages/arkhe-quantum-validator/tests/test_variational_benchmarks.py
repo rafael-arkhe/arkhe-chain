@@ -15,8 +15,10 @@ Valida:
 from __future__ import annotations
 
 import ast
+import copy
 import json
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import numpy as np
@@ -47,7 +49,6 @@ from arkhe_quantum_validator import (
     hamiltonian_matrix,
     run_qaoa_maxcut_benchmark,
     run_vqe_benchmark,
-    validate_oracle_envelope,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -97,10 +98,9 @@ def _to_qiskit_circuit(spec: CircuitSpec, *, measure: bool = True) -> QuantumCir
 def _assert_valid_ideal_envelope(envelope: dict) -> None:
     schema_validator = _load_schema_validator()
     schema_validator.validate(envelope)
-    validate_oracle_envelope(envelope)
     validate_quantum_execution_envelope(envelope)
 
-    assert envelope["schema_version"] == "1.0.0"
+    assert envelope["schema_version"] == "1.1.0"
     assert envelope["execution_regime"] == ORACLE_EXECUTION_REGIME
     assert envelope["provider"] == ORACLE_PROVIDER
     assert envelope["backend_name"] == ORACLE_BACKEND_NAME
@@ -238,13 +238,31 @@ def test_qaoa_maxcut_approximation_ratio_and_noisy_degradation() -> None:
     assert noisy_ratio < ideal_p2.approximation_ratio - 0.025
 
 
+def _strip_volatile_timing_from_envelope(env: dict[str, Any]) -> dict[str, Any]:
+    """Remove apenas timing_breakdown real e assinatura dependente dele para comparar determinismo."""
+    cleaned = copy.deepcopy(env)
+    payload = cleaned.get("payload")
+    if isinstance(payload, dict):
+        payload.pop("timing_breakdown", None)
+    cleaned.pop("provenance_signature", None)
+    return cleaned
+
+
 def test_variational_benchmarks_determinism_and_fail_closed_rejections() -> None:
     """Garante determinismo exato com a mesma seed e rejeições fail-closed de entradas inválidas."""
     vqe_a = run_vqe_benchmark(seed=123, shots=1024, signed_at="2026-12-30T00:00:00Z")
     vqe_b = run_vqe_benchmark(seed=123, shots=1024, signed_at="2026-12-30T00:00:00Z")
     assert vqe_a.energy == vqe_b.energy
     assert vqe_a.optimal_parameters == vqe_b.optimal_parameters
-    assert vqe_a.quantum_execution_envelope == vqe_b.quantum_execution_envelope
+    assert "timing_breakdown" in vqe_a.quantum_execution_envelope["payload"]
+    assert "timing_breakdown" in vqe_b.quantum_execution_envelope["payload"]
+    assert (
+        vqe_a.quantum_execution_envelope["payload"]["codesign_budget"]
+        == vqe_b.quantum_execution_envelope["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_envelope(
+        vqe_a.quantum_execution_envelope
+    ) == _strip_volatile_timing_from_envelope(vqe_b.quantum_execution_envelope)
 
     qaoa_a = run_qaoa_maxcut_benchmark(
         p_layers=1,
@@ -261,7 +279,15 @@ def test_variational_benchmarks_determinism_and_fail_closed_rejections() -> None
     assert qaoa_a.expected_cut == qaoa_b.expected_cut
     assert qaoa_a.optimal_gammas == qaoa_b.optimal_gammas
     assert qaoa_a.optimal_betas == qaoa_b.optimal_betas
-    assert qaoa_a.quantum_execution_envelope == qaoa_b.quantum_execution_envelope
+    assert "timing_breakdown" in qaoa_a.quantum_execution_envelope["payload"]
+    assert "timing_breakdown" in qaoa_b.quantum_execution_envelope["payload"]
+    assert (
+        qaoa_a.quantum_execution_envelope["payload"]["codesign_budget"]
+        == qaoa_b.quantum_execution_envelope["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_envelope(
+        qaoa_a.quantum_execution_envelope
+    ) == _strip_volatile_timing_from_envelope(qaoa_b.quantum_execution_envelope)
 
     # Rejeições fail-closed
     with pytest.raises(VariationalBenchmarkError, match="pauli_string"):
@@ -296,3 +322,43 @@ def test_variational_benchmarks_determinism_and_fail_closed_rejections() -> None
             provenance=vqe_a.provenance,
             quantum_execution_envelope={"authority_eligible": True},
         )
+
+
+def test_single_canonical_vqe_qaoa_and_envelope_validator() -> None:
+    """Teste consumidor fail-closed: garante API única de VQE/QAOA e validador canônico sem duplicação."""
+    from arkhe_rf.quantum_envelope import (
+        compute_provenance_payload_sha256 as canonical_sha256,
+    )
+    from arkhe_rf.quantum_envelope import (
+        validate_quantum_execution_envelope as canonical_validator,
+    )
+
+    import arkhe_quantum_validator as aqv
+    from arkhe_quantum_validator import statevector_oracle
+
+    forbidden_duplicates = (
+        "DEFAULT_QAOA_C4_EDGES",
+        "DEFAULT_VQE_H2_HAMILTONIAN",
+        "build_qaoa_circuit",
+        "build_vqe_ansatz_circuit",
+        "compute_oracle_provenance_payload_sha256",
+        "validate_oracle_envelope",
+    )
+    for symbol in forbidden_duplicates:
+        assert not hasattr(aqv, symbol), (
+            f"Alias duplicado reapareceu em arkhe_quantum_validator: {symbol}"
+        )
+        assert symbol not in aqv.__all__, f"Alias duplicado em __all__: {symbol}"
+        assert not hasattr(statevector_oracle, symbol), (
+            f"Implementação duplicada ainda presente em statevector_oracle: {symbol}"
+        )
+
+    assert not hasattr(statevector_oracle.NumpyStatevectorOracle, "run_vqe_benchmark")
+    assert not hasattr(statevector_oracle.NumpyStatevectorOracle, "run_qaoa_benchmark")
+    assert not hasattr(statevector_oracle.QuantumCatalogProtocol, "run_vqe_benchmark")
+    assert not hasattr(statevector_oracle.QuantumCatalogProtocol, "run_qaoa_benchmark")
+
+    assert aqv.validate_quantum_execution_envelope is canonical_validator
+    assert aqv.compute_provenance_payload_sha256 is canonical_sha256
+    assert aqv.run_vqe_benchmark is run_vqe_benchmark
+    assert aqv.run_qaoa_maxcut_benchmark is run_qaoa_maxcut_benchmark

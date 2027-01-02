@@ -44,8 +44,8 @@ LAKEFILE_NAMES = ("lakefile.toml", "lakefile.lean")
 CANONICAL_MANIFEST_NAME = "canonical-agi-kernel.json"
 EXPECTED_CANONICAL_SCHEMA = "arkhe-canonical-agi-kernel-pin-v2"
 
-HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
-HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)")
 LEAN_EXPORT_RE = re.compile(r"@\[export\s+([A-Za-z0-9_]+)\s*\]")
 C_SYMBOL_RE = re.compile(r"\bextern\s+[A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -367,7 +367,7 @@ def verify_canonical_agi_kernel(
         )
 
     canonical_rev = data.get("canonical_rev")
-    if not isinstance(canonical_rev, str) or not HEX_40_RE.match(canonical_rev):
+    if not isinstance(canonical_rev, str) or not HEX_40_RE.fullmatch(canonical_rev):
         errors.append(
             f"{manifest_label}: canonical_rev deve ser um commit SHA hexadecimal de 40 caracteres "
             f"(obtido {canonical_rev!r})"
@@ -383,7 +383,7 @@ def verify_canonical_agi_kernel(
             errors.append(f"{manifest_label}: digest sha256 ausente para fonte {rel_name!r}")
             continue
         expected_sha = meta["sha256"].lower()
-        if not HEX_64_RE.match(expected_sha):
+        if not HEX_64_RE.fullmatch(expected_sha):
             errors.append(f"{manifest_label}: sha256 inválido para {rel_name!r}: {expected_sha!r}")
             continue
         local_file = (pkg_root / rel_name).resolve()

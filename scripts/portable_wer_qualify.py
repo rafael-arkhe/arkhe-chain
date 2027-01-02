@@ -8,17 +8,18 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import tool_broker  # noqa: E402
 
 
 def _validate_url(url, label):
-    if not (
-        url.startswith("https://")
-        or url.startswith("http://127.0.0.1")
-        or url.startswith("http://localhost")
-        or url.startswith("http://[::1]")
-    ):
-        raise ValueError(f"{label} must use https:// or loopback http://")
+    return tool_broker.strict_https_or_loopback_url(url, label)
 
 
 def _validate_pubkey_hex(value, label):
@@ -26,8 +27,9 @@ def _validate_pubkey_hex(value, label):
         not isinstance(value, str)
         or len(value) != 64
         or any(c not in "0123456789abcdefABCDEF" for c in value)
+        or value == "0" * 64
     ):
-        raise ValueError(f"{label} must be 64-character hex Ed25519 public key")
+        raise ValueError(f"{label} must be non-zero 64-character hex Ed25519 public key")
 
 
 def qualify(
@@ -49,21 +51,23 @@ def qualify(
     database_url=None,
     journal=None,
 ):
-    _validate_url(worker_kms_url, "worker_kms_url")
-    _validate_url(log_kms_url, "log_kms_url")
+    worker_kms_url = _validate_url(worker_kms_url, "worker_kms_url")
+    log_kms_url = _validate_url(log_kms_url, "log_kms_url")
     _validate_pubkey_hex(worker_public_key_hex, "worker_public_key_hex")
     _validate_pubkey_hex(log_public_key_hex, "log_public_key_hex")
     if tsa_url is not None:
-        _validate_url(tsa_url, "tsa_url")
+        tsa_url = _validate_url(tsa_url, "tsa_url")
     if database_url is None and journal is None:
         raise ValueError("either database_url or journal is required")
 
     output.mkdir(parents=True, exist_ok=False)
 
     def save(name, value):
-        (output / name).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        (output / name).write_text(
+            json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
-    trust = json.loads(Path(trust_path).read_text(encoding="utf-8"))
+    trust = tool_broker.parse_strict_json(Path(trust_path).read_bytes())
 
     def command(*args):
         return subprocess.run(
@@ -113,7 +117,7 @@ def qualify(
     sealed = command(*seal_args)
     if sealed.returncode:
         raise RuntimeError(sealed.stderr.decode(errors="replace"))
-    receipt = json.loads(sealed.stdout)
+    receipt = tool_broker.parse_strict_json(sealed.stdout)
     save("receipt.json", receipt)
 
     verified = command(
@@ -121,11 +125,11 @@ def qualify(
     )
     if verified.returncode:
         raise RuntimeError(verified.stderr.decode(errors="replace"))
-    verification = json.loads(verified.stdout)
+    verification = tool_broker.parse_strict_json(verified.stdout)
     save("verification.json", verification)
 
     # Negative check 1: tampered WER output digest must be rejected.
-    tampered = json.loads((output / "portable-wer.json").read_text(encoding="utf-8"))
+    tampered = tool_broker.parse_strict_json((output / "portable-wer.json").read_bytes())
     tampered["signed_wer"]["worker"]["output_digest"][0] ^= 1
     save("tampered-wer.json", tampered)
     rejected = command(
@@ -135,7 +139,7 @@ def qualify(
         raise AssertionError("tampered WER accepted")
 
     # Negative check 2: mismatched worker trust key must be rejected.
-    wrong_trust = json.loads(json.dumps(trust))
+    wrong_trust = tool_broker.parse_strict_json(json.dumps(trust, allow_nan=False))
     if wrong_trust.get("worker_keys"):
         for entry in wrong_trust["worker_keys"]:
             entry["public_key"][0] ^= 1
@@ -206,5 +210,6 @@ if __name__ == "__main__":
                 journal=args.journal,
             ),
             indent=2,
+            allow_nan=False,
         )
     )

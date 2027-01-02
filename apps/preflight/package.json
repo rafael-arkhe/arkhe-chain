@@ -20,6 +20,7 @@
     "export:telemetry": "node ../arkhe-intra/scripts/xss-gate.mjs --export-telemetry --app-dir . --app-scope preflight",
     "xss:gate": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope preflight",
     "xss:audit": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope preflight --report-only",
+    "slop:gate": "node ../../packages/tokens/scripts/slop-gate.mjs --target=apps/preflight --strict --threshold=25",
     "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source none"
   },
   "private": true,

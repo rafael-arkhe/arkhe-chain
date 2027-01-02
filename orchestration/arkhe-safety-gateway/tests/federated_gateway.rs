@@ -292,6 +292,8 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let gateway_handle = serve_jules_bridge(
         &gateway_sock,
         bridge,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx.clone(),
         DEFAULT_BRIDGE_DRAIN_TIMEOUT,
     )
@@ -302,6 +304,8 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep.clone(),
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         DEFAULT_ADMIN_READ_TIMEOUT,
         DEFAULT_ADMIN_DRAIN_TIMEOUT,
@@ -454,6 +458,8 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let gateway_handle = serve_jules_bridge(
         &gateway_sock,
         bridge,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx.clone(),
         DEFAULT_BRIDGE_DRAIN_TIMEOUT,
     )
@@ -463,6 +469,8 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         DEFAULT_ADMIN_READ_TIMEOUT,
         DEFAULT_ADMIN_DRAIN_TIMEOUT,
@@ -1300,6 +1308,8 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         Duration::from_millis(120),
         Duration::from_secs(2),
@@ -2384,6 +2394,8 @@ async fn admin_socket_and_daemon_client_reject_oversized_ipc_lines_fail_closed()
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         admin_read_timeout,
         DEFAULT_ADMIN_DRAIN_TIMEOUT,
@@ -2513,5 +2525,599 @@ async fn admin_socket_and_daemon_client_reject_oversized_ipc_lines_fail_closed()
     );
 
     admin_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn jules_bridge_rejects_unauthorized_uid_and_duplicate_json() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = unique_dir("jules-bridge-hardened-strict-json");
+    let daemon_sock = dir.join("safety-daemon.sock");
+    let sidecar_sock = dir.join("sidecar.sock");
+    let unauth_gateway_sock = dir.join("gateway-unauth.sock");
+    let gateway_sock = dir.join("gateway-auth.sock");
+
+    let uid = current_uid();
+    let other_uid = if uid == u32::MAX { uid - 1 } else { uid + 1 };
+
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let daemon_key = SigningKey::from_bytes(&[0x61u8; 32]);
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            daemon_key,
+            daemon_journal,
+        )
+        .expect("SafetyPlaneEngine válido"),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
+        .await
+        .expect("iniciar safety-daemon");
+
+    let sidecar_key = SigningKey::from_bytes(&[0x62u8; 32]);
+    let (sidecar_calls, sidecar_task) = spawn_mock_jules_sidecar(&sidecar_sock, sidecar_key).await;
+
+    let gateway_key = SigningKey::from_bytes(&[0x63u8; 32]);
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let bridge = Arc::new(JulesBridge::new(
+        daemon_client,
+        &sidecar_sock,
+        Duration::from_millis(300),
+        gateway_key,
+        "gateway-hardened-1",
+        ContentHash::hash(b"gateway-model"),
+    ));
+
+    // 1. UID não autorizado em serve_jules_bridge deve ser rejeitado fail-closed via SO_PEERCRED.
+    let (unauth_tx, unauth_rx) = tokio::sync::watch::channel(false);
+    let unauth_handle = serve_jules_bridge(
+        &unauth_gateway_sock,
+        Arc::clone(&bridge),
+        vec![other_uid],
+        4,
+        unauth_rx,
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("vincular jules_bridge com UID distinto");
+
+    {
+        let mut client = UnixStream::connect(&unauth_gateway_sock)
+            .await
+            .expect("conectar ao jules_bridge não autorizado");
+        let req = sample_jules_request("unauthorized caller");
+        let encoded = serde_json::to_vec(&req).unwrap();
+        let _ = write_frame(
+            &mut client,
+            &encoded,
+            MAX_IPC_FRAME_BYTES,
+            Duration::from_millis(300),
+        )
+        .await;
+        let mut resp_bytes = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut resp_bytes))
+                .await
+                .expect("peer não autorizado em jules_bridge deve ser encerrado rapidamente");
+        assert!(
+            matches!(read_res, Ok(0))
+                || matches!(
+                    read_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "peer não autorizado em jules_bridge deve ser encerrado fail-closed, obtido: {read_res:?}"
+        );
+        assert!(
+            resp_bytes.is_empty(),
+            "peer não autorizado em jules_bridge não pode receber resposta"
+        );
+    }
+    assert_eq!(
+        sidecar_calls.load(Ordering::SeqCst),
+        0,
+        "sidecar não pode ser acionado por peer não autorizado"
+    );
+    let _ = unauth_tx.send(true);
+    let _ = unauth_handle.await;
+
+    // 2. Listener autorizado com max_concurrent_connections = 1: valida semáforo pré-spawn,
+    //    rejeição F0.1 de chaves JSON duplicadas e campos desconhecidos (`deny_unknown_fields`).
+    let (auth_tx, auth_rx) = tokio::sync::watch::channel(false);
+    let auth_handle = serve_jules_bridge(
+        &gateway_sock,
+        Arc::clone(&bridge),
+        vec![uid],
+        1,
+        auth_rx,
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("vincular jules_bridge autorizado com semáforo=1");
+
+    // 2a. Saturação do semáforo: peer lento ocupa o único slot sem enviar o frame completo.
+    {
+        let mut slow_peer = UnixStream::connect(&gateway_sock)
+            .await
+            .expect("conectar peer lento");
+        slow_peer
+            .write_all(&[0u8, 0u8])
+            .await
+            .expect("enviar cabeçalho parcial");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut overflow_peer = UnixStream::connect(&gateway_sock)
+            .await
+            .expect("conectar peer excedente");
+        let valid_encoded = serde_json::to_vec(&sample_jules_request("overflow")).unwrap();
+        let _ = write_frame(
+            &mut overflow_peer,
+            &valid_encoded,
+            MAX_IPC_FRAME_BYTES,
+            Duration::from_millis(200),
+        )
+        .await;
+        let mut overflow_resp = Vec::new();
+        let overflow_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            overflow_peer.read_to_end(&mut overflow_resp),
+        )
+        .await
+        .expect("peer excedente acima do semáforo deve ser encerrado sem travar");
+        assert!(
+            matches!(overflow_res, Ok(0))
+                || matches!(
+                    overflow_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "peer excedente deve ser rejeitado pelo semáforo pré-spawn, obtido: {overflow_res:?}"
+        );
+        assert!(overflow_resp.is_empty());
+
+        // Encerra o peer lento para liberar o semáforo imediatamente.
+        drop(slow_peer);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 2b. Chaves JSON duplicadas (raiz e aninhada) e campos extras devem ser rejeitados fail-closed.
+    let base_req = sample_jules_request("strict json check");
+    let base_json = serde_json::to_string(&base_req).unwrap();
+    let policy_digest_json = serde_json::to_string(&base_req.policy_digest).unwrap();
+
+    // Chave duplicada na raiz (`policy_digest`).
+    let dup_root_json = format!(
+        "{},\"policy_digest\":{}}}",
+        base_json.trim_end_matches('}'),
+        policy_digest_json
+    );
+    // Chave duplicada aninhada (`requested_by` dentro de `intent`).
+    let dup_nested_json = base_json.replacen(
+        "\"requested_by\":",
+        "\"requested_by\":\"did:arkhe:dup\",\"requested_by\":",
+        1,
+    );
+    // Campo desconhecido (`deny_unknown_fields`).
+    let extra_field_json = format!(
+        "{},\"unexpected_field\":true}}",
+        base_json.trim_end_matches('}')
+    );
+
+    for (label, raw_payload) in [
+        ("duplicate_root_key", dup_root_json),
+        ("duplicate_nested_key", dup_nested_json),
+        ("unknown_field", extra_field_json),
+    ] {
+        let mut client = UnixStream::connect(&gateway_sock)
+            .await
+            .expect("conectar ao jules_bridge autorizado");
+        write_frame(
+            &mut client,
+            raw_payload.as_bytes(),
+            MAX_IPC_FRAME_BYTES,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("enviar frame malformado");
+        let mut resp_bytes = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut resp_bytes))
+                .await
+                .unwrap_or_else(|_| panic!("timeout aguardando fechamento para caso {label}"));
+        assert!(
+            matches!(read_res, Ok(0))
+                || matches!(
+                    read_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "caso {label} deve ser rejeitado fail-closed sem resposta, obtido: {read_res:?}"
+        );
+        assert!(
+            resp_bytes.is_empty(),
+            "caso {label} não pode retornar resposta"
+        );
+    }
+    assert_eq!(
+        sidecar_calls.load(Ordering::SeqCst),
+        0,
+        "payloads inválidos (duplicados/campos extras) não podem atingir o sidecar"
+    );
+
+    // 2c. Requisição válida após as rejeições deve ser processada normalmente.
+    let valid_resp = send_jules_frame_request(&gateway_sock, &base_req)
+        .await
+        .expect("requisição válida deve passar após rejeições fail-closed");
+    assert!(matches!(valid_resp, SidecarEvalResponse::Cleared(_)));
+    assert_eq!(sidecar_calls.load(Ordering::SeqCst), 1);
+
+    let _ = auth_tx.send(true);
+    let _ = auth_handle.await;
+    daemon_handle.abort();
+    sidecar_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn admin_socket_enforces_hardened_listener_semaphore_and_strict_json() {
+    use arkhe_safety_gateway::admin_socket::GatewayAdminResponse;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = unique_dir("admin-socket-hardened-strict-json");
+    let daemon_sock = dir.join("safety-daemon.sock");
+    let unauth_admin_sock = dir.join("admin-unauth.sock");
+    let admin_sock = dir.join("admin-auth.sock");
+
+    let uid = current_uid();
+    let other_uid = if uid == u32::MAX { uid - 1 } else { uid + 1 };
+
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let daemon_key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            daemon_key,
+            daemon_journal,
+        )
+        .expect("SafetyPlaneEngine válido"),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine)
+        .await
+        .expect("iniciar safety-daemon");
+
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client, vec![uid]));
+
+    // 1. UID não autorizado rejeitado pré-spawn pelo HardenedUnixListener.
+    let (unauth_tx, unauth_rx) = tokio::sync::watch::channel(false);
+    let unauth_handle = serve_admin_socket(
+        &unauth_admin_sock,
+        Arc::clone(&admin_ep),
+        vec![other_uid],
+        4,
+        unauth_rx,
+        Duration::from_millis(200),
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("vincular admin_socket com UID distinto");
+
+    {
+        let mut client = UnixStream::connect(&unauth_admin_sock)
+            .await
+            .expect("conectar ao admin_socket não autorizado");
+        let _ = client.write_all(b"{\"command\":\"status\"}\n").await;
+        let mut resp_bytes = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut resp_bytes))
+                .await
+                .expect("peer não autorizado em admin_socket deve encerrar rapidamente");
+        assert!(
+            matches!(read_res, Ok(0))
+                || matches!(
+                    read_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "peer não autorizado deve ser encerrado fail-closed, obtido: {read_res:?}"
+        );
+        assert!(resp_bytes.is_empty());
+    }
+    let _ = unauth_tx.send(true);
+    let _ = unauth_handle.await;
+
+    // 2. Semáforo = 1 + rejeição F0.1 de chaves duplicadas e campos desconhecidos.
+    let (auth_tx, auth_rx) = tokio::sync::watch::channel(false);
+    let auth_handle = serve_admin_socket(
+        &admin_sock,
+        Arc::clone(&admin_ep),
+        vec![uid],
+        1,
+        auth_rx,
+        Duration::from_millis(250),
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("vincular admin_socket autorizado");
+
+    // 2a. Saturação do semáforo.
+    {
+        let mut slow_peer = UnixStream::connect(&admin_sock)
+            .await
+            .expect("conectar peer lento");
+        slow_peer
+            .write_all(b"{\"command\":")
+            .await
+            .expect("enviar linha parcial");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut overflow_peer = UnixStream::connect(&admin_sock)
+            .await
+            .expect("conectar peer excedente");
+        let _ = overflow_peer.write_all(b"{\"command\":\"status\"}\n").await;
+        let mut overflow_resp = Vec::new();
+        let overflow_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            overflow_peer.read_to_end(&mut overflow_resp),
+        )
+        .await
+        .expect("peer excedente em admin_socket deve ser encerrado sem travar");
+        assert!(
+            matches!(overflow_res, Ok(0))
+                || matches!(
+                    overflow_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "peer excedente em admin_socket deve ser rejeitado pelo semáforo, obtido: {overflow_res:?}"
+        );
+        assert!(overflow_resp.is_empty());
+
+        drop(slow_peer);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 2b. Chaves duplicadas e campos extras em GatewayAdminCommand (`Status` e `TriggerEStop`).
+    for (label, raw_cmd) in [
+        (
+            "duplicate_command_key",
+            "{\"command\":\"status\",\"command\":\"trigger_e_stop\"}\n",
+        ),
+        (
+            "duplicate_reason_key",
+            "{\"command\":\"trigger_e_stop\",\"reason\":\"a\",\"reason\":\"b\"}\n",
+        ),
+        (
+            "extra_field_on_status",
+            "{\"command\":\"status\",\"extra\":1}\n",
+        ),
+        (
+            "extra_field_on_trigger_estop",
+            "{\"command\":\"trigger_e_stop\",\"reason\":\"test\",\"extra\":true}\n",
+        ),
+    ] {
+        let mut stream = UnixStream::connect(&admin_sock)
+            .await
+            .expect("conectar ao admin_socket autorizado");
+        stream
+            .write_all(raw_cmd.as_bytes())
+            .await
+            .expect("enviar comando inválido");
+        stream.flush().await.expect("flush comando inválido");
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        let n = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("timeout aguardando resposta fail-closed para {label}"))
+            .expect("ler resposta fail-closed");
+        assert!(n > 0, "caso {label} deve retornar resposta fail-closed");
+        let resp: GatewayAdminResponse =
+            serde_json::from_str(line.trim()).expect("decodificar GatewayAdminResponse");
+        assert!(!resp.ok, "caso {label} deve falhar fechado");
+        assert_eq!(
+            resp.code, "FAIL_CLOSED_INVALID_COMMAND",
+            "caso {label} deve retornar FAIL_CLOSED_INVALID_COMMAND, obtido: {resp:?}"
+        );
+    }
+
+    // 2c. Comando válido continua funcionando normalmente.
+    let status_resp = send_admin_command(&admin_sock, &GatewayAdminCommand::Status)
+        .await
+        .expect("Status válido deve responder normalmente");
+    assert!(status_resp.ok);
+    assert!(!status_resp.estop_active);
+
+    let _ = auth_tx.send(true);
+    let _ = auth_handle.await;
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_hardened_uds_and_strict_f01_json_reject_unknown_fields_duplicates_and_overflow() {
+    use arkhe_safety_gateway::admin_socket::{
+        parse_admin_command, serve_admin_socket_with_config, GatewayAdminResponse,
+    };
+    use arkhe_safety_gateway::jules_bridge::serve_jules_bridge_with_config;
+    use arkhe_safety_transport::HardenedUnixListenerConfig;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = unique_dir("hardened-uds-f01");
+    let uid = current_uid();
+
+    // 1. SidecarEvalRequest: rejeita campos desconhecidos (#[serde(deny_unknown_fields)])
+    //    e chaves duplicadas (F0.1).
+    let req = sample_jules_request("strict-f01");
+    let mut req_val = serde_json::to_value(&req).unwrap();
+    req_val
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".into(), serde_json::json!(true));
+    let req_with_unknown = serde_json::to_vec(&req_val).unwrap();
+    assert!(
+        arkhe_core::canonical::from_strict_json_slice::<SidecarEvalRequest>(&req_with_unknown)
+            .is_err(),
+        "SidecarEvalRequest deve rejeitar campo desconhecido"
+    );
+
+    let req_json = serde_json::to_string(&req).unwrap();
+    let req_with_dup = format!(
+        "{},\"policy_digest\":{}}}",
+        &req_json[..req_json.len() - 1],
+        serde_json::to_string(&req.policy_digest).unwrap()
+    );
+    assert!(
+        arkhe_core::canonical::from_strict_json_slice::<SidecarEvalRequest>(
+            req_with_dup.as_bytes()
+        )
+        .is_err(),
+        "SidecarEvalRequest deve rejeitar chave JSON duplicada (F0.1)"
+    );
+
+    // 2. GatewayAdminCommand: rejeita campos desconhecidos e chaves duplicadas (F0.1)
+    //    em ambas as variantes (status e trigger_e_stop).
+    assert!(
+        parse_admin_command(r#"{"command":"status","extra":1}"#).is_err(),
+        "GatewayAdminCommand::Status deve rejeitar campo desconhecido"
+    );
+    assert!(
+        parse_admin_command(r#"{"command":"trigger_e_stop","reason":"x","extra":1}"#).is_err(),
+        "GatewayAdminCommand::TriggerEStop deve rejeitar campo desconhecido"
+    );
+    assert!(
+        parse_admin_command(r#"{"command":"trigger_e_stop","reason":"a","reason":"b"}"#).is_err(),
+        "GatewayAdminCommand deve rejeitar chave duplicada (F0.1)"
+    );
+    assert!(
+        parse_admin_command(r#"{"command":"status","com\u006dand":"status"}"#).is_err(),
+        "GatewayAdminCommand deve rejeitar chave duplicada por escape Unicode (F0.1)"
+    );
+
+    // 3. HardenedUnixListener em serve_admin_socket_with_config:
+    //    (a) rejeita payload com campo desconhecido/duplicado over-the-wire com FAIL_CLOSED_INVALID_COMMAND;
+    //    (b) aplica semáforo max_concurrent_connections=1 (2ª conexão simultânea recebe EOF imediato).
+    let admin_sock = dir.join("admin-hardened.sock");
+    let unused_daemon_sock = dir.join("unused-daemon.sock");
+    let daemon_client = SafetyDaemonClient::new(&unused_daemon_sock, Duration::from_millis(300));
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let admin_cfg = HardenedUnixListenerConfig {
+        allowed_peer_uids: vec![uid],
+        max_concurrent_connections: 1,
+        read_timeout: Duration::from_millis(500),
+        ..HardenedUnixListenerConfig::default()
+    };
+    let admin_handle = serve_admin_socket_with_config(
+        &admin_sock,
+        admin_ep,
+        admin_cfg,
+        shutdown_rx.clone(),
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("vincular socket admin endurecido");
+
+    // 3a. Comando com chave duplicada recebe FAIL_CLOSED_INVALID_COMMAND.
+    {
+        let mut stream = UnixStream::connect(&admin_sock).await.unwrap();
+        stream
+            .write_all(b"{\"command\":\"status\",\"command\":\"status\"}\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let resp: GatewayAdminResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(resp.code, "FAIL_CLOSED_INVALID_COMMAND");
+        assert!(resp.estop_active);
+    }
+
+    // 3b. Saturação do semáforo (max_concurrent_connections = 1):
+    //     1º peer ocioso ocupa o único slot; 2º peer é encerrado imediatamente (EOF).
+    {
+        let _holder = UnixStream::connect(&admin_sock).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut overflow = UnixStream::connect(&admin_sock).await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(200), overflow.read(&mut buf))
+            .await
+            .expect("conexão excedente no socket admin deve receber EOF imediato")
+            .expect("leitura da conexão excedente");
+        assert_eq!(n, 0, "semáforo saturado deve fechar conexão excedente");
+    }
+
+    // 4. HardenedUnixListener em serve_jules_bridge_with_config:
+    //    (a) semáforo max_concurrent_connections=1 fecha conexão excedente;
+    //    (b) rejeita UID não autorizado via SO_PEERCRED.
+    let bridge_sock = dir.join("bridge-hardened.sock");
+    let bridge = Arc::new(JulesBridge::new(
+        daemon_client,
+        dir.join("unused-sidecar.sock"),
+        Duration::from_millis(300),
+        SigningKey::from_bytes(&[0x55u8; 32]),
+        "gw-hardened",
+        ContentHash::hash(b"model-hardened"),
+    ));
+    let bridge_cfg = HardenedUnixListenerConfig {
+        allowed_peer_uids: vec![uid.saturating_add(1)],
+        max_concurrent_connections: 1,
+        read_timeout: Duration::from_millis(500),
+        ..HardenedUnixListenerConfig::default()
+    };
+    let bridge_handle = serve_jules_bridge_with_config(
+        &bridge_sock,
+        bridge,
+        bridge_cfg,
+        shutdown_rx,
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("vincular socket jules bridge endurecido");
+
+    {
+        let mut unauth = UnixStream::connect(&bridge_sock).await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(200), unauth.read(&mut buf))
+            .await
+            .expect("peer não autorizado no jules bridge deve ser desconectado")
+            .expect("leitura de peer não autorizado");
+        assert_eq!(n, 0, "UID não autorizado deve receber EOF fail-closed");
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), bridge_handle).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

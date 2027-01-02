@@ -5,6 +5,7 @@ members = [
   "kernel/arkhe-core",
   "kernel/usf-contracts",
   "kernel/arkhe-l10n",
+  "kernel/arkhe-strict-json",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
   "kernel/arkhe-safety-protocol",
@@ -183,6 +184,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-strict-json = { path = "kernel/arkhe-strict-json" }
 arkhe-safety-transport = { path = "kernel/arkhe-safety-transport" }
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
@@ -263,7 +265,7 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
-metrics = "0.24"
+metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }

@@ -944,3 +944,789 @@ fn file_anchor_store_reconcile_rejects_unknown_json_fields_fail_closed() {
         "esperado erro fail-closed mencionando campo desconhecido F0.1, obtido: {err}"
     );
 }
+
+#[test]
+fn ledger_read_only_snapshot_rejects_all_mutations_fail_closed() {
+    let tmp = tempfile::tempdir().expect("criar diretório temporário");
+    let db_path = tmp.path().join("ro_snapshot_ledger.sqlite");
+    let missing_path = tmp.path().join("does_not_exist.sqlite");
+
+    // 1. Abrir snapshot somente-leitura sobre caminho inexistente falha fechado e não cria arquivo.
+    assert!(
+        AttestationLedger::open_read_only_snapshot(&missing_path).is_err(),
+        "open_read_only_snapshot sobre arquivo inexistente deve falhar fechado"
+    );
+    assert!(
+        !missing_path.exists(),
+        "open_read_only_snapshot jamais pode criar arquivo SQLite em disco"
+    );
+
+    // 2. Cria razão leitura-escrita, semeia gênese e grava um commit atômico.
+    let rw_ledger = AttestationLedger::open(&db_path).expect("abrir ledger leitura-escrita");
+    assert!(!rw_ledger.is_read_only());
+    assert!(
+        !rw_ledger
+            .query_only_enabled()
+            .expect("ler PRAGMA query_only em modo RW"),
+        "ledger leitura-escrita não deve ter PRAGMA query_only ativado"
+    );
+
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(rw_ledger
+        .seed_genesis_if_empty("default", genesis)
+        .expect("semear estado gênese"));
+
+    let op_1 = make_digest(b"RO-SNAP:OP", b"op-1");
+    let req_1 = make_digest(b"RO-SNAP:REQ", b"req-1");
+    let intent_1 = make_digest(b"RO-SNAP:INTENT", b"intent-1");
+    let model_1 = make_digest(b"RO-SNAP:MODEL", b"model-1");
+    let committed_1 = make_state(958_000, 912_000, 822_000, 0, 1_770_000_120);
+    rw_ledger
+        .commit_attestation_with_model_digest_atomically(
+            "default",
+            op_1,
+            req_1,
+            intent_1,
+            1_770_000_120,
+            1_770_000_420,
+            committed_1,
+            Some(model_1),
+        )
+        .expect("commit atômico em modo leitura-escrita deve suceder");
+
+    // 3. Abre snapshot somente-leitura (`DB-T19`) e valida leituras íntegras + `PRAGMA query_only = ON`.
+    let ro_snapshot = AttestationLedger::open_read_only_snapshot(&db_path)
+        .expect("abrir snapshot somente-leitura deve suceder sobre banco existente");
+    assert!(ro_snapshot.is_read_only());
+    assert!(
+        ro_snapshot
+            .query_only_enabled()
+            .expect("ler PRAGMA query_only no snapshot RO"),
+        "snapshot somente-leitura deve manter PRAGMA query_only = ON"
+    );
+    ro_snapshot
+        .health_check()
+        .expect("health_check somente-leitura deve suceder");
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("leitura de latest_formal_state no snapshot RO"),
+        Some(committed_1)
+    );
+    assert!(
+        ro_snapshot
+            .has_replayed(op_1)
+            .expect("leitura de has_replayed no snapshot RO"),
+        "op_1 já persistida deve ser visível no snapshot RO"
+    );
+    let journal_entry = ro_snapshot
+        .replay_journal_entry(op_1)
+        .expect("leitura de replay_journal_entry no snapshot RO")
+        .expect("entrada de op_1 deve existir");
+    assert_eq!(journal_entry.operation_id, op_1);
+    assert_eq!(journal_entry.request_identity, req_1);
+    assert_eq!(journal_entry.intent_digest, intent_1);
+    assert_eq!(journal_entry.model_attestation_digest, Some(model_1));
+
+    // 4. Todas as tentativas de mutação no snapshot RO devem falhar fechado (DB-T19).
+    let seed_existing_err = ro_snapshot
+        .seed_genesis_if_empty("default", genesis)
+        .expect_err("seed_genesis_if_empty em escopo existente deve falhar fechado em RO");
+    assert!(
+        matches!(seed_existing_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && seed_existing_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED, obtido: {seed_existing_err:?}"
+    );
+
+    let seed_new_err = ro_snapshot
+        .seed_genesis_if_empty("other-scope", genesis)
+        .expect_err("seed_genesis_if_empty em novo escopo deve falhar fechado em RO");
+    assert!(
+        matches!(seed_new_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && seed_new_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED, obtido: {seed_new_err:?}"
+    );
+
+    let op_2 = make_digest(b"RO-SNAP:OP", b"op-2-blocked");
+    let blocked_state = make_state(970_000, 920_000, 840_000, 0, 1_770_000_240);
+    let commit_err = ro_snapshot
+        .commit_attestation_atomically(
+            "default",
+            op_2,
+            make_digest(b"RO-SNAP:REQ", b"req-2"),
+            make_digest(b"RO-SNAP:INTENT", b"intent-2"),
+            1_770_000_240,
+            1_770_000_540,
+            blocked_state,
+        )
+        .expect_err("commit_attestation_atomically deve falhar fechado em snapshot RO");
+    assert!(
+        matches!(commit_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && commit_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED, obtido: {commit_err:?}"
+    );
+
+    let commit_model_err = ro_snapshot
+        .commit_attestation_with_model_digest_atomically(
+            "default",
+            op_2,
+            make_digest(b"RO-SNAP:REQ", b"req-2"),
+            make_digest(b"RO-SNAP:INTENT", b"intent-2"),
+            1_770_000_240,
+            1_770_000_540,
+            blocked_state,
+            Some(make_digest(b"RO-SNAP:MODEL", b"model-2")),
+        )
+        .expect_err("commit_attestation_with_model_digest_atomically deve falhar fechado em RO");
+    assert!(
+        matches!(commit_model_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && commit_model_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED, obtido: {commit_model_err:?}"
+    );
+
+    let wal_trunc_err = ro_snapshot
+        .wal_checkpoint_truncate()
+        .expect_err("wal_checkpoint_truncate deve falhar fechado em snapshot RO");
+    assert!(
+        matches!(wal_trunc_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && wal_trunc_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED, obtido: {wal_trunc_err:?}"
+    );
+
+    // 5. Confirma que o estado persistido no razão permanece 100% inalterado após todas as recusas.
+    assert_eq!(
+        rw_ledger
+            .latest_formal_state("default")
+            .expect("estado no ledger RW deve permanecer intacto"),
+        Some(committed_1)
+    );
+    assert_eq!(
+        rw_ledger
+            .latest_formal_state("other-scope")
+            .expect("novo escopo bloqueado não deve existir"),
+        None
+    );
+    assert!(
+        !rw_ledger
+            .has_replayed(op_2)
+            .expect("op_2 bloqueada não pode constar no replay_journal"),
+        "mutação bloqueada em modo RO não pode deixar vestígio no replay_journal"
+    );
+    assert!(!ro_snapshot
+        .has_replayed(op_2)
+        .expect("op_2 bloqueada não deve constar no snapshot RO"));
+}
+
+#[test]
+fn ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed() {
+    use arkhe_attestation_daemon::ObservedColumnInfo;
+
+    // 1. Contrato puro `verify_schema_contract` rejeita tabela ausente, coluna removida,
+    //    tipo incompatível, relaxamento de NOT NULL, perda de PRIMARY KEY e coluna inesperada.
+    let empty_err = AttestationLedger::verify_schema_contract(
+        "committed_formal_state",
+        AttestationLedger::COMMITTED_FORMAL_STATE_SCHEMA,
+        &[],
+    )
+    .expect_err("tabela ausente deve falhar fechado em verify_schema_contract");
+    assert!(
+        matches!(
+            &empty_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                ..
+            }
+        ) && empty_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation FAIL_CLOSED para tabela ausente, obtido: {empty_err:?}"
+    );
+
+    let extra_col_observed: Vec<ObservedColumnInfo> =
+        AttestationLedger::COMMITTED_FORMAL_STATE_SCHEMA
+            .iter()
+            .map(|spec| ObservedColumnInfo {
+                name: spec.name.to_string(),
+                declared_type: spec.declared_type.to_string(),
+                not_null: spec.required_not_null,
+                primary_key: spec.required_primary_key,
+            })
+            .chain(std::iter::once(ObservedColumnInfo {
+                name: "unexpected_migration_col".to_string(),
+                declared_type: "TEXT".to_string(),
+                not_null: false,
+                primary_key: false,
+            }))
+            .collect();
+    let extra_err = AttestationLedger::verify_schema_contract(
+        "committed_formal_state",
+        AttestationLedger::COMMITTED_FORMAL_STATE_SCHEMA,
+        &extra_col_observed,
+    )
+    .expect_err("coluna inesperada deve falhar fechado em verify_schema_contract");
+    assert!(
+        matches!(
+            &extra_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("unexpected_migration_col")
+        ) && extra_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para coluna inesperada, obtido: {extra_err:?}"
+    );
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para testes de schema drift");
+
+    // 2. Migração incompatível removendo coluna obrigatória (`state_digest`) em `committed_formal_state`.
+    let missing_col_db = tmp.path().join("drift_missing_col.sqlite");
+    {
+        let raw = Connection::open(&missing_col_db).expect("criar banco com coluna ausente");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar committed_formal_state sem state_digest");
+    }
+    let missing_err = match AttestationLedger::open(&missing_col_db) {
+        Ok(_) => panic!("open deve falhar fechado quando state_digest está ausente"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &missing_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("state_digest")
+        ) && missing_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para state_digest ausente, obtido: {missing_err:?}"
+    );
+
+    // 3. Migração incompatível alterando tipo de coluna obrigatória (`safety_e6 TEXT`).
+    let wrong_type_db = tmp.path().join("drift_wrong_type.sqlite");
+    {
+        let raw = Connection::open(&wrong_type_db).expect("criar banco com tipo incompatível");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 TEXT NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar committed_formal_state com safety_e6 TEXT");
+    }
+    let wrong_type_err = match AttestationLedger::open(&wrong_type_db) {
+        Ok(_) => panic!("open deve falhar fechado quando safety_e6 possui tipo TEXT"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &wrong_type_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("safety_e6")
+        ) && wrong_type_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para tipo incompatível em safety_e6, obtido: {wrong_type_err:?}"
+    );
+
+    // 4. Migração incompatível relaxando NOT NULL em `scope`.
+    let nullable_db = tmp.path().join("drift_nullable_scope.sqlite");
+    {
+        let raw = Connection::open(&nullable_db).expect("criar banco com scope anulável");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar committed_formal_state com scope sem NOT NULL");
+    }
+    let nullable_err = match AttestationLedger::open(&nullable_db) {
+        Ok(_) => panic!("open deve falhar fechado quando scope perde NOT NULL"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &nullable_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("scope") && detail.contains("NOT NULL")
+        ) && nullable_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para NOT NULL relaxado em scope, obtido: {nullable_err:?}"
+    );
+
+    // 5. Drift em `replay_journal` (tipo incompatível em `model_attestation_digest` e sem PK em `operation_id`).
+    let replay_drift_db = tmp.path().join("drift_replay_journal.sqlite");
+    {
+        let raw = Connection::open(&replay_drift_db).expect("criar banco com replay_journal drift");
+        raw.execute_batch(
+            "CREATE TABLE replay_journal (
+                 operation_id TEXT NOT NULL,
+                 request_identity TEXT NOT NULL,
+                 intent_digest TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 model_attestation_digest INTEGER
+             );",
+        )
+        .expect("criar replay_journal com drift");
+    }
+    let replay_err = match AttestationLedger::open(&replay_drift_db) {
+        Ok(_) => panic!("open deve falhar fechado para drift em replay_journal"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &replay_err,
+            LedgerError::SchemaDriftViolation {
+                table: "replay_journal",
+                ..
+            }
+        ) && replay_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation em replay_journal, obtido: {replay_err:?}"
+    );
+
+    // 6. Banco com `replay_journal` corrompido (sem `intent_digest` e sem `model_attestation_digest`)
+    //    deve falhar fechado sem aplicar ALTER TABLE silenciosamente.
+    let no_mutate_db = tmp.path().join("drift_no_silent_alter.sqlite");
+    {
+        let raw =
+            Connection::open(&no_mutate_db).expect("criar banco com replay_journal incompleto");
+        raw.execute_batch(
+            "CREATE TABLE replay_journal (
+                 operation_id TEXT PRIMARY KEY,
+                 request_identity TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar replay_journal sem intent_digest");
+    }
+    let no_mutate_err = match AttestationLedger::open(&no_mutate_db) {
+        Ok(_) => panic!("open deve falhar fechado quando intent_digest está ausente"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &no_mutate_err,
+            LedgerError::SchemaDriftViolation {
+                table: "replay_journal",
+                detail,
+            } if detail.contains("intent_digest")
+        ),
+        "esperado SchemaDriftViolation para intent_digest ausente, obtido: {no_mutate_err:?}"
+    );
+    {
+        let raw = Connection::open(&no_mutate_db).expect("reabrir banco para conferir não mutação");
+        let mut stmt = raw
+            .prepare("PRAGMA table_info(replay_journal);")
+            .expect("preparar PRAGMA table_info");
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("ler colunas")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("coletar nomes de colunas");
+        assert!(
+            !cols.iter().any(|c| c == "model_attestation_digest"),
+            "open fail-closed não pode aplicar ALTER TABLE em replay_journal com schema drift"
+        );
+    }
+
+    // 7. `open_read_only_snapshot` também valida `PRAGMA table_info` fail-closed para tabela ausente e tipo incompatível.
+    let ro_missing_table_db = tmp.path().join("ro_missing_table.sqlite");
+    {
+        let raw = Connection::open(&ro_missing_table_db).expect("criar banco sem replay_journal");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar apenas committed_formal_state");
+    }
+    let ro_missing_err = match AttestationLedger::open_read_only_snapshot(&ro_missing_table_db) {
+        Ok(_) => panic!("open_read_only_snapshot deve falhar fechado quando replay_journal falta"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &ro_missing_err,
+            LedgerError::SchemaDriftViolation {
+                table: "replay_journal",
+                ..
+            }
+        ) && ro_missing_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation em open_read_only_snapshot, obtido: {ro_missing_err:?}"
+    );
+
+    let ro_wrong_type_err = match AttestationLedger::open_read_only_snapshot(&wrong_type_db) {
+        Ok(_) => panic!("open_read_only_snapshot deve falhar fechado para tipo incompatível"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &ro_wrong_type_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("safety_e6")
+        ) && ro_wrong_type_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation em open_read_only_snapshot para safety_e6, obtido: {ro_wrong_type_err:?}"
+    );
+}
+
+#[test]
+fn ledger_mvcc_snapshot_blocks_uncommitted_dirty_reads() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T05");
+    let db_path = tmp.path().join("mvcc_dirty_read_isolation.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("default", genesis)
+        .expect("semear estado gênese"));
+
+    let op_1 = make_digest(b"MVCC:OP", b"committed-1");
+    let committed_1 = make_state(955_000, 905_000, 810_000, 0, 1_770_000_100);
+    ledger
+        .commit_attestation_atomically(
+            "default",
+            op_1,
+            make_digest(b"MVCC:REQ", b"req-1"),
+            make_digest(b"MVCC:INTENT", b"intent-1"),
+            1_770_000_100,
+            1_770_000_400,
+            committed_1,
+        )
+        .expect("commit inicial confirmado");
+
+    let ro_snapshot = AttestationLedger::open_read_only_snapshot(&db_path)
+        .expect("abrir snapshot somente-leitura concorrente");
+
+    let uncommitted_op = make_digest(b"MVCC:OP", b"uncommitted-dirty");
+    let uncommitted_req = make_digest(b"MVCC:REQ", b"uncommitted-req");
+    let uncommitted_intent = make_digest(b"MVCC:INTENT", b"uncommitted-intent");
+    let uncommitted_digest = make_digest(b"MVCC:DIRTY-DIGEST", b"uncommitted-state");
+
+    let writer_inserted = Arc::new(Barrier::new(2));
+    let reader_verified_inflight = Arc::new(Barrier::new(2));
+    let writer_rolled_back = Arc::new(Barrier::new(2));
+
+    let writer_db_path = db_path.clone();
+    let b_inserted = Arc::clone(&writer_inserted);
+    let b_verified = Arc::clone(&reader_verified_inflight);
+    let b_rolled_back = Arc::clone(&writer_rolled_back);
+
+    let writer_handle = thread::spawn(move || {
+        let conn = Connection::open(&writer_db_path).expect("abrir conexão escritora concorrente");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("iniciar transação de escrita sem commit");
+        conn.execute(
+            "INSERT INTO replay_journal
+                (operation_id, request_identity, intent_digest, issued_at, expires_at, model_attestation_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            rusqlite::params![
+                uncommitted_op.to_hex(),
+                uncommitted_req.to_hex(),
+                uncommitted_intent.to_hex(),
+                1_770_000_200i64,
+                1_770_000_500i64,
+            ],
+        )
+        .expect("inserir entrada não confirmada no replay_journal");
+        conn.execute(
+            "INSERT INTO committed_formal_state
+                (scope, safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at)
+             VALUES ('default', 999999, 999999, 999999, 0, ?1, 1770000200)",
+            rusqlite::params![uncommitted_digest.to_hex()],
+        )
+        .expect("inserir estado formal não confirmado");
+
+        // Sinaliza que os dados não confirmados estão em voo na transação paralela.
+        b_inserted.wait();
+        // Aguarda leitores concorrentes comprovarem ausência de dirty read.
+        b_verified.wait();
+
+        conn.execute_batch("ROLLBACK;")
+            .expect("abortar transação não confirmada");
+        b_rolled_back.wait();
+    });
+
+    // 1. Enquanto a transação escritora está aberta sem commit, nenhum leitor observa dirty reads.
+    writer_inserted.wait();
+
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("leitura MVCC em snapshot RO durante escrita em voo"),
+        Some(committed_1),
+        "snapshot RO não pode observar estado formal não confirmado (dirty read)"
+    );
+    assert!(
+        !ro_snapshot
+            .has_replayed(uncommitted_op)
+            .expect("consulta has_replayed no snapshot RO durante escrita em voo"),
+        "snapshot RO não pode observar operation_id de transação não confirmada"
+    );
+    assert_eq!(
+        ro_snapshot
+            .replay_journal_entry(uncommitted_op)
+            .expect("consulta replay_journal_entry no snapshot RO"),
+        None
+    );
+    assert_eq!(
+        ledger
+            .latest_formal_state("default")
+            .expect("leitura MVCC no ledger principal durante escrita em voo"),
+        Some(committed_1),
+        "ledger principal não pode observar estado formal não confirmado (dirty read)"
+    );
+    assert!(
+        !ledger
+            .has_replayed(uncommitted_op)
+            .expect("consulta has_replayed no ledger principal durante escrita em voo"),
+        "ledger principal não pode observar operation_id de transação não confirmada"
+    );
+
+    reader_verified_inflight.wait();
+
+    // 2. Após ROLLBACK da transação concorrente, nenhum dado abortado vaza.
+    writer_rolled_back.wait();
+    writer_handle
+        .join()
+        .expect("thread escritora deve encerrar sem pânico");
+
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("leitura pós-rollback no snapshot RO"),
+        Some(committed_1),
+        "estado após ROLLBACK deve permanecer idêntico ao último commit confirmado"
+    );
+    assert!(!ro_snapshot
+        .has_replayed(uncommitted_op)
+        .expect("operation_id abortada não pode existir após ROLLBACK"));
+
+    // 3. Novo commit legítimo passa a ser visível após confirmação atômica.
+    let op_2 = make_digest(b"MVCC:OP", b"committed-2");
+    let committed_2 = make_state(962_000, 914_000, 825_000, 0, 1_770_000_300);
+    ledger
+        .commit_attestation_atomically(
+            "default",
+            op_2,
+            make_digest(b"MVCC:REQ", b"req-2"),
+            make_digest(b"MVCC:INTENT", b"intent-2"),
+            1_770_000_300,
+            1_770_000_600,
+            committed_2,
+        )
+        .expect("commit legítimo após rollback deve suceder");
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("snapshot RO deve observar novo estado após commit"),
+        Some(committed_2)
+    );
+    assert!(ro_snapshot
+        .has_replayed(op_2)
+        .expect("op_2 confirmada deve ser visível no snapshot RO"));
+}
+
+#[test]
+fn ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T07");
+    let db_path = tmp.path().join("wal_snapshot_phantom_reads.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("scope-range", genesis)
+        .expect("semear estado gênese"));
+
+    let op_1 = make_digest(b"PHANTOM:OP", b"op-1");
+    let op_2 = make_digest(b"PHANTOM:OP", b"op-2");
+    let state_1 = make_state(951_000, 901_000, 802_000, 0, 1_770_000_100);
+    let state_2 = make_state(952_000, 902_000, 804_000, 0, 1_770_000_200);
+    for (tag, op_id, st) in [
+        (b"1".as_slice(), op_1, state_1),
+        (b"2".as_slice(), op_2, state_2),
+    ] {
+        ledger
+            .commit_attestation_atomically(
+                "scope-range",
+                op_id,
+                make_digest(b"PHANTOM:REQ", tag),
+                make_digest(b"PHANTOM:INTENT", tag),
+                st.committed_at,
+                st.committed_at + 300,
+                st,
+            )
+            .expect("commit inicial no intervalo");
+    }
+
+    let query_state_range = |conn: &Connection| -> Vec<(i64, i64, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, safety_e6, committed_at
+                 FROM committed_formal_state
+                 WHERE scope = 'scope-range'
+                   AND committed_at BETWEEN 1770000000 AND 1770000999
+                 ORDER BY id ASC",
+            )
+            .expect("preparar consulta de intervalo em committed_formal_state");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("executar consulta de intervalo em committed_formal_state")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("coletar linhas de committed_formal_state")
+    };
+
+    let query_journal_range = |conn: &Connection| -> Vec<(String, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, issued_at
+                 FROM replay_journal
+                 WHERE issued_at BETWEEN 1770000000 AND 1770000999
+                 ORDER BY operation_id ASC",
+            )
+            .expect("preparar consulta de intervalo em replay_journal");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("executar consulta de intervalo em replay_journal")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("coletar linhas de replay_journal")
+    };
+
+    // 1. Abre conexão somente-leitura e fixa snapshot WAL antes das inserções concorrentes.
+    let reader = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("abrir conexão leitora em modo snapshot WAL");
+    reader
+        .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
+        .expect("iniciar transação de snapshot WAL somente-leitura");
+
+    let first_state_rows = query_state_range(&reader);
+    let first_journal_rows = query_journal_range(&reader);
+    assert_eq!(
+        first_state_rows.len(),
+        3,
+        "snapshot inicial deve conter gênese + 2 commits no intervalo"
+    );
+    assert_eq!(
+        first_journal_rows.len(),
+        2,
+        "snapshot inicial deve conter 2 entradas no replay_journal no intervalo"
+    );
+
+    // 2. Thread escritora concorrente confirma 2 novas linhas dentro do mesmo intervalo consultado.
+    let op_phantom_1 = make_digest(b"PHANTOM:OP", b"phantom-1");
+    let op_phantom_2 = make_digest(b"PHANTOM:OP", b"phantom-2");
+    let phantom_state_1 = make_state(956_000, 906_000, 812_000, 0, 1_770_000_350);
+    let phantom_state_2 = make_state(960_000, 910_000, 820_000, 0, 1_770_000_450);
+
+    let writer_committed = Arc::new(Barrier::new(2));
+    let writer_db_path = db_path.clone();
+    let b_committed = Arc::clone(&writer_committed);
+
+    let writer_handle = thread::spawn(move || {
+        let concurrent_ledger =
+            AttestationLedger::open(&writer_db_path).expect("abrir ledger na thread escritora");
+        for (tag, op_id, st) in [
+            (b"p1".as_slice(), op_phantom_1, phantom_state_1),
+            (b"p2".as_slice(), op_phantom_2, phantom_state_2),
+        ] {
+            concurrent_ledger
+                .commit_attestation_atomically(
+                    "scope-range",
+                    op_id,
+                    make_digest(b"PHANTOM:REQ", tag),
+                    make_digest(b"PHANTOM:INTENT", tag),
+                    st.committed_at,
+                    st.committed_at + 300,
+                    st,
+                )
+                .expect("commit concorrente dentro do intervalo consultado");
+        }
+        b_committed.wait();
+    });
+
+    writer_committed.wait();
+    writer_handle
+        .join()
+        .expect("thread escritora concorrente deve encerrar sem pânico");
+
+    // 3. Consultas repetidas no mesmo snapshot WAL devem retornar conjunto idêntico (zero phantom reads).
+    let second_state_rows = query_state_range(&reader);
+    let second_journal_rows = query_journal_range(&reader);
+    assert_eq!(
+        second_state_rows, first_state_rows,
+        "consulta repetida no mesmo snapshot WAL não pode observar linhas fantasma em committed_formal_state"
+    );
+    assert_eq!(
+        second_journal_rows, first_journal_rows,
+        "consulta repetida no mesmo snapshot WAL não pode observar linhas fantasma em replay_journal"
+    );
+
+    // 4. Ao encerrar o snapshot antigo, novo snapshot observa as linhas confirmadas concorrentemente.
+    reader
+        .execute_batch("COMMIT;")
+        .expect("encerrar transação de snapshot WAL");
+
+    let post_snapshot_state_rows = query_state_range(&reader);
+    let post_snapshot_journal_rows = query_journal_range(&reader);
+    assert_eq!(
+        post_snapshot_state_rows.len(),
+        first_state_rows.len() + 2,
+        "novo snapshot após fechamento do anterior deve observar os 2 novos estados confirmados"
+    );
+    assert_eq!(
+        post_snapshot_journal_rows.len(),
+        first_journal_rows.len() + 2,
+        "novo snapshot após fechamento do anterior deve observar as 2 novas entradas do replay_journal"
+    );
+
+    let ro_after = AttestationLedger::open_read_only_snapshot(&db_path)
+        .expect("abrir snapshot RO após commits concorrentes");
+    assert_eq!(
+        ro_after
+            .latest_formal_state("scope-range")
+            .expect("consultar estado mais recente pós-snapshot"),
+        Some(phantom_state_2)
+    );
+    assert!(ro_after
+        .has_replayed(op_phantom_1)
+        .expect("op_phantom_1 deve estar visível no novo snapshot RO"));
+    assert!(ro_after
+        .has_replayed(op_phantom_2)
+        .expect("op_phantom_2 deve estar visível no novo snapshot RO"));
+}

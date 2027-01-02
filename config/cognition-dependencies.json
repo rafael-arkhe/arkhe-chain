@@ -169,6 +169,11 @@
     "source": null,
     "version": "0.1.0"
   },
+  "arkhe-strict-json": {
+    "manifest": "kernel/arkhe-strict-json/Cargo.toml",
+    "source": null,
+    "version": "0.1.0"
+  },
   "arkhe-tee": {
     "manifest": "p2p/crates/common/arkhe-tee/Cargo.toml",
     "source": null,
@@ -206,7 +211,7 @@
   },
   "async-trait": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.1.92"
+    "version": "0.1.95"
   },
   "atomic-polyfill": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -808,7 +813,7 @@
   },
   "fluent-uri": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.3.2"
+    "version": "0.4.1"
   },
   "fnv": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1230,7 +1235,7 @@
   },
   "libc": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.2.191"
+    "version": "0.2.192"
   },
   "liblzma": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1264,7 +1269,7 @@
   },
   "llguidance": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "1.9.1"
+    "version": "1.11.0"
   },
   "lock_api": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1325,6 +1330,10 @@
   "metal": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.29.0"
+  },
+  "micromap": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.3.0"
   },
   "miniz_oxide": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1682,7 +1691,7 @@
   },
   "referencing": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.29.1"
+    "version": "0.65.0"
   },
   "regex": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2022,7 +2031,7 @@
   },
   "spdx": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.13.5"
+    "version": "0.13.8"
   },
   "spin": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2180,7 +2189,7 @@
   },
   "tokio": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "1.54.2"
+    "version": "1.55.0"
   },
   "tokio-macros": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2196,7 +2205,7 @@
   },
   "toktrie": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "1.9.1"
+    "version": "1.11.0"
   },
   "toml": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2248,7 +2257,7 @@
   },
   "tracing": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.1.44"
+    "version": "0.1.45"
   },
   "tracing-attributes": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2322,11 +2331,11 @@
   ],
   "ureq": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "3.6.0"
+    "version": "3.6.1"
   },
   "ureq-proto": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.7.2"
+    "version": "0.7.3"
   },
   "url": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2350,7 +2359,7 @@
   },
   "uuid": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "1.29.3"
+    "version": "1.30.0"
   },
   "valuable": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",

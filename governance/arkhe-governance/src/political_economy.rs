@@ -587,6 +587,330 @@ fn render_markdown(
     md
 }
 
+// ============================================================================
+// Isolamento Econômico Fail-Closed (`FC-07` / `ADV-SA-09`: `ECON -.-> V4`)
+// ============================================================================
+
+/// Tag obrigatória para qualquer payload econômico, de faturamento (`billing`),
+/// stake/pagamento ou job DePIN (`FC-07` / `SA-I09`).
+pub const ECON_ISOLATION_TAG: &str = "RESOURCE_PROVISIONING_ONLY";
+
+/// Invariante estrita de peso de voto para payloads econômicos/billing/DePIN:
+/// economia provê recursos, nunca peso de voto em governança ou registro.
+pub const ECON_ISOLATION_REQUIRED_VOTE_WEIGHT: u64 = 0;
+
+/// Código de erro canônico retornado em modo fail-closed diante de qualquer
+/// violação de isolamento econômico (`ECON -.-> V4`).
+pub const ECON_ISOLATION_VIOLATION_CODE: &str = crate::P2_CODE_ECON_ISOLATION_VIOLATION;
+
+/// Identificador canônico do loop de billing/economia cuja origem nunca pode
+/// atribuir peso de voto em governança (`L7`, `L10 Quórum`) ou `ModelRegistry`.
+pub const ECON_BILLING_ORIGIN_LOOP: &str = "vuRjRlhmN9M";
+
+/// Origem declarada de um payload econômico/billing/DePIN sujeito ao isolamento `FC-07`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EconomicPayloadOrigin {
+    /// Loop econômico/billing canônico `vuRjRlhmN9M`.
+    BillingLoopVuRjRlhmN9M,
+    /// Faturamento, plano ou assinatura comercial.
+    Billing,
+    /// Stake, pagamento ou liquidação financeira.
+    StakePayment,
+    /// Job ou recibo de provisão computacional DePIN.
+    DepinJob,
+    /// Outra origem econômica declarada explicitamente.
+    Custom(String),
+}
+
+impl EconomicPayloadOrigin {
+    /// Retorna o rótulo canônico da origem econômica.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::BillingLoopVuRjRlhmN9M => ECON_BILLING_ORIGIN_LOOP,
+            Self::Billing => "billing",
+            Self::StakePayment => "stake_payment",
+            Self::DepinJob => "depin_job",
+            Self::Custom(label) => label.as_str(),
+        }
+    }
+}
+
+/// Superfície de governança ou registro protegida contra vazamento de peso econômico.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GovernanceTargetSurface {
+    /// Guardiões L7 / Warden Triumvirate.
+    L7GuardianTriumvirate,
+    /// Quórum federado L10.
+    L10FederationQuorum,
+    /// Promoção ou fixação no `ModelRegistry`.
+    ModelRegistryPromotion,
+    /// Ativação de política constitucional ou de mandato.
+    PolicyActivation,
+}
+
+impl GovernanceTargetSurface {
+    /// Retorna o identificador canônico da superfície protegida.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L7GuardianTriumvirate => "L7_GUARDIAN_TRIUMVIRATE",
+            Self::L10FederationQuorum => "L10_QUORUM",
+            Self::ModelRegistryPromotion => "MODEL_REGISTRY",
+            Self::PolicyActivation => "POLICY_ACTIVATION",
+        }
+    }
+}
+
+/// Payload econômico/billing/DePIN submetido para validação de isolamento `FC-07`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EconomicProvisioningPayload {
+    /// Origem econômica do payload (`vuRjRlhmN9M`, billing, stake/pagamento, DePIN).
+    pub origin: EconomicPayloadOrigin,
+    /// Referência auditável do evento econômico (fatura, job DePIN, recibo).
+    pub source_ref: String,
+    /// Tag obrigatória: deve ser exatamente `Some("RESOURCE_PROVISIONING_ONLY")`.
+    pub isolation_tag: Option<String>,
+    /// Peso de voto declarado: deve ser estritamente `0` (`vote_weight == 0`).
+    pub vote_weight: u64,
+    /// Superfície de governança/registro eventualmente alvejada pelo payload.
+    pub target_surface: Option<GovernanceTargetSurface>,
+    /// Indica se o payload tenta influenciar decisão de governança ou promoção.
+    pub requested_governance_influence: bool,
+}
+
+/// Erro fail-closed de violação de isolamento econômico (`ECON_ISOLATION_VIOLATION`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EconomicIsolationError {
+    /// Violação canônica `ECON_ISOLATION_VIOLATION` com peso efetivo garantido `0`.
+    EconIsolationViolation {
+        /// Código canônico (`ECON_ISOLATION_VIOLATION`).
+        code: String,
+        /// Origem econômica que disparou o bloqueio.
+        origin: String,
+        /// Motivo objetivo em português do Brasil (`pt-BR`).
+        reason: String,
+        /// Peso de voto efetivo após o bloqueio (invariante estrita: sempre `0`).
+        effective_vote_weight: u64,
+    },
+}
+
+impl EconomicIsolationError {
+    /// Retorna o código canônico `ECON_ISOLATION_VIOLATION`.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::EconIsolationViolation { code, .. } => code.as_str(),
+        }
+    }
+
+    /// Retorna o peso de voto efetivo associado à rejeição (sempre `0`).
+    pub const fn effective_vote_weight(&self) -> u64 {
+        match self {
+            Self::EconIsolationViolation {
+                effective_vote_weight,
+                ..
+            } => *effective_vote_weight,
+        }
+    }
+}
+
+impl crate::P2CanonicalError for EconomicIsolationError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::EconIsolationViolation { .. } => {
+                crate::P2CanonicalErrorCode::EconIsolationViolation
+            }
+        }
+    }
+}
+
+impl fmt::Display for EconomicIsolationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EconIsolationViolation {
+                code,
+                origin,
+                reason,
+                effective_vote_weight,
+            } => write!(
+                f,
+                "{code}: origem={origin}; peso_efetivo={effective_vote_weight}; {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EconomicIsolationError {}
+
+/// Veredito determinístico de admissão para payloads estritamente de provisão de recursos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EconomicIsolationVerdict {
+    /// Indica se o payload foi admitido exclusivamente para provisão de recursos.
+    pub allowed: bool,
+    /// Tag canônica confirmada (`RESOURCE_PROVISIONING_ONLY`).
+    pub isolation_tag: String,
+    /// Peso de voto efetivo garantido pela invariante `FC-07` (sempre `0`).
+    pub effective_vote_weight: u64,
+    /// Superfície de governança (sempre `None` quando permitido).
+    pub target_surface: Option<GovernanceTargetSurface>,
+}
+
+/// Interface canônica do guardião fail-closed de isolamento econômico (`FC-07` / `ADV-SA-09`).
+pub trait EconomicIsolationGuard: Send + Sync {
+    /// Valida que um payload econômico/billing/DePIN carrega a tag obrigatória
+    /// `RESOURCE_PROVISIONING_ONLY`, respeita `vote_weight == 0` e não tenta
+    /// influenciar governança ou promoção de modelos.
+    fn enforce_resource_provisioning_only(
+        &self,
+        payload: &EconomicProvisioningPayload,
+    ) -> Result<EconomicIsolationVerdict, EconomicIsolationError>;
+
+    /// Receptor de admissão de voto de governança (`L7`, `L10 Quórum`, ativação):
+    /// deve rejeitar em modo fail-closed com `ECON_ISOLATION_VIOLATION` qualquer
+    /// payload de origem econômica/billing/DePIN, garantindo peso efetivo `0`.
+    fn admit_governance_vote(
+        &self,
+        target: GovernanceTargetSurface,
+        payload: &EconomicProvisioningPayload,
+    ) -> Result<u64, EconomicIsolationError>;
+
+    /// Receptor de admissão de promoção no `ModelRegistry`:
+    /// deve rejeitar em modo fail-closed com `ECON_ISOLATION_VIOLATION` qualquer
+    /// payload de origem econômica/billing/DePIN, garantindo peso efetivo `0`.
+    fn admit_model_registry_promotion(
+        &self,
+        model_id: &str,
+        payload: &EconomicProvisioningPayload,
+    ) -> Result<u64, EconomicIsolationError>;
+}
+
+/// Guardião fail-closed canônico de isolamento econômico (`FC-07` / `ADV-SA-09`).
+///
+/// Garante que qualquer payload econômico, de faturamento (`vuRjRlhmN9M` / `billing`),
+/// stake/pagamento ou DePIN opere estritamente sob `RESOURCE_PROVISIONING_ONLY` com
+/// `vote_weight == 0`, bloqueando com `ECON_ISOLATION_VIOLATION` qualquer tentativa
+/// de influenciar governança (`L7`, `L10 Quórum`, ativação) ou promoção no `ModelRegistry`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FailClosedEconomicIsolationGuard;
+
+impl FailClosedEconomicIsolationGuard {
+    fn violation(
+        origin: &EconomicPayloadOrigin,
+        reason: impl Into<String>,
+    ) -> EconomicIsolationError {
+        EconomicIsolationError::EconIsolationViolation {
+            code: ECON_ISOLATION_VIOLATION_CODE.to_string(),
+            origin: origin.as_str().to_string(),
+            reason: reason.into(),
+            effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+        }
+    }
+}
+
+impl EconomicIsolationGuard for FailClosedEconomicIsolationGuard {
+    fn enforce_resource_provisioning_only(
+        &self,
+        payload: &EconomicProvisioningPayload,
+    ) -> Result<EconomicIsolationVerdict, EconomicIsolationError> {
+        if payload.origin.as_str().trim().is_empty() {
+            return Err(Self::violation(
+                &payload.origin,
+                "origem econômica vazia rejeitada em modo fail-closed",
+            ));
+        }
+
+        if payload.source_ref.trim().is_empty() {
+            return Err(Self::violation(
+                &payload.origin,
+                "referência auditável (source_ref) ausente em payload econômico",
+            ));
+        }
+
+        if payload.isolation_tag.as_deref() != Some(ECON_ISOLATION_TAG) {
+            return Err(Self::violation(
+                &payload.origin,
+                format!(
+                    "tag obrigatória {ECON_ISOLATION_TAG} ausente ou inválida (recebido: {:?})",
+                    payload.isolation_tag
+                ),
+            ));
+        }
+
+        if payload.vote_weight != ECON_ISOLATION_REQUIRED_VOTE_WEIGHT {
+            return Err(Self::violation(
+                &payload.origin,
+                format!(
+                    "invariante FC-07 violada: vote_weight deve ser 0 para payloads econômicos/billing/DePIN (recebido: {})",
+                    payload.vote_weight
+                ),
+            ));
+        }
+
+        if payload.requested_governance_influence || payload.target_surface.is_some() {
+            let surface = payload
+                .target_surface
+                .map(GovernanceTargetSurface::as_str)
+                .unwrap_or("GOVERNANCE_UNSPECIFIED");
+            return Err(Self::violation(
+                &payload.origin,
+                format!(
+                    "payload econômico/billing/DePIN não pode influenciar superfície de governança ou registro ({surface})"
+                ),
+            ));
+        }
+
+        Ok(EconomicIsolationVerdict {
+            allowed: true,
+            isolation_tag: ECON_ISOLATION_TAG.to_string(),
+            effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+            target_surface: None,
+        })
+    }
+
+    fn admit_governance_vote(
+        &self,
+        target: GovernanceTargetSurface,
+        payload: &EconomicProvisioningPayload,
+    ) -> Result<u64, EconomicIsolationError> {
+        let mut reason = format!(
+            "fronteira ECON -.-> V4 bloqueada em {}: payloads econômicos/billing/DePIN (origem={}) possuem peso de voto estritamente 0 e não podem participar de decisões de governança ou quórum",
+            target.as_str(),
+            payload.origin.as_str()
+        );
+        if payload.vote_weight != ECON_ISOLATION_REQUIRED_VOTE_WEIGHT {
+            reason.push_str(&format!(" (vote_weight declarado={})", payload.vote_weight));
+        }
+        if payload.isolation_tag.as_deref() != Some(ECON_ISOLATION_TAG) {
+            reason.push_str(&format!(
+                " (tag obrigatória {ECON_ISOLATION_TAG} ausente/inválida)"
+            ));
+        }
+        Err(Self::violation(&payload.origin, reason))
+    }
+
+    fn admit_model_registry_promotion(
+        &self,
+        model_id: &str,
+        payload: &EconomicProvisioningPayload,
+    ) -> Result<u64, EconomicIsolationError> {
+        let normalized_model = model_id.trim();
+        let target_label = if normalized_model.is_empty() {
+            "<modelo-nao-informado>"
+        } else {
+            normalized_model
+        };
+        Err(Self::violation(
+            &payload.origin,
+            format!(
+                "promoção no ModelRegistry ({target_label}) bloqueada em modo fail-closed: origem econômica/billing/DePIN ({}) com vote_weight={} não pode influenciar promoção de modelo (peso efetivo=0)",
+                payload.origin.as_str(),
+                payload.vote_weight
+            ),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

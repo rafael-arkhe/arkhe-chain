@@ -1,15 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IPqcTransitionAware, PqcTransitionPolicy} from "./IPqcTransitionPolicy.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title P256Verifier
 /// @notice Verificador secp256r1 / P-256 (Stage 3) com precompilado RIP-7212 (0x0100) e fallback em Solidity puro.
 /// @dev Exige normalização low-s (0 < s <= N/2), validação de ponto na curva e codificação canônica (hash, r, s, x, y).
-contract P256Verifier is ISignatureVerifier {
+///      Classificado como verificador clássico legado na janela de transição PQC (corte 2028-01-01).
+contract P256Verifier is ISignatureVerifier, IPqcTransitionAware {
     /// @notice Endereço canônico do precompilado RIP-7212 (secp256r1).
     address public constant RIP7212_PRECOMPILE = address(0x0100);
+
+    /// @inheritdoc IPqcTransitionAware
+    function isClassicalLegacyVerifier() external pure override returns (bool) {
+        return true;
+    }
+
+    /// @inheritdoc IPqcTransitionAware
+    function pqcCutoffTimestamp() external pure override returns (uint64) {
+        return PqcTransitionPolicy.DEFAULT_PQC_CUTOFF_TIMESTAMP;
+    }
+
+    /// @inheritdoc IPqcTransitionAware
+    function pqcTransitionStatus(uint64 evaluationTimestamp) external pure override returns (uint8) {
+        if (evaluationTimestamp >= PqcTransitionPolicy.DEFAULT_PQC_CUTOFF_TIMESTAMP) {
+            return PqcTransitionPolicy.STATUS_DISALLOWED_POST_CUTOFF;
+        }
+        return PqcTransitionPolicy.STATUS_LEGACY_DEPRECATED;
+    }
 
     // Parâmetros da curva NIST P-256 (secp256r1).
     uint256 internal constant P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;

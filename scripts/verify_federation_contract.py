@@ -19,6 +19,15 @@ from typing import Any, NoReturn
 
 CANONICAL_CHAIN_REPO_URL = "https://github.com/rafael-arkhe/arkhe-chain"
 CANONICAL_PROTO_CRATE_RELPATH = "integration/arkhe-federation-proto"
+CANONICAL_PROTO_CONTRACT_PATHS: tuple[str, ...] = (
+    "integration/arkhe-federation-proto/proto",
+    "integration/arkhe-federation-proto/src",
+)
+CANONICAL_PROTO_MANIFEST_PATHS: tuple[str, ...] = (
+    "integration/arkhe-federation-proto/Cargo.toml",
+)
+PIN_DRIFT_REASON_PROTO_CONTRACT = "proto_contract_pin_drift"
+PIN_DRIFT_REASON_MANIFEST = "manifest_dependency_pin_drift"
 CANONICAL_PROTO_RELPATH = (
     "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
 )
@@ -82,8 +91,8 @@ REQUIRED_OOD_HARNESS_RECORD_FIELDS: tuple[str, ...] = (
     "execution_digest",
 )
 DEFAULT_MIN_CANONICAL_PROTO_SHA = "99f5102a51da721f136adef7b4166fd79172885d"
-HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,40}\Z")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
@@ -464,7 +473,7 @@ class HarnessContractParity:
 
         expected_code_hash = self.canonical_harness_code_hash()
         code_hash = doc.get("harness_code_hash")
-        if not isinstance(code_hash, str) or not SHA256_HEX_RE.match(code_hash):
+        if not isinstance(code_hash, str) or not SHA256_HEX_RE.fullmatch(code_hash):
             errors.append(
                 f"[{label}] harness_code_hash deve ser SHA-256 hexadecimal minúsculo de 64 caracteres "
                 f"(obtido {code_hash!r})"
@@ -476,7 +485,7 @@ class HarnessContractParity:
             )
 
         contract_digest = doc.get("contract_digest")
-        if not isinstance(contract_digest, str) or not SHA256_HEX_RE.match(contract_digest):
+        if not isinstance(contract_digest, str) or not SHA256_HEX_RE.fullmatch(contract_digest):
             errors.append(
                 f"[{label}] contract_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres "
                 f"(obtido {contract_digest!r})"
@@ -778,8 +787,11 @@ DEFAULT_FEDERATION_PROTO_CONSUMERS: tuple[FederationProtoConsumer, ...] = (
 def resolve_canonical_proto_sha(
     chain_dir: Path,
     fallback_sha: str = DEFAULT_MIN_CANONICAL_PROTO_SHA,
+    *,
+    paths: tuple[str, ...] | None = None,
 ) -> str:
-    """Resolve o commit canônico mais recente de `integration/arkhe-federation-proto` em `arkhe-chain`."""
+    """Resolve o commit canônico mais recente para `paths` (ou `integration/arkhe-federation-proto`) em `arkhe-chain`."""
+    target_paths = paths if paths else (CANONICAL_PROTO_CRATE_RELPATH,)
     try:
         proc = subprocess.run(
             [
@@ -791,7 +803,7 @@ def resolve_canonical_proto_sha(
                 "1",
                 "--format=%H",
                 "--",
-                CANONICAL_PROTO_CRATE_RELPATH,
+                *target_paths,
             ],
             capture_output=True,
             text=True,
@@ -802,7 +814,7 @@ def resolve_canonical_proto_sha(
 
     if proc.returncode == 0:
         candidate = proc.stdout.strip().lower()
-        if HEX_SHA_RE.match(candidate):
+        if HEX_SHA_RE.fullmatch(candidate):
             return candidate
     return fallback_sha.lower()
 
@@ -814,14 +826,42 @@ class FederationProtoPinPolicy:
     expected_repo_url: str = CANONICAL_CHAIN_REPO_URL
     min_canonical_sha: str = DEFAULT_MIN_CANONICAL_PROTO_SHA
     consumers: tuple[FederationProtoConsumer, ...] = DEFAULT_FEDERATION_PROTO_CONSUMERS
+    proto_contract_paths: tuple[str, ...] = CANONICAL_PROTO_CONTRACT_PATHS
+    manifest_paths: tuple[str, ...] = CANONICAL_PROTO_MANIFEST_PATHS
+    min_proto_contract_sha: str | None = None
+    min_manifest_sha: str | None = None
+    strict_manifest_pins: bool = True
 
     def __post_init__(self) -> None:
-        if not HEX_SHA_RE.match(self.min_canonical_sha):
+        if not HEX_SHA_RE.fullmatch(self.min_canonical_sha):
             raise ValueError(
                 f"invalid min_canonical_sha in FederationProtoPinPolicy: {self.min_canonical_sha!r}"
             )
+        if self.min_proto_contract_sha is not None and not HEX_SHA_RE.fullmatch(
+            self.min_proto_contract_sha
+        ):
+            raise ValueError(
+                "invalid min_proto_contract_sha in FederationProtoPinPolicy: "
+                f"{self.min_proto_contract_sha!r}"
+            )
+        if self.min_manifest_sha is not None and not HEX_SHA_RE.fullmatch(self.min_manifest_sha):
+            raise ValueError(
+                f"invalid min_manifest_sha in FederationProtoPinPolicy: {self.min_manifest_sha!r}"
+            )
         if not self.consumers:
             raise ValueError("FederationProtoPinPolicy requires at least one expected consumer")
+        if not self.proto_contract_paths:
+            raise ValueError("FederationProtoPinPolicy requires at least one proto_contract_paths entry")
+        if not self.manifest_paths:
+            raise ValueError("FederationProtoPinPolicy requires at least one manifest_paths entry")
+
+    @property
+    def effective_min_proto_contract_sha(self) -> str:
+        return (self.min_proto_contract_sha or self.min_canonical_sha).lower()
+
+    @property
+    def effective_min_manifest_sha(self) -> str:
+        return (self.min_manifest_sha or self.min_canonical_sha).lower()
 
     @classmethod
     def for_chain_repo(
@@ -830,16 +870,38 @@ class FederationProtoPinPolicy:
         *,
         min_canonical_sha: str | None = None,
         consumers: tuple[FederationProtoConsumer, ...] = DEFAULT_FEDERATION_PROTO_CONSUMERS,
+        proto_contract_paths: tuple[str, ...] = CANONICAL_PROTO_CONTRACT_PATHS,
+        manifest_paths: tuple[str, ...] = CANONICAL_PROTO_MANIFEST_PATHS,
+        strict_manifest_pins: bool = True,
     ) -> FederationProtoPinPolicy:
-        resolved_sha = (
-            min_canonical_sha.strip().lower()
-            if min_canonical_sha is not None
-            else resolve_canonical_proto_sha(chain_dir)
-        )
+        if min_canonical_sha is not None:
+            resolved_sha = min_canonical_sha.strip().lower()
+            resolved_contract_sha = resolved_sha
+            resolved_manifest_sha = resolved_sha
+        else:
+            resolved_sha = resolve_canonical_proto_sha(
+                chain_dir,
+                paths=(*proto_contract_paths, *manifest_paths),
+            )
+            resolved_contract_sha = resolve_canonical_proto_sha(
+                chain_dir,
+                fallback_sha=resolved_sha,
+                paths=proto_contract_paths,
+            )
+            resolved_manifest_sha = resolve_canonical_proto_sha(
+                chain_dir,
+                fallback_sha=resolved_sha,
+                paths=manifest_paths,
+            )
         return cls(
             expected_repo_url=CANONICAL_CHAIN_REPO_URL,
             min_canonical_sha=resolved_sha,
             consumers=consumers,
+            proto_contract_paths=proto_contract_paths,
+            manifest_paths=manifest_paths,
+            min_proto_contract_sha=resolved_contract_sha,
+            min_manifest_sha=resolved_manifest_sha,
+            strict_manifest_pins=strict_manifest_pins,
         )
 
     def consumers_for_repo(self, repo: str) -> tuple[FederationProtoConsumer, ...]:
@@ -1005,20 +1067,20 @@ class ProtoSchema:
     services: dict[str, dict[str, ProtoRpc]]
 
 
-_PROTO_PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;\s*$")
+_PROTO_PACKAGE_RE = re.compile(r"\A\s*package\s+([A-Za-z0-9_.]+)\s*;\s*\Z")
 _PROTO_BLOCK_HEADER_RE = re.compile(
-    r"^(message|enum|service|oneof)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$"
+    r"\A(message|enum|service|oneof)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{\Z"
 )
-_PROTO_ENUM_VALUE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;$")
+_PROTO_ENUM_VALUE_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;\Z")
 _PROTO_MAP_FIELD_RE = re.compile(
-    r"^(map\s*<\s*[^,>]+\s*,\s*[^>]+\s*>)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;$"
+    r"\A(map\s*<\s*[^,>]+\s*,\s*[^>]+\s*>)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;\Z"
 )
 _PROTO_FIELD_RE = re.compile(
-    r"^(?:(repeated|optional|required)\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;$"
+    r"\A(?:(repeated|optional|required)\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;\Z"
 )
 _PROTO_RPC_RE = re.compile(
-    r"^rpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*"
-    r"returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*(?:;|\{.*)$"
+    r"\Arpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*"
+    r"returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*(?:;|\{.*)\Z"
 )
 
 
@@ -1075,12 +1137,12 @@ def parse_proto_schema(content: str) -> ProtoSchema:
             continue
 
         if not scope_stack:
-            pkg_match = _PROTO_PACKAGE_RE.match(line)
+            pkg_match = _PROTO_PACKAGE_RE.fullmatch(line)
             if pkg_match:
                 package = pkg_match.group(1)
                 continue
 
-        block_match = _PROTO_BLOCK_HEADER_RE.match(line)
+        block_match = _PROTO_BLOCK_HEADER_RE.fullmatch(line)
         if block_match:
             kind, name = block_match.group(1), block_match.group(2)
             if kind == "message":
@@ -1107,7 +1169,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
         if current_kind == "enum":
             if line.startswith(("option ", "reserved ")):
                 continue
-            enum_match = _PROTO_ENUM_VALUE_RE.match(line)
+            enum_match = _PROTO_ENUM_VALUE_RE.fullmatch(line)
             if enum_match:
                 variant_name, number_str = enum_match.group(1), enum_match.group(2)
                 enums[current_name][int(number_str)] = variant_name
@@ -1116,7 +1178,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
         if current_kind == "service":
             if line.startswith("option "):
                 continue
-            rpc_match = _PROTO_RPC_RE.match(line)
+            rpc_match = _PROTO_RPC_RE.fullmatch(line)
             if rpc_match:
                 rpc_name = rpc_match.group(1)
                 services[current_name][rpc_name] = ProtoRpc(
@@ -1132,7 +1194,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
         if msg_name is not None:
             if line.startswith(("option ", "reserved ", "extensions ")):
                 continue
-            map_match = _PROTO_MAP_FIELD_RE.match(line)
+            map_match = _PROTO_MAP_FIELD_RE.fullmatch(line)
             if map_match:
                 raw_type = re.sub(r"\s+", "", map_match.group(1))
                 field_name = map_match.group(2)
@@ -1144,7 +1206,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
                     number=number,
                 )
                 continue
-            field_match = _PROTO_FIELD_RE.match(line)
+            field_match = _PROTO_FIELD_RE.fullmatch(line)
             if field_match:
                 label = field_match.group(1) or ""
                 field_type = field_match.group(2)
@@ -1587,7 +1649,7 @@ def _git_rev_parse_commit(repo_dir: Path, rev: str) -> str | None:
     if proc.returncode != 0:
         return None
     resolved = proc.stdout.strip().lower()
-    return resolved if HEX_SHA_RE.match(resolved) else None
+    return resolved if HEX_SHA_RE.fullmatch(resolved) else None
 
 
 def _git_is_ancestor(repo_dir: Path, ancestor_sha: str, descendant_sha: str) -> bool:
@@ -1760,6 +1822,8 @@ def validate_federation_proto_pins(
     repo_dirs: Mapping[str, Path],
     policy: FederationProtoPinPolicy,
     chain_dir: Path,
+    *,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Valida convergência cross-repo e paridade de SHA canônico de `arkhe-federation-proto`."""
     errors: list[str] = []
@@ -1770,7 +1834,18 @@ def validate_federation_proto_pins(
     canonical_full_sha = (
         _git_rev_parse_commit(chain_dir, policy.min_canonical_sha) if chain_is_git else None
     )
-    canonical_sha = canonical_full_sha or policy.min_canonical_sha.lower()
+    contract_full_sha = (
+        _git_rev_parse_commit(chain_dir, policy.effective_min_proto_contract_sha)
+        if chain_is_git
+        else None
+    )
+    manifest_full_sha = (
+        _git_rev_parse_commit(chain_dir, policy.effective_min_manifest_sha)
+        if chain_is_git
+        else None
+    )
+    contract_sha = contract_full_sha or policy.effective_min_proto_contract_sha
+    manifest_sha = manifest_full_sha or policy.effective_min_manifest_sha
 
     for consumer in policy.consumers:
         repo_root = repo_dirs.get(consumer.repo)
@@ -1830,7 +1905,7 @@ def validate_federation_proto_pins(
                 )
 
             raw_rev = resolved_spec.get("rev")
-            if not isinstance(raw_rev, str) or not HEX_SHA_RE.match(raw_rev.strip()):
+            if not isinstance(raw_rev, str) or not HEX_SHA_RE.fullmatch(raw_rev.strip()):
                 errors.append(
                     f"arkhe-federation-proto must pin an explicit git commit SHA in {spec_origin}: {resolved_spec!r}"
                 )
@@ -1846,17 +1921,41 @@ def validate_federation_proto_pins(
                     )
                     continue
                 resolved_pin = resolved_commit
-                if not _git_is_ancestor(chain_dir, canonical_full_sha, resolved_pin):
+                effective_contract_sha = contract_full_sha or canonical_full_sha
+                effective_manifest_sha = manifest_full_sha or canonical_full_sha
+                if not _git_is_ancestor(chain_dir, effective_contract_sha, resolved_pin):
                     errors.append(
                         f"obsolete arkhe-federation-proto rev '{resolved_pin}' in {spec_origin}: "
-                        f"must include canonical proto commit '{canonical_full_sha}'"
+                        f"reason={PIN_DRIFT_REASON_PROTO_CONTRACT}; "
+                        f"must include canonical proto commit '{effective_contract_sha}'"
                     )
+                elif not _git_is_ancestor(chain_dir, effective_manifest_sha, resolved_pin):
+                    drift_msg = (
+                        f"obsolete arkhe-federation-proto rev '{resolved_pin}' in {spec_origin}: "
+                        f"reason={PIN_DRIFT_REASON_MANIFEST}; "
+                        f"must include canonical proto commit '{effective_manifest_sha}'"
+                    )
+                    if policy.strict_manifest_pins:
+                        errors.append(drift_msg)
+                    elif warnings_out is not None:
+                        warnings_out.append(drift_msg)
             else:
-                if not _shas_equivalent_without_git(pin_rev, canonical_sha):
+                if not _shas_equivalent_without_git(pin_rev, contract_sha):
                     errors.append(
                         f"obsolete or mismatched arkhe-federation-proto rev '{pin_rev}' in {spec_origin}: "
-                        f"expected canonical proto commit '{canonical_sha}'"
+                        f"reason={PIN_DRIFT_REASON_PROTO_CONTRACT}; "
+                        f"expected canonical proto commit '{contract_sha}'"
                     )
+                elif not _shas_equivalent_without_git(pin_rev, manifest_sha):
+                    drift_msg = (
+                        f"obsolete or mismatched arkhe-federation-proto rev '{pin_rev}' in {spec_origin}: "
+                        f"reason={PIN_DRIFT_REASON_MANIFEST}; "
+                        f"expected canonical proto commit '{manifest_sha}'"
+                    )
+                    if policy.strict_manifest_pins:
+                        errors.append(drift_msg)
+                    elif warnings_out is not None:
+                        warnings_out.append(drift_msg)
 
             observed_pins[dep_id] = resolved_pin
 
@@ -2002,6 +2101,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Override minimum canonical commit SHA for integration/arkhe-federation-proto",
     )
     parser.add_argument(
+        "--strict-manifest-pins",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Treat manifest/dependency-only pin drift in integration/arkhe-federation-proto/Cargo.toml "
+            "as a blocking error (default: enabled for release CI; pass --no-strict-manifest-pins "
+            "to downgrade manifest-only drift to a warning while keeping proto/API contract drift blocking)."
+        ),
+    )
+    parser.add_argument(
         "--harness-manifest",
         default=None,
         help="Optional path to an external/federated OOD eval harness contract JSON manifest to verify parity against.",
@@ -2115,23 +2224,30 @@ def main(argv: list[str] | None = None) -> int:
         else:
             repo_dirs["quadratic-agi"] = quadratic_dir
 
+    pin_warnings: list[str] = []
     try:
         pin_policy = FederationProtoPinPolicy.for_chain_repo(
             chain_dir,
             min_canonical_sha=args.min_canonical_sha,
+            strict_manifest_pins=args.strict_manifest_pins,
         )
     except ValueError as exc:
         errors.append(str(exc))
         observed_pins: dict[str, str] = {}
         min_canonical_sha = args.min_canonical_sha or DEFAULT_MIN_CANONICAL_PROTO_SHA
+        min_proto_contract_sha = min_canonical_sha
+        min_manifest_sha = min_canonical_sha
     else:
         pin_errors, observed_pins = validate_federation_proto_pins(
             repo_dirs=repo_dirs,
             policy=pin_policy,
             chain_dir=chain_dir,
+            warnings_out=pin_warnings,
         )
         errors.extend(pin_errors)
         min_canonical_sha = pin_policy.min_canonical_sha
+        min_proto_contract_sha = pin_policy.effective_min_proto_contract_sha
+        min_manifest_sha = pin_policy.effective_min_manifest_sha
 
     contract_errors, harness_report = validate_federation_contract(
         chain_dir,
@@ -2179,6 +2295,9 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(item, dict):
                     errors.append(f"proto breaking ({item.get('code')}): {item.get('detail')}")
 
+    for warn in pin_warnings:
+        print(f"WARN: {warn}", file=sys.stderr)
+
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)
@@ -2196,6 +2315,10 @@ def main(argv: list[str] | None = None) -> int:
         "orphan_runtime_reference_removed": True,
         "compose_manifest": str(compose_path),
         "min_canonical_proto_sha": min_canonical_sha,
+        "min_canonical_proto_contract_sha": min_proto_contract_sha,
+        "min_canonical_manifest_sha": min_manifest_sha,
+        "strict_manifest_pins": args.strict_manifest_pins,
+        "manifest_pin_warnings": pin_warnings,
         "pinned_proto_revs": observed_pins,
     }
     if harness_report is not None:

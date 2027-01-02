@@ -355,6 +355,16 @@ where
                 StatusCode::BAD_REQUEST,
                 format!("FAIL_CLOSED: INVALID_REQUEST: JSON inválido (chave duplicada): {msg}"),
             ),
+            StrictJsonParseError::MaxDepthExceeded { max_depth } => StrictJsonRejection::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "FAIL_CLOSED: INVALID_REQUEST: profundidade máxima JSON excedida ({max_depth})"
+                ),
+            ),
+            StrictJsonParseError::TrailingData(msg) => StrictJsonRejection::new(
+                StatusCode::BAD_REQUEST,
+                format!("FAIL_CLOSED: INVALID_REQUEST: tokens remanescentes em JSON: {msg}"),
+            ),
             StrictJsonParseError::Syntax(msg) => StrictJsonRejection::new(
                 StatusCode::BAD_REQUEST,
                 format!("FAIL_CLOSED: INVALID_REQUEST: JSON inválido: {msg}"),

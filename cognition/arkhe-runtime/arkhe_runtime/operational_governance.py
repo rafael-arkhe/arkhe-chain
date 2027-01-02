@@ -99,6 +99,12 @@ from arkhe_runtime.eval_receipt import (
     sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
+    CANONICAL_EFFECT_TRANSITIONS as CANONICAL_EFFECT_TRANSITIONS,
+)
+from arkhe_runtime.experiment_contract import (
+    EFFECT_LEDGER_SCHEMA_VERSION as EFFECT_LEDGER_SCHEMA_VERSION,
+)
+from arkhe_runtime.experiment_contract import (
     GLOBAL_AGI_CLAIM_SCOPE,
     ArtifactKind,
     ExperimentContractError,
@@ -109,12 +115,15 @@ from arkhe_runtime.experiment_contract import (
     strict_json_loads,
 )
 from arkhe_runtime.experiment_contract import (
+    EffectLedgerState as EffectLedgerState,
+)
+from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes as jcs_canonical_bytes,
 )
 from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical as sha256_jcs_canonical,
 )
-from arkhe_runtime.f01_jcs_core import is_strict_hex
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 from arkhe_runtime.inner_probing import (
     INNER_PROBE_BASIS_POINTS_MAX as INNER_PROBE_BASIS_POINTS_MAX,
 )
@@ -184,7 +193,6 @@ if TYPE_CHECKING:
     )
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
-EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
 
 EFFECT_LEDGER_SCHEMA_DOMAIN = b"ARKHE:EFFECT_LEDGER:SCHEMA:v1\x00"
 EFFECT_LEDGER_TRANSITION_DOMAIN = b"ARKHE:EFFECT_LEDGER:TRANSITION:v1\x00"
@@ -292,36 +300,12 @@ _METRIC_SOURCE_TYPES = (
 )
 
 
-class EffectLedgerState(str, Enum):
-    """Estados canônicos do ciclo de vida do Effect Ledger (`arkhe.effect-ledger.v1`)."""
-
-    PREPARE = "Prepare"
-    EXECUTE = "Execute"
-    COMMIT = "Commit"
-    COMPENSATE = "Compensate"
-    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
-
-    def is_terminal(self) -> bool:
-        """Indica se o estado do Effect Ledger é terminal (`Commit` ou `Compensate`)."""
-        return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
-
-
 CANONICAL_EFFECT_STATES: tuple[EffectLedgerState, ...] = (
     EffectLedgerState.PREPARE,
     EffectLedgerState.EXECUTE,
     EffectLedgerState.COMMIT,
     EffectLedgerState.COMPENSATE,
     EffectLedgerState.RECONCILIATION_REQUIRED,
-)
-
-CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
-    (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
-    (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
-    (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
-    (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
-    (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
-    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
-    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
 )
 
 
@@ -2632,8 +2616,12 @@ class Camada0ConstitutionAnchor:
 
 
 CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
-_CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_CONSTITUTION_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_strict_constitutional_receipt_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str) and value.startswith("sha256:") and is_strict_sha256_hex(value[7:])
+    )
 
 
 def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
@@ -2690,8 +2678,8 @@ class ConstitutionalReceipt:
         return (
             self.phi_c_verdict is PhiCBoundaryVerdict.PASS
             and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
-            and bool(_CONSTITUTION_SHA256_RE.match(self.constitution_sha256))
-            and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
+            and is_strict_sha256_hex(self.constitution_sha256)
+            and _is_strict_constitutional_receipt_digest(self.receipt_digest)
         )
 
 
@@ -2767,13 +2755,9 @@ def verify_constitutional_receipt_digest(
     constitution_path: Path | None = None,
 ) -> bool:
     """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
-    if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
-        receipt_digest
-    ):
+    if not _is_strict_constitutional_receipt_digest(receipt_digest):
         return False
-    if not isinstance(constitution_sha256, str) or not _CONSTITUTION_SHA256_RE.match(
-        constitution_sha256
-    ):
+    if not is_strict_sha256_hex(constitution_sha256):
         return False
     if not isinstance(declared_effect, str) or not declared_effect.strip():
         return False
