@@ -1,0 +1,11 @@
+[package]
+name = "arkhe-safety"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Guardião determinístico de fronteira relacional não-antropomórfica (HCADG Família K / GAP-H83-0001), sem autoridade de transição nem chaves de assinatura"
+
+[dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

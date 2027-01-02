@@ -1,0 +1,4 @@
+name = "arkhe-x402-verify-worker"
+main = "src/index.mjs"
+compatibility_date = "2026-10-01"
+workers_dev = false

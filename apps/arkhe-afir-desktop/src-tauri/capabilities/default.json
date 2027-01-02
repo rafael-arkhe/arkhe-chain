@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/capabilities.json",
+  "identifier": "default",
+  "description": "Capacidade mínima fail-closed restrita ao comando offline verify_afir_bundle.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-verify-afir-bundle"
+  ]
+}

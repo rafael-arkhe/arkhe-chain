@@ -52,6 +52,7 @@ members = [
   "cognition/arkhe-world-model",
   "cognition/arkhe-learning",
   "cognition/arkhe-agent",
+  "cognition/arkhe-safety",
 
   # Orchestration & Runtime
   "orchestration/arkhe-attestation-daemon",
@@ -70,6 +71,8 @@ members = [
   "orchestration/arkhe-health-agent",
   "orchestration/arkhe-host-dispatch",
   "orchestration/arkhe-warden",
+  "orchestration/arkhe-containers",
+  "orchestration/arkhe-workers",
 
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql-pool",
@@ -122,6 +125,7 @@ members = [
   "integrations/arkhe-python-runtime/bridge",
   "integrations/superapp-pilot",
   "apps/arkhe-ask",
+  "apps/arkhe-afir-desktop/src-tauri",
   "apps/arkhe-custody",
   "apps/arkhe-shmup/backend",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",

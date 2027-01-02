@@ -12,3 +12,6 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-state = { path = "../../state/arkhe-state" }
 ed25519-dalek.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }

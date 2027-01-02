@@ -1,0 +1,23 @@
+{
+  "$schema": "./gen/schemas/desktop-schema.json",
+  "productName": "Arkhe AFiR Desktop",
+  "version": "0.1.0",
+  "identifier": "org.arkhe.afir.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "title": "Arkhe AFiR Desktop — Verificador Offline",
+        "width": 960,
+        "height": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data:;"
+    }
+  }
+}
