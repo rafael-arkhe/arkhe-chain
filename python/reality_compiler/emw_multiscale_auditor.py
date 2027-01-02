@@ -13,6 +13,7 @@ import csv
 import io
 import math
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -66,7 +67,7 @@ class RozanovViolationError(EmwAuditError):
     """Lançada quando a integral de reflexão viola o limite físico de Rozanov."""
 
 
-class OperationalQualificationError(EmwAuditError):
+class OperationalQualificationError(EmwAuditError, EpistemicLaunderingError):
     """Lançada quando amostra de bancada (ex.: parafina FCN@CAs) ou sem qualificação ambiental completa tenta promoção operacional (EMW-I05)."""
 
 
@@ -146,11 +147,29 @@ class EnvironmentalQualificationStatus:
 
 
 class SpecimenMatrix(str, Enum):
-    """Matriz física do corpo de prova EMW (invariante EMW-I05)."""
+    """Matriz física legada do corpo de prova EMW (alias depreciado de ``TestMatrixType``; EMW-I05).
+
+    Depreciado: prefira ``TestMatrixType`` via ``MultiscaleEmwSpec.test_matrix_type``.
+    Valores são mapeados de forma estrita e fail-closed para ``TestMatrixType``.
+    """
 
     PARAFFIN_LAB_COMPOSITE = "paraffin_lab_composite"
     FREE_STANDING_COUPON = "free_standing_coupon"
     STRUCTURAL_PANEL = "structural_panel"
+
+
+_SPECIMEN_MATRIX_TO_TEST_MATRIX: dict[SpecimenMatrix, TestMatrixType] = {
+    SpecimenMatrix.PARAFFIN_LAB_COMPOSITE: TestMatrixType.PARAFFIN_LAB_COMPOSITE,
+    SpecimenMatrix.FREE_STANDING_COUPON: TestMatrixType.EPOXY_LAB_COUPON,
+    SpecimenMatrix.STRUCTURAL_PANEL: TestMatrixType.STRUCTURAL_COATING_QUALIFIED,
+}
+
+_TEST_MATRIX_TO_SPECIMEN_MATRIX: dict[TestMatrixType, SpecimenMatrix] = {
+    TestMatrixType.UNSPECIFIED_SIMULATION: SpecimenMatrix.PARAFFIN_LAB_COMPOSITE,
+    TestMatrixType.PARAFFIN_LAB_COMPOSITE: SpecimenMatrix.PARAFFIN_LAB_COMPOSITE,
+    TestMatrixType.EPOXY_LAB_COUPON: SpecimenMatrix.FREE_STANDING_COUPON,
+    TestMatrixType.STRUCTURAL_COATING_QUALIFIED: SpecimenMatrix.STRUCTURAL_PANEL,
+}
 
 
 @dataclass(frozen=True)
@@ -161,7 +180,13 @@ class MultiscaleEmwSpec:
     1. Atômica / eletrônica (ex.: perda dielétrica/dipolar, condutividade eletrônica);
     2. Microestrutural (ex.: porosidade, interfaces heterogêneas, inclusões);
     3. Macroscópica (ex.: espessura física ``thickness_mm``, permeabilidade estática ``static_permeability``,
-       terminação PEC, matriz do corpo de prova ``specimen_matrix`` e banda de operação).
+       terminação PEC, matriz de ensaio ``test_matrix_type`` e banda de operação).
+
+    Aliases depreciados (emitem ``DeprecationWarning`` e convergem para o gate canônico ``EMW-I05``):
+    - ``specimen_matrix``: alias depreciado de ``test_matrix_type``; conflito explícito entre ambos
+      falha fail-closed com ``EmwAuditError``.
+    - ``operational_qualification_claimed``: alias depreciado de ``claim_operational_qualification``;
+      conflito explícito entre ambos falha fail-closed com ``EmwAuditError``.
     """
 
     design_id: str
@@ -176,13 +201,13 @@ class MultiscaleEmwSpec:
     uncertainty_atomic: float = 0.0
     uncertainty_microstructural: float = 0.0
     uncertainty_macroscopic: float = 0.0
-    test_matrix_type: TestMatrixType = TestMatrixType.UNSPECIFIED_SIMULATION
+    test_matrix_type: TestMatrixType | str | None = None
     environmental_qualification: EnvironmentalQualificationStatus = (
         EnvironmentalQualificationStatus()
     )
-    claim_operational_qualification: bool = False
-    specimen_matrix: SpecimenMatrix | str = SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-    operational_qualification_claimed: bool = False
+    claim_operational_qualification: bool | None = None
+    specimen_matrix: SpecimenMatrix | str | None = None
+    operational_qualification_claimed: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.design_id, str) or not self.design_id.strip():
@@ -224,25 +249,105 @@ class MultiscaleEmwSpec:
             if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) < 0.0:
                 raise EmwAuditError(f"{name} deve ser finito e >= 0; recebido {val!r}.")
 
-        if isinstance(self.specimen_matrix, SpecimenMatrix):
-            coerced_matrix = self.specimen_matrix
-        elif isinstance(self.specimen_matrix, str):
-            try:
-                coerced_matrix = SpecimenMatrix(self.specimen_matrix.strip())
-            except ValueError as exc:
+        raw_specimen_matrix = self.specimen_matrix
+        raw_test_matrix = self.test_matrix_type
+        coerced_specimen_matrix: SpecimenMatrix | None = None
+        resolved_test_matrix: TestMatrixType | None = None
+
+        if raw_specimen_matrix is not None:
+            warnings.warn(
+                "MultiscaleEmwSpec.specimen_matrix está depreciado (EMW-I05); "
+                "use test_matrix_type.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            if isinstance(raw_specimen_matrix, SpecimenMatrix):
+                coerced_specimen_matrix = raw_specimen_matrix
+            elif isinstance(raw_specimen_matrix, str):
+                try:
+                    coerced_specimen_matrix = SpecimenMatrix(raw_specimen_matrix.strip().lower())
+                except ValueError as exc:
+                    raise EmwAuditError(
+                        f"specimen_matrix inválido: {raw_specimen_matrix!r}; "
+                        f"valores permitidos: {[m.value for m in SpecimenMatrix]}."
+                    ) from exc
+            else:
                 raise EmwAuditError(
-                    f"specimen_matrix inválido: {self.specimen_matrix!r}; "
-                    f"valores permitidos: {[m.value for m in SpecimenMatrix]}."
-                ) from exc
+                    "specimen_matrix deve ser SpecimenMatrix ou str; "
+                    f"recebido {type(raw_specimen_matrix).__name__}."
+                )
+
+        if raw_test_matrix is not None:
+            if isinstance(raw_test_matrix, TestMatrixType):
+                resolved_test_matrix = raw_test_matrix
+            elif isinstance(raw_test_matrix, str):
+                try:
+                    resolved_test_matrix = TestMatrixType(raw_test_matrix.strip().lower())
+                except ValueError as exc:
+                    raise EmwAuditError(
+                        f"test_matrix_type desconhecido: {raw_test_matrix!r}."
+                    ) from exc
+            else:
+                raise EmwAuditError(
+                    "test_matrix_type inválido: esperado TestMatrixType ou str; "
+                    f"recebido {type(raw_test_matrix).__name__}."
+                )
+
+        if coerced_specimen_matrix is not None and resolved_test_matrix is not None:
+            expected_test_matrix = _SPECIMEN_MATRIX_TO_TEST_MATRIX[coerced_specimen_matrix]
+            if resolved_test_matrix is not expected_test_matrix:
+                raise EmwAuditError(
+                    "Conflito fail-closed EMW-I05 entre specimen_matrix="
+                    f"{coerced_specimen_matrix.value!r} (mapeado para "
+                    f"{expected_test_matrix.value!r}) e test_matrix_type="
+                    f"{resolved_test_matrix.value!r}."
+                )
+        elif coerced_specimen_matrix is not None:
+            resolved_test_matrix = _SPECIMEN_MATRIX_TO_TEST_MATRIX[coerced_specimen_matrix]
+        elif resolved_test_matrix is not None:
+            coerced_specimen_matrix = _TEST_MATRIX_TO_SPECIMEN_MATRIX[resolved_test_matrix]
         else:
+            resolved_test_matrix = TestMatrixType.UNSPECIFIED_SIMULATION
+            coerced_specimen_matrix = SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
+
+        raw_claim_op = self.claim_operational_qualification
+        raw_op_claimed = self.operational_qualification_claimed
+
+        if raw_op_claimed is not None:
+            warnings.warn(
+                "MultiscaleEmwSpec.operational_qualification_claimed está depreciado (EMW-I05); "
+                "use claim_operational_qualification.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            if not isinstance(raw_op_claimed, bool):
+                raise EmwAuditError(
+                    "operational_qualification_claimed deve ser booleano; "
+                    f"recebido {raw_op_claimed!r}."
+                )
+
+        if raw_claim_op is not None and not isinstance(raw_claim_op, bool):
+            raise EmwAuditError("claim_operational_qualification deve ser booleano.")
+
+        if (
+            raw_claim_op is not None
+            and raw_op_claimed is not None
+            and raw_claim_op is not raw_op_claimed
+        ):
             raise EmwAuditError(
-                f"specimen_matrix deve ser SpecimenMatrix ou str; recebido {type(self.specimen_matrix).__name__}."
+                "Conflito fail-closed EMW-I05 entre claim_operational_qualification="
+                f"{raw_claim_op!r} e operational_qualification_claimed={raw_op_claimed!r}."
             )
 
-        if not isinstance(self.operational_qualification_claimed, bool):
+        resolved_claim_op = (
+            raw_claim_op
+            if raw_claim_op is not None
+            else (raw_op_claimed if raw_op_claimed is not None else False)
+        )
+
+        if not isinstance(self.environmental_qualification, EnvironmentalQualificationStatus):
             raise EmwAuditError(
-                "operational_qualification_claimed deve ser booleano; "
-                f"recebido {self.operational_qualification_claimed!r}."
+                "environmental_qualification deve ser instância de EnvironmentalQualificationStatus."
             )
 
         object.__setattr__(self, "thickness_mm", float(self.thickness_mm))
@@ -255,29 +360,10 @@ class MultiscaleEmwSpec:
             self, "uncertainty_microstructural", float(self.uncertainty_microstructural)
         )
         object.__setattr__(self, "uncertainty_macroscopic", float(self.uncertainty_macroscopic))
-        object.__setattr__(self, "specimen_matrix", coerced_matrix)
-
-        if isinstance(self.test_matrix_type, TestMatrixType):
-            resolved_matrix = self.test_matrix_type
-        elif isinstance(self.test_matrix_type, str):
-            try:
-                resolved_matrix = TestMatrixType(self.test_matrix_type.strip().lower())
-            except ValueError as exc:
-                raise EmwAuditError(
-                    f"test_matrix_type desconhecido: {self.test_matrix_type!r}."
-                ) from exc
-        else:
-            raise EmwAuditError(
-                f"test_matrix_type inválido: esperado TestMatrixType ou str; recebido {type(self.test_matrix_type).__name__}."
-            )
-        object.__setattr__(self, "test_matrix_type", resolved_matrix)
-
-        if not isinstance(self.environmental_qualification, EnvironmentalQualificationStatus):
-            raise EmwAuditError(
-                "environmental_qualification deve ser instância de EnvironmentalQualificationStatus."
-            )
-        if not isinstance(self.claim_operational_qualification, bool):
-            raise EmwAuditError("claim_operational_qualification deve ser booleano.")
+        object.__setattr__(self, "specimen_matrix", coerced_specimen_matrix)
+        object.__setattr__(self, "test_matrix_type", resolved_test_matrix)
+        object.__setattr__(self, "claim_operational_qualification", resolved_claim_op)
+        object.__setattr__(self, "operational_qualification_claimed", resolved_claim_op)
 
     @property
     def is_bench_matrix(self) -> bool:
