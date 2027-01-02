@@ -96,4 +96,55 @@ describe('AgiPrimitivesPanelComponent', () => {
     expect(modal.attemptSubmit().allowed).toBe(true);
     expect(submitSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('exige O-06 (48/48) e confirmação em 2 etapas no modal agi-model-promotion', () => {
+    const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
+    fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
+    fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
+    fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
+    fixture.componentRef.setInput('o06Passed', 47);
+    fixture.componentRef.setInput('o06Total', 48);
+    fixture.componentRef.setInput('candidateDigest', `sha256:${VALID_SHA_B}`);
+    fixture.componentRef.setInput('confirmStep', '1');
+    fixture.detectChanges();
+
+    const submitSpy = vi.fn();
+    fixture.componentInstance.agiActionSubmitted.subscribe(submitSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const modal = el.querySelector(
+      'arkhe-agi-fail-closed-modal',
+    ) as ArkheAgiFailClosedModalElement;
+
+    fixture.componentInstance.openModal('agi-model-promotion');
+    fixture.detectChanges();
+
+    modal.setAttribute('model-id', 'arkhe-nc1-candidate-v4');
+    modal.setAttribute('registry-op', 'promote');
+    modal.setAttribute('expressivity', 'NC1');
+    modal.setAttribute('evidence-digest', `sha256:${VALID_SHA_B}`);
+    modal.setAttribute('pending-gates', '0');
+
+    // O-06 47/48 e etapa 1 -> bloqueio fail-closed
+    expect(modal.attemptSubmit().allowed).toBe(false);
+    expect(submitSpy).not.toHaveBeenCalled();
+
+    // O-06 48/48 mas ainda na etapa 1 -> bloqueio fail-closed
+    fixture.componentRef.setInput('o06Passed', 48);
+    fixture.detectChanges();
+    expect(modal.attemptSubmit().allowed).toBe(false);
+    expect(submitSpy).not.toHaveBeenCalled();
+
+    // O-06 48/48 + etapa 2 confirmada -> libera submissão
+    fixture.componentRef.setInput('confirmStep', '2');
+    fixture.detectChanges();
+    expect(modal.attemptSubmit().allowed).toBe(true);
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(submitSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modalKind: 'agi-model-promotion',
+        verdict: 'ALLOWED',
+      }),
+    );
+  });
 });

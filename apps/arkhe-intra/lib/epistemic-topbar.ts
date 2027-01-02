@@ -1,12 +1,16 @@
 /**
- * Contratos tipados fail-closed da Top Bar Epistêmica (`EpistemicTopBar`) e da
- * Paleta de Comandos global (`CommandPalette`, `Cmd/Ctrl+K`) no Arkhe-Intra.
+ * Contratos tipados fail-closed da Top Bar Epistêmica (`EpistemicTopBar`), dos
+ * 5 Perfis Operacionais (`OperationalProfile`) e da Paleta de Comandos global
+ * (`CommandPalette`, `Cmd/Ctrl+K`) no Arkhe-Intra.
  *
  * Espelho canônico da máquina de estados dos 5 Perfis Operacionais
  * (`LOCAL_ONLINE`, `LOCAL_OFFLINE`, `DISTRIBUTED_CONNECTED`, `DEGRADED`, `RECOVERY`)
  * definida em `arkhe/arkhe-ui/src/app/agi-shell-contract.ts`.
- * No runtime web puro (sem daemon desktop Tauri `probe_bitllm_local`), a saúde
- * local do BitLLM (`127.0.0.1:7778`) assume `OFFLINE` em modo fail-closed.
+ * No runtime Desktop/Tauri (`arkhe-ui`), a sonda Rust local `probe_bitllm_local`
+ * (`src-tauri/src/lib.rs:198,812`) e `tauri_plugin_notification::init()`
+ * (`src-tauri/src/lib.rs:908`) já estão registrados; no runtime web puro
+ * (`arkhe-intra`), a saúde local do BitLLM (`127.0.0.1:7778`) assume `OFFLINE`
+ * em modo fail-closed.
  */
 
 import type { UsfAgiModalId, UsfAgiViewId } from './usf-agi-contract';
@@ -16,6 +20,10 @@ export type EpistemicTopBarTauStatus = 'VERIFIED' | 'HOLD' | 'EXPIRED' | 'INVALI
 
 export type EpistemicFreezeGateStatus = 'NOT_AUTHORIZED' | 'AUTHORIZED' | 'FROZEN';
 
+/**
+ * Os 5 Perfis Operacionais canônicos do Standalone App AGI (`SA-I10`),
+ * com serialização JSON/JCS idêntica em `arkhe`, `arkhe-chain`, `arkhe-os` e `quadratic-agi`.
+ */
 export const AGI_OPERATIONAL_PROFILES = Object.freeze([
   'LOCAL_ONLINE',
   'LOCAL_OFFLINE',
@@ -25,6 +33,83 @@ export const AGI_OPERATIONAL_PROFILES = Object.freeze([
 ] as const);
 
 export type AgiOperationalProfile = (typeof AGI_OPERATIONAL_PROFILES)[number];
+
+export const OPERATIONAL_PROFILES = AGI_OPERATIONAL_PROFILES;
+
+export type OperationalProfile = AgiOperationalProfile;
+
+export interface OperationalProfileDescriptor {
+  readonly id: OperationalProfile;
+  readonly labelPtBr: string;
+  readonly allowsMutations: boolean;
+  readonly summaryPtBr: string;
+}
+
+export const OPERATIONAL_PROFILE_DESCRIPTORS: Readonly<
+  Record<OperationalProfile, OperationalProfileDescriptor>
+> = Object.freeze({
+  LOCAL_ONLINE: Object.freeze({
+    id: 'LOCAL_ONLINE',
+    labelPtBr: 'Local Online',
+    allowsMutations: true,
+    summaryPtBr: 'BitLLM local (127.0.0.1:7778) + daemon/web local + acesso de rede controlado.',
+  }),
+  LOCAL_OFFLINE: Object.freeze({
+    id: 'LOCAL_OFFLINE',
+    labelPtBr: 'Local Offline',
+    allowsMutations: true,
+    summaryPtBr: 'Operação air-gapped / local-first; provas e recibos verificados localmente.',
+  }),
+  DISTRIBUTED_CONNECTED: Object.freeze({
+    id: 'DISTRIBUTED_CONNECTED',
+    labelPtBr: 'Distribuído Conectado',
+    allowsMutations: true,
+    summaryPtBr: 'Malha P2P P0–P8 ativa com Native Full Node / Daemon ou Browser Node.',
+  }),
+  DEGRADED: Object.freeze({
+    id: 'DEGRADED',
+    labelPtBr: 'Degradado (Fail-Closed)',
+    allowsMutations: false,
+    summaryPtBr:
+      'τ != VERIFIED ou limite operacional (ex.: SYMMETRIC_NAT_HOLE_PUNCH_LIMIT); mutações bloqueadas.',
+  }),
+  RECOVERY: Object.freeze({
+    id: 'RECOVERY',
+    labelPtBr: 'Recuperação / Quarentena',
+    allowsMutations: false,
+    summaryPtBr:
+      'Quarentena ativa (agi-containment-control), KillHook / Graduated Response e reconciliação de ledger.',
+  }),
+});
+
+export function isOperationalProfile(value: unknown): value is OperationalProfile {
+  return (
+    typeof value === 'string' &&
+    (OPERATIONAL_PROFILES as readonly string[]).includes(value)
+  );
+}
+
+export function resolveOperationalProfile(input: {
+  readonly tau: EpistemicTopBarTauStatus;
+  readonly quarantineActive?: boolean;
+  readonly p2pConnected?: boolean;
+  readonly offline?: boolean;
+  readonly degraded?: boolean;
+}): OperationalProfile {
+  if (input.quarantineActive) {
+    return 'RECOVERY';
+  }
+  if (input.tau !== 'VERIFIED' || input.degraded) {
+    return 'DEGRADED';
+  }
+  if (input.p2pConnected) {
+    return 'DISTRIBUTED_CONNECTED';
+  }
+  if (input.offline) {
+    return 'LOCAL_OFFLINE';
+  }
+  return 'LOCAL_ONLINE';
+}
 
 export const BITLLM_HEALTH_STATUSES = Object.freeze(['ONLINE', 'OFFLINE', 'DEGRADED'] as const);
 

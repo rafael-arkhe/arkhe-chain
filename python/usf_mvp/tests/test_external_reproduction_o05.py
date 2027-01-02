@@ -27,6 +27,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from usf_mvp.external_reproduction_o05 import (
+    _SHA256_DIGEST_RE,
+    _SHA256_HEX_RE,
     ALLOWED_REPORT_KEYS,
     FORBIDDEN_RUNTIME_MODULE_PREFIXES,
     O05_REPORT_SCHEMA_VERSION,
@@ -496,3 +499,58 @@ def test_zero_assert_nodes_in_production_module() -> None:
         f"Encontrado(s) nó(s) assert em código de produção (proibido sob python3 -O): "
         f"linhas {[n.lineno for n in assert_nodes]}"
     )
+
+
+def test_o05_digest_regexes_enforce_strict_anchors_and_reject_trailing_newline(
+    tmp_path: Path,
+) -> None:
+    """Helpers de digest O-05 usam ancoragem estrita \\A...\\Z (re.ASCII) e rejeitam '\\n' final."""
+    assert _SHA256_HEX_RE.pattern == r"\A[0-9a-f]{64}\Z"
+    assert bool(_SHA256_HEX_RE.flags & re.ASCII) is True
+    assert _SHA256_DIGEST_RE.pattern == r"\Asha256:[0-9a-f]{64}\Z"
+    assert bool(_SHA256_DIGEST_RE.flags & re.ASCII) is True
+
+    valid_hex = hashlib.sha256(b"o05-digest-anchor-test").hexdigest()
+    valid_digest = f"sha256:{valid_hex}"
+    assert _SHA256_HEX_RE.fullmatch(valid_hex) is not None
+    assert _SHA256_HEX_RE.match(f"{valid_hex}\n") is None
+    assert _SHA256_HEX_RE.fullmatch(f"{valid_hex}\n") is None
+    assert _SHA256_DIGEST_RE.fullmatch(valid_digest) is not None
+    assert _SHA256_DIGEST_RE.match(f"{valid_digest}\n") is None
+    assert _SHA256_DIGEST_RE.fullmatch(f"{valid_digest}\n") is None
+
+    bundle, _public_raw, public_pem, _artifacts_dir = _make_signed_fixture(tmp_path)
+
+    bad_payload_digest = copy.deepcopy(bundle)
+    bad_payload_digest["payload_jcs_digest"] = f"{bundle['payload_jcs_digest']}\n"
+    rep_payload = verify_reproduction_bundle(
+        bad_payload_digest,
+        public_key=public_pem,
+        verifier_id="verificador-externo-nl-01",
+    )
+    assert rep_payload.status == VerificationStatus.VERIFICATION_FAILED
+    assert rep_payload.failure_code == O05FailureCode.PAYLOAD_DIGEST_MISMATCH.value
+
+    bad_artifact_hex = copy.deepcopy(bundle)
+    bad_artifact_hex["payload"]["artifacts"][0]["sha256"] = (
+        f"{bundle['payload']['artifacts'][0]['sha256']}\n"
+    )
+    rep_art = verify_reproduction_bundle(
+        bad_artifact_hex,
+        public_key=public_pem,
+        verifier_id="verificador-externo-nl-02",
+    )
+    assert rep_art.status == VerificationStatus.VERIFICATION_FAILED
+    assert rep_art.failure_code == O05FailureCode.ARTIFACT_INTEGRITY_FAILURE.value
+
+    bad_verdict_digest = copy.deepcopy(bundle)
+    bad_verdict_digest["payload"]["verdicts"][0]["verdict_jcs_digest"] = (
+        f"{bundle['payload']['verdicts'][0]['verdict_jcs_digest']}\n"
+    )
+    rep_verdict = verify_reproduction_bundle(
+        bad_verdict_digest,
+        public_key=public_pem,
+        verifier_id="verificador-externo-nl-03",
+    )
+    assert rep_verdict.status == VerificationStatus.VERIFICATION_FAILED
+    assert rep_verdict.failure_code == O05FailureCode.VERDICT_REPRODUCTION_MISMATCH.value

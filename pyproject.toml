@@ -111,6 +111,7 @@ markers = [
     "fast: testes rápidos unitários e de esquema",
     "slow: testes mais longos de estabilidade e integração",
     "very_slow: testes extensos sob demanda",
+    "quantum: testes que requerem o extra optional quantum (qiskit/qiskit-aer)",
 ]
 
 [tool.ruff]

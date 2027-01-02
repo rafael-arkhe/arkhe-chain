@@ -31,7 +31,7 @@ pub use billing::{
     StripeCheckoutConfig, StripeUsageEventData, StripeUsagePayload, StripeWebhookEvent,
     StripeWebhookInvoiceData, StripeWebhookKind, TenantBillingAccount, WebhookApplyOutcome,
     ALLOWED_PLAN_TIERS, BILLING_ACCOUNT_SCHEMA, CLOUD_INVOICE_SCHEMA, DEFAULT_STRIPE_API_BASE_URL,
-    STRIPE_METER_EVENT_SCHEMA,
+    MAX_STRIPE_WEBHOOK_SIGNATURES, STRIPE_METER_EVENT_SCHEMA,
 };
 pub use broker::{
     BillingEventBroker, BrokerError, BrokerMessage, BrokerOutagePolicy, EntitlementCache,
