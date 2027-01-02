@@ -8,6 +8,7 @@ import {
   filterCommandPaletteActions,
   formatBitLlmStatusBadge,
   formatFreezeGateBadge,
+  formatOperationalProfileBadge,
   type CommandPaletteAction,
   type EpistemicTopBarState,
   type EpistemicTopBarTauStatus,
@@ -60,6 +61,7 @@ export function EpistemicTopBar({
       aria-label="Barra epistêmica fail-closed"
       data-testid="epistemic-topbar"
       data-epistemic-tau={state.tau}
+      data-operational-profile={state.operationalProfile}
       data-freeze-gate={state.freezeGate}
       data-bitllm-status={state.bitLlmStatus}
     >
@@ -70,6 +72,17 @@ export function EpistemicTopBar({
         >
           <span className="epistemic-badge__dot" aria-hidden="true" />
           {`τ: ${state.tau}`}
+        </span>
+        <span
+          className={`epistemic-badge ${
+            state.operationalProfile === 'DEGRADED' || state.operationalProfile === 'RECOVERY'
+              ? 'epistemic-badge--warning'
+              : 'epistemic-badge--verified'
+          }`}
+          data-testid="epistemic-operational-profile"
+          data-operational-profile={state.operationalProfile}
+        >
+          {formatOperationalProfileBadge(state.operationalProfile)}
         </span>
         <span
           className={`epistemic-badge ${
