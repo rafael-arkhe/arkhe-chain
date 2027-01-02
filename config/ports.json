@@ -44,9 +44,9 @@
     },
     {
       "port": 8787,
-      "service": "MCP operational health only",
+      "service": "MCP server (arkhe-provenance-mcp)",
       "protocol": "HTTP",
-      "component": "integrations/mcp-server",
+      "component": "packaging/core/crates/arkhe-provenance-mcp",
       "authority": false,
       "required_binding": "127.0.0.1"
     },

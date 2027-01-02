@@ -1,7 +1,7 @@
 """Testes de contrato para healthchecks de containers, hardening não-root e toolchain Rust.
 
 Contrato canônico de healthcheck (`--probe-readyz`, sem `curl` nem `fetch(` inline):
-- `mcp` (`ops/mcp/Dockerfile`): `["CMD", "node", "src/index.js", "--probe-readyz"]`
+- `mcp` (`ops/mcp/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-provenance-mcp", "--probe-readyz"]`
 - `runtime` (`ops/runtime/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]`
 - `runtime-gpu` (`ops/runtime/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]`
 """
@@ -45,7 +45,10 @@ MAX_DEPENDABOT_OPEN_PRS = 5
 # e os Dockerfiles finais (`ops/mcp/Dockerfile` e `ops/runtime/Dockerfile`),
 # sem dependência de `curl` nem `fetch(` inline.
 CANONICAL_PROBE_READYZ_HEALTHCHECKS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "mcp": ("ops/mcp/Dockerfile", ("CMD", "node", "src/index.js", "--probe-readyz")),
+    "mcp": (
+        "ops/mcp/Dockerfile",
+        ("CMD", "/usr/local/bin/arkhe-provenance-mcp", "--probe-readyz"),
+    ),
     "runtime": (
         "ops/runtime/Dockerfile",
         ("CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"),
@@ -509,15 +512,14 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertNotIn(
             "curl",
             mcp_hc,
-            "Serviço 'mcp' deve usar probe nativo Node (--probe-readyz) em vez de curl em node:24-alpine.",
+            "Serviço 'mcp' deve usar probe nativo Rust (--probe-readyz) em vez de curl.",
         )
         self.assertNotIn(
             "fetch(",
             mcp_hc,
             "Serviço 'mcp' não deve usar fetch( inline no healthcheck; use --probe-readyz.",
         )
-        self.assertIn("node", mcp_hc)
-        self.assertIn("src/index.js", mcp_hc)
+        self.assertIn("/usr/local/bin/arkhe-provenance-mcp", mcp_hc)
         self.assertIn("--probe-readyz", mcp_hc)
 
         for runtime_service in ("runtime", "runtime-gpu"):

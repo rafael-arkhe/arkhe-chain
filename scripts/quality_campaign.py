@@ -48,7 +48,10 @@ groups = {
                 for p in sorted((ROOT / "apps/melodic-lab/tests").glob("*.test.ts"))
             ],
         ),
-        ("health-mcp", node + ["--test"], "integrations/mcp-server"),
+        (
+            "provenance-mcp-tests",
+            ["cargo", "test", "--locked", "-p", "arkhe-provenance-mcp", "--test", "acal_snapshot_mcp"],
+        ),
         (
             "chladni",
             node
@@ -114,12 +117,7 @@ groups = {
         ("intra-http", node + ["apps/arkhe-intra/scripts/http-smoke.mjs"]),
         (
             "mcp-tests",
-            node
-            + ["--test"]
-            + [
-                str(p.relative_to(ROOT))
-                for p in sorted((ROOT / "integrations/verify-mcp/tests").glob("*.test.mjs"))
-            ],
+            ["cargo", "test", "--locked", "-p", "arkhe-provenance-mcp", "--test", "acal_snapshot_mcp"],
         ),
         (
             "e02-tests",

@@ -5,8 +5,6 @@
   "node_packages": [
     "apps/preflight",
     "apps/melodic-lab",
-    "integrations/mcp-server",
-    "integrations/verify-mcp",
     "integrations/near-agent-market",
     "apps/chladni-dashboard",
     "apps/arkhe-intra",
@@ -129,20 +127,13 @@
       "authority": false
     },
     {
-      "id": "agi-mcp",
-      "path": "integrations/mcp-server",
+      "id": "arkhe-provenance-mcp",
+      "path": "packaging/core/crates/arkhe-provenance-mcp",
       "layer": "integration",
-      "status": "health-scaffold",
+      "status": "active",
       "authority": false,
-      "port": 8787
-    },
-    {
-      "id": "verify-mcp",
-      "path": "integrations/verify-mcp",
-      "layer": "integration",
-      "status": "active-adapter",
-      "authority": false,
-      "transport": "stdio"
+      "port": 8787,
+      "transport": "http+stdio"
     },
     {
       "id": "cosign",
@@ -757,10 +748,10 @@
     ]
   },
   "health_scaffold": {
-    "file": "integrations/mcp-server/src/index.js",
+    "file": "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
     "requires": [
-      "authority: \"none\"",
-      "createHealthServer"
+      "MCP_AUTHORITY_MODE",
+      "validate_mcp_mediation_request"
     ],
     "forbids": [
       "decide_event",

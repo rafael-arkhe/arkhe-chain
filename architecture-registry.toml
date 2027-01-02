@@ -1256,12 +1256,7 @@ trust_tier = "institutional-verifier"
 [canonical_mcp_servers.arkhe-provenance-mcp]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "packaging/core/crates/arkhe-provenance-mcp"
-description = "Servidor MCP canônico de proveniência AFiR/WormGraph em rafael-arkhe/arkhe-chain"
-
-[canonical_mcp_servers.arkhe-agi-mcp]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integrations/mcp-server"
-description = "Servidor MCP de integração Node/HTTP mediado pelo ContainmentGate (fail-closed) em rafael-arkhe/arkhe-chain"
+description = "Servidor MCP canônico único de proveniência, verificação offline e mediação ContainmentGate em rafael-arkhe/arkhe-chain"
 
 [canonical_mcp_servers.arkhe-mcp]
 owner_repo = "rafael-arkhe/arkhe"

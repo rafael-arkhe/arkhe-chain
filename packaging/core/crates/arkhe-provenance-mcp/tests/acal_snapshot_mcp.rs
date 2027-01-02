@@ -390,3 +390,49 @@ async fn consolidated_mcp_exposes_all_six_tools_and_enforces_fail_closed_contrac
     mcp_server.abort();
     rt_server.abort();
 }
+
+#[test]
+fn consolidated_single_mcp_server_forbids_legacy_duplicates() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .ancestors()
+        .nth(4)
+        .expect("workspace root must exist 4 levels above arkhe-provenance-mcp");
+
+    assert!(
+        !repo_root.join("integrations/mcp-server").exists(),
+        "servidor MCP legado integrations/mcp-server deve permanecer removido"
+    );
+    assert!(
+        !repo_root.join("integrations/verify-mcp").exists(),
+        "servidor MCP legado integrations/verify-mcp deve permanecer removido"
+    );
+
+    let registry_raw = std::fs::read_to_string(repo_root.join("architecture-registry.toml"))
+        .expect("architecture-registry.toml deve existir na raiz do repositório");
+    assert!(
+        registry_raw.contains("[canonical_mcp_servers.arkhe-provenance-mcp]"),
+        "arkhe-provenance-mcp deve ser o servidor MCP canônico registrado"
+    );
+    assert!(
+        !registry_raw.contains("[canonical_mcp_servers.arkhe-agi-mcp]"),
+        "registro legado arkhe-agi-mcp não pode coexistir em architecture-registry.toml"
+    );
+    assert!(
+        !registry_raw.contains("integrations/mcp-server")
+            && !registry_raw.contains("integrations/verify-mcp"),
+        "architecture-registry.toml não pode apontar para diretórios MCP legados"
+    );
+
+    let arch_raw = std::fs::read_to_string(repo_root.join("config/architecture.json"))
+        .expect("config/architecture.json deve existir");
+    assert!(
+        arch_raw.contains("arkhe-provenance-mcp"),
+        "config/architecture.json deve registrar arkhe-provenance-mcp"
+    );
+    assert!(
+        !arch_raw.contains("integrations/mcp-server")
+            && !arch_raw.contains("integrations/verify-mcp"),
+        "config/architecture.json não pode referenciar servidores MCP duplicados"
+    );
+}

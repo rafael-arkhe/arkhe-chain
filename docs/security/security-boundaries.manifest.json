@@ -922,8 +922,8 @@
       "repo": "arkhe-chain",
       "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
       "zero_trust_boundary": "IPC/Unix Socket & MCP",
-      "path": "integrations/mcp-server/src/containment-contract.js",
-      "symbol": "validateMediationRequest",
+      "path": "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+      "symbol": "validate_mcp_mediation_request",
       "symbol_kind": "function"
     },
     {

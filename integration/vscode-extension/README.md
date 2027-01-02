@@ -1,6 +1,6 @@
 # Extensão IDE Arkhe Verify (`integration/vscode-extension`)
 
-Ponte local para verificação inline de recibos e artefatos Arkhe em editores compatíveis com VS Code / Cursor (`Fase F1` de [`design.md`](../../design.md) §3 e §6), delegando toda validação criptográfica ao servidor MCP local (`integrations/verify-mcp` + `arkhe-verify-wasm`) sem autoridade de transição (`authority: false`).
+Ponte local para verificação inline de recibos e artefatos Arkhe em editores compatíveis com VS Code / Cursor (`Fase F1` de [`design.md`](../../design.md) §3 e §6), delegando toda validação criptográfica ao servidor MCP local canônico (`packaging/core/crates/arkhe-provenance-mcp` + `arkhe-verify-core`) sem autoridade de transição (`authority: false`).
 
 ## Estrutura
 

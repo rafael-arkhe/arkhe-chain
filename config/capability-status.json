@@ -7,7 +7,7 @@
     {
       "id": "artifact-digest",
       "status": "IMPLEMENTED",
-      "source": "integrations/verify-mcp/src/tools/verify-artifact.ts",
+      "source": "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
       "claim": "BLAKE3 digest calculation only"
     },
     {
@@ -21,7 +21,7 @@
       "status": "ED25519_PROFILE_TESTED",
       "source": "verification/crates/arkhe-verify-core/src/c2pa/signature.rs",
       "claim": "Ed25519 claim binding over canonical C2PA claim bytes with caller-pinned trust roots; standard C2PA/COSE validation, root provenance and signer intent NOT_PERFORMED",
-      "validation": "verification/crates/arkhe-verify-core/tests/c2pa_signature.rs; integrations/verify-mcp/tests/c2pa-signature.test.mjs"
+      "validation": "verification/crates/arkhe-verify-core/tests/c2pa_signature.rs; packaging/core/crates/arkhe-provenance-mcp/tests/acal_snapshot_mcp.rs"
     },
     {
       "id": "gguf-metadata",
@@ -32,7 +32,7 @@
     {
       "id": "mmr-inclusion-mcp",
       "status": "OFFLINE_VECTORS_AND_MCP_TESTED",
-      "source": "integrations/verify-mcp/src/tools/verify-mmr.ts",
+      "source": "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
       "profile": "verification/docs/MMR-PROFILE.md",
       "claim": "Inclusion relative to supplied root; checkpoint authentication not performed",
       "validation_reference": "docs/evidence/2026-10-19T124124Z-remaining-elements-batch1/results.json"

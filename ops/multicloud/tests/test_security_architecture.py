@@ -1329,7 +1329,7 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
             "evidence/arkhe-evidential-daemon/src/server.rs::read_bounded_ipc_line",
             "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
-            "integrations/mcp-server/src/containment-contract.js::validateMediationRequest",
+            "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs::validate_mcp_mediation_request",
             "cognition/arkhe-runtime/arkhe_runtime/metacognition/graduated_response.py::AuthorityToken",
             "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py::HumanEscalationBudget",
             "orchestration/arkhe-broker-daemon/src/queue.rs::PersistentRiskLedger",

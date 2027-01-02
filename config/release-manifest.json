@@ -7,8 +7,8 @@
     "enabled": true,
     "algorithm": "sha256",
     "fail_closed": true,
-    "artifact_count": 31,
-    "manifest_content_sha256": "1dd052464f50f67466c194e96495e5fb590bd21cd959ca574199a5f06916d871"
+    "artifact_count": 30,
+    "manifest_content_sha256": "91c546ebb33104cda3ed298beb7473a4d1995f647822ed68beafc05e4cf0dfc1"
   },
   "interfaces": [
     {
@@ -163,8 +163,8 @@
           "id": "root-docker-compose",
           "path": "docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "be083122a793046e90d0d6427845555562d82e1a73248c5985a4fcf93aec2455",
-          "size_bytes": 9617
+          "sha256": "73302b03c3337088d78087a5c7db58c57d5972581f66a4aba9e196c9c58f874b",
+          "size_bytes": 9632
         },
         {
           "id": "ops-runtime-dockerfile",
@@ -177,8 +177,8 @@
           "id": "ops-mcp-dockerfile",
           "path": "ops/mcp/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "3ca061dd852595e71b69768985dee8a91679052fc27a198d28a79334f63e2028",
-          "size_bytes": 333
+          "sha256": "86de127dbc3d054689efd87fdef368b7f64a2145e50f5661f981ca132fdb929a",
+          "size_bytes": 685
         },
         {
           "id": "ops-health-agent-dockerfile",
@@ -302,48 +302,40 @@
         "mcp-stdio"
       ],
       "build_paths": [
-        "integrations/mcp-server/package.json",
-        "integrations/mcp-server/src/index.js",
-        "integrations/verify-mcp/package.json",
-        "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+        "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+        "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+        "packaging/core/crates/arkhe-provenance-mcp/src/main.rs"
       ],
       "artifacts": [
-        {
-          "id": "mcp-server-package",
-          "path": "integrations/mcp-server/package.json",
-          "kind": "npm-manifest",
-          "sha256": "e0fa94f26dd5035e331430c4bdddd3699d0deb6b84f05889d3c8c020d99e3f17",
-          "size_bytes": 182
-        },
-        {
-          "id": "mcp-server-entrypoint",
-          "path": "integrations/mcp-server/src/index.js",
-          "kind": "mcp-server-source",
-          "sha256": "a7abfb3e4f4e3432e6156ef398dc509635d522120e29c17efaa49ed99e56dc53",
-          "size_bytes": 15147
-        },
-        {
-          "id": "verify-mcp-package",
-          "path": "integrations/verify-mcp/package.json",
-          "kind": "npm-manifest",
-          "sha256": "02ad697eb9558a90232e6cf4da8268327177712f498ab5c276eb0727c36df289",
-          "size_bytes": 434
-        },
         {
           "id": "provenance-mcp-crate",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
           "sha256": "feb4533af0ff76435b6c415741ef46ecf86860028e1172a3b81fe581cff1f2fb",
           "size_bytes": 1635
+        },
+        {
+          "id": "provenance-mcp-lib",
+          "path": "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+          "kind": "mcp-server-source",
+          "sha256": "ff9fce4fdf40fe4ea1dd2a68309e1e9fdb2830be41b87961f19762f0dc8bfdc5",
+          "size_bytes": 319727
+        },
+        {
+          "id": "provenance-mcp-bin",
+          "path": "packaging/core/crates/arkhe-provenance-mcp/src/main.rs",
+          "kind": "mcp-server-source",
+          "sha256": "744eb4a64d5bc8a6e89463a9ded5ab90449472e288d5d7a156f6589151b95a80",
+          "size_bytes": 52799
         }
       ],
       "smoke_test": {
-        "command": "node --test integrations/mcp-server/tests/health.test.mjs",
+        "command": "cargo test --locked -p arkhe-provenance-mcp --test acal_snapshot_mcp",
         "status": "PASS",
         "checked_targets": [
-          "integrations/mcp-server/tests/health.test.mjs",
-          "integrations/verify-mcp/package.json",
-          "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+          "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+          "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+          "packaging/core/crates/arkhe-provenance-mcp/tests/acal_snapshot_mcp.rs"
         ]
       }
     },

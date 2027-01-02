@@ -51,8 +51,7 @@ Sincronizado com `config/architecture.json`, `Cargo.toml` e `pnpm-workspace.yaml
 | --- | --- |
 | @arkhe/preflight-ui | `apps/preflight` |
 | @arkhe/melodic-lab | `apps/melodic-lab` |
-| @arkhe/agi-mcp | `integrations/mcp-server` |
-| @arkhe/mcp-server | `integrations/verify-mcp` |
+| arkhe-provenance-mcp (Rust) | `packaging/core/crates/arkhe-provenance-mcp` |
 | @arkhe/near-agent-market | `integrations/near-agent-market` |
 | @arkhe/chladni-dashboard | `apps/chladni-dashboard` |
 | @arkhe/intra | `apps/arkhe-intra` |

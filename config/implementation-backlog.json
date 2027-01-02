@@ -34,9 +34,7 @@
         "C2PA-001 promoted to READY with positive and negative COSE_Sign1 vectors enforced by verify-vectors.py"
       ],
       "validation": [
-        "integrations/verify-mcp/tests/verification-scope.test.mjs",
-        "integrations/verify-mcp/tests/stdio.test.mjs",
-        "integrations/verify-mcp/tests/c2pa-signature.test.mjs",
+        "packaging/core/crates/arkhe-provenance-mcp/tests/acal_snapshot_mcp.rs",
         "verification/crates/arkhe-verify-core/tests/c2pa_signature.rs",
         "verification/crates/arkhe-verify-core/tests/golden_contract.rs",
         "verification/scripts/verify-vectors.py"

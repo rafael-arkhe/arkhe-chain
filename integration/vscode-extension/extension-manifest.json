@@ -9,7 +9,7 @@
   ],
   "mcpBinding": {
     "transport": "stdio",
-    "adapterPath": "integrations/verify-mcp/dist/index.js",
+    "adapterPath": "packaging/core/crates/arkhe-provenance-mcp",
     "wasmModulePath": "verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js"
   },
   "contributes": {

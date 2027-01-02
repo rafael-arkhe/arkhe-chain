@@ -131,14 +131,13 @@ def main():
         (
             "adapter-build",
             ".",
-            [
-                node,
-                "integrations/verify-mcp/node_modules/typescript/bin/tsc",
-                "-p",
-                "integrations/verify-mcp/tsconfig.json",
-            ],
+            ["cargo", "check", "--locked", "-p", "arkhe-provenance-mcp"],
         ),
-        ("adapter-tests", "integrations/verify-mcp", [node, "--test"]),
+        (
+            "adapter-tests",
+            ".",
+            ["cargo", "test", "--locked", "-p", "arkhe-provenance-mcp", "--test", "acal_snapshot_mcp"],
+        ),
         ("agi-sdk-tests", "agi-coder/packages/sdk-ts", [node, "--test"]),
         ("sigstore-tests", "integrations/cosign", [node, "--test"]),
     ]

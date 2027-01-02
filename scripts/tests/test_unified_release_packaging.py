@@ -2104,7 +2104,7 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         self,
     ) -> None:
         """Falha se o manifesto estiver dessincronizado ou se `--check-paths` não rodar em job rápido dedicado."""
-        # 1. `config/release-manifest.json` deve estar sincronizado com os 31 artefatos rastreados.
+        # 1. `config/release-manifest.json` deve estar sincronizado com os 30 artefatos rastreados.
         manifest = _load_manifest()
         verification = verify_release_manifest_checksums(
             manifest, root=ROOT, require_smoke_pass=True
@@ -2115,8 +2115,8 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
         self.assertEqual(
             verification.checked_artifacts,
-            31,
-            msg="Manifesto de release deve cobrir os 31 artefatos rastreados.",
+            30,
+            msg="Manifesto de release deve cobrir os 30 artefatos rastreados.",
         )
 
         # 2. `.github/workflows/governance-meta-gate.yml` deve isolar `--check-paths` em job leve

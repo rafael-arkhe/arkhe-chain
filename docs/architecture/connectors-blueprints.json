@@ -110,7 +110,7 @@
       ]
     },
     "mcp": {
-      "diagram_ref": "integrations/verify-mcp/README.md#fluxo-e2e-mcp",
+      "diagram_ref": "docs/specs/provenance-broker.md#fluxo-e2e-mcp",
       "sla": {
         "p95_ms": 150,
         "p99_ms": 300,
@@ -127,10 +127,8 @@
         "REJECTED_INVALID_SCHEMA"
       ],
       "integration_test_refs": [
-        "integrations/verify-mcp/tests/stdio.test.mjs",
-        "integrations/verify-mcp/tests/verification-scope.test.mjs",
-        "integrations/verify-mcp/tests/c2pa-signature.test.mjs",
-        "integrations/mcp-server/tests/health.test.mjs"
+        "packaging/core/crates/arkhe-provenance-mcp/tests/acal_snapshot_mcp.rs",
+        "packaging/core/crates/arkhe-provenance-mcp/tests/verify_http_receipt_envelope.rs"
       ]
     }
   }

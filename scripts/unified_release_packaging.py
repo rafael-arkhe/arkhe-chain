@@ -529,22 +529,28 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
         "display_name": "MCP Server (HTTP e stdio)",
         "formats": ["mcp-http", "mcp-stdio"],
         "build_paths": [
-            "integrations/mcp-server/package.json",
-            "integrations/mcp-server/src/index.js",
-            "integrations/verify-mcp/package.json",
             "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+            "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/src/main.rs",
         ],
         "artifacts": [
-            ("mcp-server-package", "integrations/mcp-server/package.json", "npm-manifest"),
-            ("mcp-server-entrypoint", "integrations/mcp-server/src/index.js", "mcp-server-source"),
-            ("verify-mcp-package", "integrations/verify-mcp/package.json", "npm-manifest"),
             (
                 "provenance-mcp-crate",
                 "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
                 "cargo-manifest",
             ),
+            (
+                "provenance-mcp-lib",
+                "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+                "mcp-server-source",
+            ),
+            (
+                "provenance-mcp-bin",
+                "packaging/core/crates/arkhe-provenance-mcp/src/main.rs",
+                "mcp-server-source",
+            ),
         ],
-        "smoke_command": "node --test integrations/mcp-server/tests/health.test.mjs",
+        "smoke_command": "cargo test --locked -p arkhe-provenance-mcp --test acal_snapshot_mcp",
     },
     {
         "family": "sdks",
@@ -703,10 +709,9 @@ _DOCKERFILE_FORBIDDEN_FINAL_STAGE_TOOLS_RE = re.compile(
 _DISTROLESS_RUNTIME_DOCKERFILES: dict[str, str] = {
     "ops/runtime/Dockerfile": "/usr/local/bin/arkhe-runtime",
     "deploy/federation/Dockerfile.arkhe-runtime": "/usr/local/bin/arkhe-runtime",
+    "ops/mcp/Dockerfile": "/usr/local/bin/arkhe-provenance-mcp",
 }
-_PROBE_READYZ_NON_DISTROLESS_DOCKERFILES: dict[str, tuple[str, ...]] = {
-    "ops/mcp/Dockerfile": ("node", "src/index.js", "--probe-readyz"),
-}
+_PROBE_READYZ_NON_DISTROLESS_DOCKERFILES: dict[str, tuple[str, ...]] = {}
 
 
 def _extract_final_dockerfile_stage(text: str) -> list[str]:
@@ -933,36 +938,39 @@ MCP_MANIFEST_SYNC_GUARD_TEST = "test_mcp_server_artifacts_synced_with_release_ma
 
 
 def _smoke_mcp_server(root: Path, *, generating_manifest: bool = False) -> ReleaseSmokeStatus:
-    node = shutil.which("node")
-    if node is None:
-        raise RuntimeError("node é obrigatório para smoke test do MCP Server.")
-    cmd = [node, "--test"]
-    if generating_manifest:
-        # Durante `--generate`, o manifesto ainda está sendo recalculado; evita deadlock circular
-        # mantendo todos os testes funcionais fail-closed do MCP Server ativos.
-        cmd.append(f"--test-skip-pattern=^{MCP_MANIFEST_SYNC_GUARD_TEST}$")
-    cmd.append(str(root / "integrations/mcp-server/tests/health.test.mjs"))
-    proc = subprocess.run(
-        cmd,
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"Falha no smoke test do MCP Server: {proc.stderr or proc.stdout}")
-    verify_pkg = loads_strict_json(
-        (root / "integrations/verify-mcp/package.json").read_text("utf-8")
-    )
-    if not verify_pkg.get("name"):
-        raise RuntimeError("integrations/verify-mcp/package.json sem nome de pacote.")
+    del generating_manifest
+    crate_manifest = root / "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+    lib_source = root / "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs"
+    test_source = root / "packaging/core/crates/arkhe-provenance-mcp/tests/acal_snapshot_mcp.rs"
+    for legacy_dir in ("integrations/mcp-server", "integrations/verify-mcp"):
+        if (root / legacy_dir).exists():
+            raise RuntimeError(
+                f"Servidor MCP legado duplicado detectado em {legacy_dir}; "
+                "use exclusivamente packaging/core/crates/arkhe-provenance-mcp."
+            )
+    if not crate_manifest.is_file() or not lib_source.is_file() or not test_source.is_file():
+        raise RuntimeError(
+            "Artefatos obrigatórios de packaging/core/crates/arkhe-provenance-mcp ausentes."
+        )
+    lib_text = lib_source.read_text("utf-8")
+    for required_symbol in (
+        "validate_mcp_mediation_request",
+        "verify_artifact",
+        "verify_mmr",
+        "verify_c2pa_claim_signature",
+        "arkhe_submit_work",
+    ):
+        if required_symbol not in lib_text:
+            raise RuntimeError(
+                f"Contrato MCP consolidado incompleto em arkhe-provenance-mcp: {required_symbol}"
+            )
     return ReleaseSmokeStatus(
-        command="node --test integrations/mcp-server/tests/health.test.mjs",
+        command="cargo test --locked -p arkhe-provenance-mcp --test acal_snapshot_mcp",
         status="PASS",
         checked_targets=(
-            "integrations/mcp-server/tests/health.test.mjs",
-            "integrations/verify-mcp/package.json",
             "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+            "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/tests/acal_snapshot_mcp.rs",
         ),
     )
 

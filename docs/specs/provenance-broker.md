@@ -18,7 +18,19 @@ O id do recibo é o SHA-256 de `ARKHE-RECEIPT-V1\n` seguido do JSON canônico do
 
 Um `PASS` de assinatura não é prova de que o texto do modelo é verdadeiro, de que a ação ocorreu, nem de que um transporte externo confirmou o commit. A superfície atual é o comando `arkhe-provenance-mcp verify` e a ferramenta MCP `verify_receipt`. Os dois devolvem componentes. `overall` é `FAIL` se algum componente é `FAIL`; é `INCONCLUSIVE` se algum é `INCONCLUSIVE` ou `NOT_PERFORMED`; só então é `PASS`.
 
-O servidor em `integrations/verify-mcp` não é este broker. A ferramenta `verify_artifact` deixa a assinatura em `NOT_PERFORMED`.
+A superfície consolidada de `arkhe-provenance-mcp` reúne o comando CLI `arkhe-provenance-mcp verify`, o servidor HTTP (`POST /mcp` e `POST /v1/verify`) e o servidor MCP stdio (`verify_receipt`, `get_acal_snapshot`, `verify_artifact`, `verify_mmr`, `verify_c2pa_claim_signature` e `arkhe_submit_work`), substituindo os antigos pacotes duplicados `integrations/mcp-server` e `integrations/verify-mcp`. A ferramenta `verify_artifact` mantém `verification` e `signatureVerification` em `NOT_PERFORMED` e `authority: false`.
+
+## Fluxo E2E MCP
+
+```mermaid
+flowchart LR
+    CLI[Cliente MCP HTTP / stdio] -->|JSON-RPC F0.1 <= 256 KiB| SRV[arkhe-provenance-mcp]
+    SRV -->|Schema inválido, bypass ou payload excessivo| REJ1[FAIL_CLOSED / REJECTED_INVALID_SCHEMA / REJECTED_PAYLOAD_TOO_LARGE]
+    SRV -->|verify_artifact / verify_mmr / verify_c2pa_claim_signature| CORE[arkhe-verify-core puro]
+    CORE -->|Prova divergente| REJ2[PROOF_INVALID]
+    CORE -->|Resultado sem autoridade de execução| OUT[status + authority=false + NOT_PERFORMED]
+    SRV -->|arkhe_submit_work com telemetria real| GATE[arkhe-runtime ContainmentGate]
+```
 
 ## Re-provabilidade
 

@@ -97,7 +97,7 @@ services:
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
     ports: ["127.0.0.1:8787:8787"]
     healthcheck:
-      test: ["CMD", "node", "src/index.js", "--probe-readyz"]
+      test: ["CMD", "/usr/local/bin/arkhe-provenance-mcp", "--probe-readyz"]
       interval: 5s
       timeout: 3s
       retries: 10
