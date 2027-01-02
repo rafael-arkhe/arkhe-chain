@@ -1174,26 +1174,6 @@ class EmwMultiscaleAuditor:
 
         is_synthetic = origin in SYNTHETIC_ORIGINS
 
-        # Trava fail-closed EMW-I05 (sem assert): impede promoção de compósito disperso em
-        # parafina de bancada (paraffin_lab_composite) ou simulação a qualificação operacional
-        # (qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA).
-        if (
-            spec.specimen_matrix is SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-            and spec.operational_qualification_claimed
-        ):
-            raise EpistemicLaunderingError(
-                "Bloqueio fail-closed EMW-I05: medição VNA em compósito disperso em parafina "
-                "de bancada (specimen_matrix='paraffin_lab_composite') não pode ser promovida "
-                "a revestimento ou componente estrutural qualificado em ambiente operacional; "
-                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
-            )
-        if is_synthetic and spec.operational_qualification_claimed:
-            raise EpistemicLaunderingError(
-                f"Bloqueio fail-closed EMW-I05: evidência sintética/simulada "
-                f"(origin={origin.value!r}) não pode reivindicar qualificação operacional; "
-                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
-            )
-
         samples: list[SParameterSample] = []
         violations: list[str] = []
         max_passivity_sum = 0.0
@@ -1265,35 +1245,41 @@ class EmwMultiscaleAuditor:
         paraffin_hint = bool(parser_metadata.get("paraffin_bench_hint_in_comments"))
         emw_i05_violations: list[str] = []
 
-        # EMW-I05: VNA em parafina de bancada != revestimento estrutural qualificado em ambiente operacional
+        # EMW-I05 (gate único fail-closed, sem assert): VNA em parafina de bancada != revestimento
+        # estrutural qualificado em ambiente operacional (qualificação industrial H05/HW-I01..I20
+        # remetida à fronteira MT50apLf6HA). Aliases depreciados convergem em MultiscaleEmwSpec.
         if spec.claim_operational_qualification:
             if is_synthetic:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): origem sintética/simulação "
-                    f"({origin.value!r}) não pode ser promovida a qualificação operacional."
+                    f"({origin.value!r}) não pode ser promovida a qualificação operacional "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if not spec.is_structurally_qualified_matrix:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): matriz de ensaio "
                     f"{spec.test_matrix_type.value!r} (amostra de bancada/parafina ou simulação) "
-                    "bloqueia promoção a revestimento estrutural qualificado."
+                    "bloqueia promoção a revestimento estrutural qualificado "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if paraffin_hint:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): metadados/comentários do "
                     "arquivo indicam amostra de bancada em parafina (ex.: FCN@CAs), bloqueando "
-                    "promoção a qualificação operacional."
+                    "promoção a qualificação operacional (fronteira industrial MT50apLf6HA)."
                 )
             if not spec.environmental_qualification.is_fully_qualified:
                 missing_env = ", ".join(spec.environmental_qualification.missing_qualifications)
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação ambiental/"
-                    f"industrial incompleta; requisitos ausentes: {missing_env}."
+                    f"industrial incompleta; requisitos ausentes: {missing_env} "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if not passive or (spec.pec_backed and not rozanov.compliant):
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação operacional "
-                    "bloqueada por violação física de passividade ou limite de Rozanov."
+                    "bloqueada por violação física de passividade ou limite de Rozanov "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
 
             if emw_i05_violations:
@@ -1301,22 +1287,15 @@ class EmwMultiscaleAuditor:
                     raise OperationalQualificationError(" ".join(emw_i05_violations))
                 violations.extend(emw_i05_violations)
 
-        authorized_by_test_matrix = bool(
+        operational_qualification_authorized = bool(
             spec.claim_operational_qualification
             and not emw_i05_violations
             and not is_synthetic
             and passive
             and (not spec.pec_backed or rozanov.compliant)
-            and spec.is_structurally_qualified_matrix
+            and spec.test_matrix_type is TestMatrixType.STRUCTURAL_COATING_QUALIFIED
             and spec.environmental_qualification.is_fully_qualified
             and not paraffin_hint
-        )
-        authorized_by_specimen_matrix = bool(
-            spec.operational_qualification_claimed
-            and not is_synthetic
-            and spec.specimen_matrix is not SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-            and passive
-            and rozanov.compliant
         )
 
         epistemic_category = (
@@ -1327,16 +1306,6 @@ class EmwMultiscaleAuditor:
             if (passive and rozanov.compliant and not emw_i05_violations)
             else EpistemicMaturity.FALSIFIED
         )
-        if spec.claim_operational_qualification and spec.operational_qualification_claimed:
-            operational_qualification_authorized = (
-                authorized_by_test_matrix and authorized_by_specimen_matrix
-            )
-        elif spec.claim_operational_qualification:
-            operational_qualification_authorized = authorized_by_test_matrix
-        elif spec.operational_qualification_claimed:
-            operational_qualification_authorized = authorized_by_specimen_matrix
-        else:
-            operational_qualification_authorized = False
 
         timestamp_utc = observed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
         envelope_payload: dict[str, Any] = {
