@@ -729,3 +729,57 @@ def test_aaca_f02_merkle_rejects_whitespace_hex_digests() -> None:
                 f"{type(v).__name__} aceitou consistency_path_hex inválido: {bad_cnode!r}"
             )
             assert res_cnode.rejection_code == "REJECTED_RFC9162_CONSISTENCY"
+
+
+def test_aaca_f02_fail_closed_non_finite_and_rust_ipc_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão fail-closed sob python -O: rejeita NaN/Infinity e chave duplicada no IPC Rust."""
+    import subprocess
+    from pathlib import Path
+
+    from arkhe_runtime import aaca_f02_verifier as f02_mod
+    from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError
+
+    # 1) Formatação JCS de floats não finitos não pode depender de `assert` (removido em python -O).
+    cleanroom = IsolatedCleanRoomF02Verifier()
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="ERR_B22_P06_NON_FINITE"):
+            f02_mod._ref_format_es_number(bad_float)
+        with pytest.raises(ValueError, match="ERR_B22_P06_NON_FINITE"):
+            cleanroom._cleanroom_jcs_dump(bad_float)
+
+    # 2) Fronteira IPC do RustIndependentF02Verifier: rejeita NaN/Infinity na saída e
+    #    chave duplicada ou constante não finita na resposta stdout do verificador Rust.
+    rust_stub = object.__new__(f02_mod.RustIndependentF02Verifier)
+    rust_stub._binary_path = Path("/nonexistent-rust-verifier")
+
+    for bad_req in (
+        {"command": "ping", "score": float("nan")},
+        {"command": "ping", "score": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            rust_stub._invoke(bad_req)
+
+    for malicious_stdout in (
+        b'{"ok":true,"ok":false}',
+        b'{"ok":true,"score":NaN}',
+        b'{"ok":true,"score":Infinity}',
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, _out=malicious_stdout, **kwargs: subprocess.CompletedProcess(
+                args=["stub"], returncode=0, stdout=_out, stderr=b""
+            ),
+        )
+        with pytest.raises((F01JcsCanonicalizationError, ValueError)):
+            rust_stub._invoke({"command": "ping"})
+
+    # 3) Serialização da matriz de resultados falha fechado para NaN/Infinity (allow_nan=False).
+    class _PoisonCase:
+        def to_canonical_dict(self) -> dict[str, object]:
+            return {"tc_id": "TC-POISON", "metric": float("nan")}
+
+    with pytest.raises(ValueError):
+        f02_mod.serialize_matrix_canonical_bytes([_PoisonCase()])  # type: ignore[list-item]

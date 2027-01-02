@@ -717,3 +717,35 @@ def test_internal_attention_golden_vectors_match_lean_manifest(tmp_path: Path) -
     )
     assert broken_verdict.valid is False
     assert broken_verdict.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+
+def test_validate_attention_envelope_fails_closed_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão fail-closed sob python -O: rejeita NaN/Infinity/None e estado inválido sem assert."""
+    from arkhe_runtime import aaca_formal_bridge as bridge_mod
+
+    valid_spec = AttentionEnvelopeCertSpec(
+        value_lower=0.10,
+        value_upper=0.90,
+        value_max_abs=0.90,
+        simplex_sum=1.0,
+        simplex_l1_perturbation=0.05,
+        output_lower=0.05,
+        output_upper=0.95,
+        output_lipschitz_radius=0.10,
+    )
+    assert bridge_mod.validate_attention_envelope(valid_spec) is AacaLeanVerdictCode.OK
+
+    for bad_value in (float("nan"), float("inf"), float("-inf"), None):
+        bad_spec = replace(valid_spec, value_lower=bad_value)  # type: ignore[arg-type]
+        assert (
+            bridge_mod.validate_attention_envelope(bad_spec)
+            is AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+        )
+
+    # Se `_to_fixed_u64` retornar tipo inválido (não `int`), deve falhar fechado com ValueError
+    # mesmo sob `python3 -O` (onde `assert` seria removido).
+    monkeypatch.setattr(bridge_mod, "_to_fixed_u64", lambda _v: "invalid-fixed-point")
+    with pytest.raises(ValueError):
+        bridge_mod.validate_attention_envelope(valid_spec)
