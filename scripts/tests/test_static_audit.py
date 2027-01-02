@@ -518,11 +518,11 @@ class TestStaticAudit(unittest.TestCase):
         for rel in forbidden_in_allowlist:
             self.assertNotIn(rel, static_audit.DIRECT_PG_CONNECTION_ALLOWLIST)
 
-    def test_python_monorepo_ci_covers_ledger_v0617_python_o_and_platform_j_dispatch(
+    def test_python_monorepo_ci_covers_ledger_v0617_python_o_without_duplicate_platform_j_job(
         self,
     ) -> None:
         """Exige que `python-monorepo-ci.yml` execute as 3 suítes LedgerV0616/G9/K1–K24 sob `python -O`
-        e exponha o job `workflow_dispatch` da Matriz J em macOS/Windows vinculado a `$GITHUB_SHA`.
+        e NÃO duplique o job `ledger-v0617-platform-j-matrix` (fonte única: `aaca-v0617-platform-matrix.yml`).
         """
         if str(SCRIPTS_DIR) not in sys.path:
             sys.path.insert(0, str(SCRIPTS_DIR))
@@ -575,9 +575,17 @@ class TestStaticAudit(unittest.TestCase):
                 ),
             )
 
-        # 2. Job opcional da Matriz J disparado exclusivamente via `workflow_dispatch` em macOS/Windows.
-        matrix_j_jobs = [
-            (job_id, job_cfg)
+        # 2. Proíbe duplicação do job da Matriz J em `python-monorepo-ci.yml` (fonte única: aaca-v0617-platform-matrix.yml).
+        self.assertNotIn(
+            "ledger-v0617-platform-j-matrix",
+            jobs,
+            msg=(
+                "Job duplicado `ledger-v0617-platform-j-matrix` não deve existir em "
+                "`.github/workflows/python-monorepo-ci.yml`; use `.github/workflows/aaca-v0617-platform-matrix.yml`."
+            ),
+        )
+        duplicate_matrix_j_jobs = [
+            job_id
             for job_id, job_cfg in jobs.items()
             if isinstance(job_cfg, dict)
             and any(
@@ -587,79 +595,13 @@ class TestStaticAudit(unittest.TestCase):
             )
         ]
         self.assertEqual(
-            len(matrix_j_jobs),
-            1,
+            duplicate_matrix_j_jobs,
+            [],
             msg=(
-                "`.github/workflows/python-monorepo-ci.yml` deve expor exatamente 1 job "
-                "executando `benchmarks_and_platform_j` para a Matriz J multi-OS."
+                "`.github/workflows/python-monorepo-ci.yml` não deve conter jobs executando "
+                f"`benchmarks_and_platform_j` (encontrados: {duplicate_matrix_j_jobs!r}). "
+                "A fonte única da Matriz J é `.github/workflows/aaca-v0617-platform-matrix.yml`."
             ),
-        )
-        job_id, matrix_j_job = matrix_j_jobs[0]
-
-        if_expr = str(matrix_j_job.get("if", "")).strip()
-        self.assertRegex(
-            if_expr,
-            r"^(?:\$\{\{\s*)?github\.event_name\s*==\s*['\"]workflow_dispatch['\"](?:\s*\}\})?$",
-            msg=(
-                f"Job `{job_id}` deve ser disparado exclusivamente via `workflow_dispatch` "
-                f"(sem `schedule`, `push` ou `pull_request`), obtido: {if_expr!r}."
-            ),
-        )
-
-        self.assertEqual(
-            matrix_j_job.get("permissions"),
-            {"contents": "read"},
-            msg=f"Job `{job_id}` deve declarar permissões mínimas `contents: read`.",
-        )
-
-        runs_on = str(matrix_j_job.get("runs-on", ""))
-        self.assertIn(
-            "matrix.os",
-            runs_on,
-            msg=f"Job `{job_id}` deve usar `runs-on: ${{{{ matrix.os }}}}`.",
-        )
-        strategy = matrix_j_job.get("strategy", {})
-        matrix = strategy.get("matrix", {}) if isinstance(strategy, dict) else {}
-        matrix_os = matrix.get("os", []) if isinstance(matrix, dict) else []
-        self.assertEqual(
-            set(matrix_os),
-            {"macos-latest", "windows-latest"},
-            msg=(
-                f"Job `{job_id}` deve declarar matriz de runners `macos-latest` e `windows-latest`, "
-                f"obtido: {matrix_os!r}."
-            ),
-        )
-
-        probe_steps = [
-            step
-            for step in matrix_j_job.get("steps", [])
-            if isinstance(step, dict) and "benchmarks_and_platform_j" in str(step.get("run", ""))
-        ]
-        self.assertTrue(
-            probe_steps,
-            msg=f"Job `{job_id}` deve conter passo para benchmarks_and_platform_j.",
-        )
-        probe_run = str(probe_steps[0].get("run", ""))
-        self.assertRegex(
-            probe_run,
-            r"python\s+-O\b[\s\S]*benchmarks_and_platform_j",
-            msg=f"Job `{job_id}` deve executar `benchmarks_and_platform_j` sob `python -O`.",
-        )
-        self.assertRegex(
-            probe_run,
-            r"--commit-sha\s+[\"']?\$\{?GITHUB_SHA\}?[\"']?",
-            msg=f"Job `{job_id}` deve vincular `--commit-sha` a `$GITHUB_SHA`.",
-        )
-
-        upload_steps = [
-            step
-            for step in matrix_j_job.get("steps", [])
-            if isinstance(step, dict)
-            and str(step.get("uses", "")).startswith("actions/upload-artifact@")
-        ]
-        self.assertTrue(
-            upload_steps,
-            msg=f"Job `{job_id}` deve publicar artefatos da Matriz J via `actions/upload-artifact`.",
         )
 
 
@@ -785,7 +727,73 @@ class TestAacaV0617PlatformMatrixWorkflowContract(unittest.TestCase):
             msg="Job `linux-xfs` deve montar a imagem loopback XFS real com `mount -o loop`.",
         )
 
-        # 6. Consolidação via homologation.py sob python -O com verificação de MANIFEST.sha256 e rótulo CI-only
+        # 6. Assinatura efêmera + exportação de trust store nos 4 jobs e verificação via --trust-store no consolidate
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        workflow_audit = importlib.import_module("check_workflow_permissions")
+        parsed_workflow = workflow_audit.load_yaml_document(content)
+        self.assertIsInstance(parsed_workflow, dict)
+        parsed_jobs = parsed_workflow.get("jobs", {})
+        self.assertIsInstance(parsed_jobs, dict)
+
+        for plat_job_id in ("linux-ext4", "linux-xfs", "macos-apfs", "windows-ntfs"):
+            job_cfg = parsed_jobs.get(plat_job_id)
+            self.assertIsInstance(
+                job_cfg,
+                dict,
+                msg=f"Job `{plat_job_id}` ausente em aaca-v0617-platform-matrix.yml.",
+            )
+            probe_runs = [
+                str(step.get("run", ""))
+                for step in job_cfg.get("steps", [])
+                if isinstance(step, dict)
+                and "benchmarks_and_platform_j" in str(step.get("run", ""))
+            ]
+            self.assertTrue(
+                probe_runs,
+                msg=f"Job `{plat_job_id}` deve executar `benchmarks_and_platform_j`.",
+            )
+            self.assertIn(
+                "--sign-ephemeral",
+                probe_runs[0],
+                msg=f"Job `{plat_job_id}` deve assinar a atestação de plataforma com `--sign-ephemeral`.",
+            )
+            self.assertIn(
+                "--emit-trust-store-entry",
+                probe_runs[0],
+                msg=(
+                    f"Job `{plat_job_id}` deve exportar a chave pública de atestação com "
+                    "`--emit-trust-store-entry`."
+                ),
+            )
+
+        consolidate_job = parsed_jobs.get("consolidate")
+        self.assertIsInstance(
+            consolidate_job,
+            dict,
+            msg="Job `consolidate` ausente em aaca-v0617-platform-matrix.yml.",
+        )
+        homologation_runs = [
+            str(step.get("run", ""))
+            for step in consolidate_job.get("steps", [])
+            if isinstance(step, dict)
+            and "arkhe_runtime.ledger_v0616.homologation" in str(step.get("run", ""))
+        ]
+        self.assertTrue(
+            homologation_runs,
+            msg="Job `consolidate` deve executar `arkhe_runtime.ledger_v0616.homologation`.",
+        )
+        for plat_id in ("linux_ext4", "linux_xfs", "macos_apfs", "windows_ntfs"):
+            self.assertRegex(
+                homologation_runs[0],
+                rf"--trust-store\s+[^\n]*{re.escape(plat_id)}/platform_j_trust_store_entry\.json",
+                msg=(
+                    f"Job `consolidate` deve passar `--trust-store` para `{plat_id}` "
+                    "ao invocar `homologation.py`."
+                ),
+            )
+
+        # 7. Consolidação via homologation.py sob python -O com verificação de MANIFEST.sha256 e rótulo CI-only
         self.assertRegex(
             content,
             r"python3?\s+-O\s+-m\s+arkhe_runtime\.ledger_v0616\.homologation\b",

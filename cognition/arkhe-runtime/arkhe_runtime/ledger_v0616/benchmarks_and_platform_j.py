@@ -84,6 +84,11 @@ from .nca001_adapter import (
     write_v0617_sha256_manifest,
 )
 
+PLATFORM_J_TRUST_STORE_ENTRY_FILENAME: str = "platform_j_trust_store_entry.json"
+EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL: str = (
+    "EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL"
+)
+
 # ---------------------------------------------------------------------------
 # Detector determinístico de regressão quadrática O(N²) vs O(N)
 # ---------------------------------------------------------------------------
@@ -898,6 +903,11 @@ def _detect_darwin_filesystem_type(abs_path: str) -> str | None:
     return best_fs
 
 
+def _detect_native_os_name() -> Literal["posix", "nt"]:
+    """Retorna o identificador canônico de SO (``posix`` ou ``nt``) para atestação G9."""
+    return "nt" if os.name == "nt" else "posix"
+
+
 def detect_native_filesystem_type(path: str) -> str | None:
     """Detecta o tipo de filesystem montado para ``path`` em Linux, macOS e Windows."""
     abs_path = os.path.abspath(path)
@@ -1284,7 +1294,7 @@ def collect_native_platform_j_evidence(
         )
     )
 
-    os_name: Literal["posix", "nt"] = "nt" if os.name == "nt" else "posix"
+    os_name: Literal["posix", "nt"] = _detect_native_os_name()
     result = PlatformNativeProbeResult.build(
         os_name=os_name,
         platform_info=platform.platform(),
@@ -1352,6 +1362,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Gera chave Ed25519 efêmera local para assinar SignedPlatformAttestation.",
     )
+    parser.add_argument(
+        "--emit-trust-store-entry",
+        action="store_true",
+        help=(
+            "Exporta entrada pública Ed25519 (somente chave pública, escopo G9/m4_gate) "
+            f"em {PLATFORM_J_TRUST_STORE_ENTRY_FILENAME} para consumo via homologation --trust-store."
+        ),
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     out_dir = os.path.abspath(args.output_dir)
@@ -1361,6 +1379,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.work_dir is not None
         else tempfile.mkdtemp(prefix="arkhe_k_j_")
     )
+
+    if args.emit_trust_store_entry and (not args.sign_ephemeral or args.mode == "benchmarks"):
+        raise IntegrityError(
+            f"{EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL} "
+            f"(mode={args.mode!r}, sign_ephemeral={args.sign_ephemeral!r})"
+        )
 
     exit_code = 0
     if args.mode in ("benchmarks", "all"):
@@ -1380,7 +1404,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         signer: PrincipalSigner | None = None
         ts: AuthorityTrustStore | None = None
         if args.sign_ephemeral:
-            signer = PrincipalSigner.generate("cli-platform-j-m4-gate", "m4_gate")
+            safe_verifier = re.sub(r"[^A-Za-z0-9._:-]+", "-", args.verifier_id.strip()).strip("-")[
+                :64
+            ]
+            ephemeral_principal_id = (
+                f"cli-platform-j-m4-gate:{safe_verifier}"
+                if safe_verifier
+                else "cli-platform-j-m4-gate"
+            )
+            signer = PrincipalSigner.generate(ephemeral_principal_id, "m4_gate")
             ts = AuthorityTrustStore()
             ts.register_principal(
                 principal_id=signer.principal_id,
@@ -1399,6 +1431,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.path.join(out_dir, "platform_j1_j12_probe.json"),
             canonical_bytes(probe_result.to_dict()),
         )
+        if args.emit_trust_store_entry and ts is not None:
+            write_atomic_replace(
+                os.path.join(out_dir, PLATFORM_J_TRUST_STORE_ENTRY_FILENAME),
+                canonical_bytes(ts.to_dict()),
+            )
         if not probe_result.g9_promotable:
             exit_code = 1
 
@@ -1408,7 +1445,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "BENCHMARK_K1_K24_IDS",
+    "EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL",
     "PLATFORM_J1_J12_IDS",
+    "PLATFORM_J_TRUST_STORE_ENTRY_FILENAME",
     "collect_native_platform_j_evidence",
     "detect_native_filesystem_type",
     "detect_quadratic_regression",
