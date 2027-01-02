@@ -506,15 +506,14 @@ jobs:
           EOF
           )"
           printf '%s\n' "$axioms_out"
-          AXIOMS_OUT="$axioms_out" python3 - <<'PY'
-          import os
+          printf '%s\n' "$axioms_out" | python3 - <<'PY'
           import re
           import sys
 
           ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
           FORBIDDEN_AXIOMS = {"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"}
 
-          text = os.environ.get("AXIOMS_OUT", "")
+          text = sys.stdin.read()
           if not text.strip():
               print("::error::Saída vazia de #print axioms nas provas formais", file=sys.stderr)
               sys.exit(1)

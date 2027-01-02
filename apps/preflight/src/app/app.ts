@@ -2,7 +2,7 @@ import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, ef
 import {MatIconModule} from '@angular/material/icon';
 import {MatTabsModule} from '@angular/material/tabs';
 import {ArkheCurrentPageDirective, ArkheToggleButtonDirective} from '@arkhe/preflight-a11y';
-import {type ArkheAgiCopyDetail, type ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
+import type {ArkheAgiCopyDetail, ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
 import {
   ArkheLedger,
   EpistemicTauSnapshot,
@@ -239,6 +239,7 @@ export class App {
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
+  readonly lastAgiActionSubmission = signal<ArkheAgiSubmitDetail | null>(null);
   readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
   private lastFocusedElement: HTMLElement | null = null;
   private lastTabByGroup: Record<NavGroup, NavTab> = {
@@ -692,6 +693,7 @@ export class App {
   }
 
   handleAgiActionSubmitted(detail: ArkheAgiSubmitDetail): void {
+    this.lastAgiActionSubmission.set(detail);
     const title = `Ação AGI auditada (${detail.modalKind} · ${detail.verdict})`;
     this.c2paStore.addIntakeMessage('info', title, detail.summaryPtBr);
     this.notifications.success(
@@ -700,8 +702,8 @@ export class App {
   }
 
   handleAgiEvidenceCopied(detail: ArkheAgiCopyDetail): void {
+    const digestPreview = detail.jcsSha256 ? ` (${detail.jcsSha256.slice(0, 20)}…)` : '';
     if (detail.copied) {
-      const digestPreview = detail.jcsSha256 ? ` (${detail.jcsSha256.slice(0, 20)}…)` : '';
       this.c2paStore.addIntakeMessage(
         'info',
         'Evidência AGI JCS copiada',
@@ -714,10 +716,10 @@ export class App {
     this.c2paStore.addIntakeMessage(
       'warning',
       'Falha ao copiar evidência AGI JCS',
-      'Não foi possível copiar o recibo canônico RFC 8785 para a área de transferência.',
+      `Não foi possível copiar o recibo canônico RFC 8785 para a área de transferência${digestPreview}.`,
     );
     this.notifications.warning(
-      'Não foi possível copiar a evidência AGI JCS para a área de transferência.',
+      `Não foi possível copiar a evidência AGI JCS para a área de transferência${digestPreview}.`,
     );
   }
 
