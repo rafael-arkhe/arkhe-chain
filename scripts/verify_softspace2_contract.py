@@ -196,7 +196,7 @@ _LOCAL_INDEPENDENT_BLOCK_REASON = (
     "(após normalização do billing do GitHub Actions)."
 )
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _PASSED_RE = re.compile(r"(\d+)\s+passed")
 _FAILED_RE = re.compile(r"(\d+)\s+failed")
 _SKIPPED_RE = re.compile(r"(\d+)\s+skipped")
@@ -360,7 +360,7 @@ def _verify_architecture_registry_softspace2_sections(repo_root: Path) -> dict[s
         if type(od_count) is not int or od_count != REQUIRED_PHASE0_DECISIONS:
             normative_reasons.append("invalid_normative_open_decisions_count")
         raw_sha256 = softspace2_normative.get("sha256")
-        if isinstance(raw_sha256, str) and _SHA256_RE.match(raw_sha256):
+        if isinstance(raw_sha256, str) and _SHA256_RE.fullmatch(raw_sha256):
             declared_sha256 = raw_sha256
         else:
             normative_reasons.append("invalid_normative_contract_sha256")
@@ -722,7 +722,7 @@ def _validate_independent_run_evidence(
     run_digest = payload.get("run_digest_sha256")
     if (
         not isinstance(run_digest, str)
-        or not _SHA256_RE.match(run_digest)
+        or not _SHA256_RE.fullmatch(run_digest)
         or run_digest == "0" * 64
     ):
         return None, "invalid_independent_run_digest_sha256"
