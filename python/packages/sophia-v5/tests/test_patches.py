@@ -3,11 +3,15 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents" / "python"))
 
 from sophia_local.patches import (
     PHI_C_MAX,
     PHI_C_MIN,
+    MicrotubuleQEDCavity,
+    QuantumEntanglementCoefficient,
     SophiaPatches,
     UnifiedCoherenceField,
 )
@@ -48,3 +52,25 @@ def test_cavity_decoherence_eventually_decays() -> None:
     sp = SophiaPatches(seed=3)
     sp.run_cycle()
     assert sp.cavity.decoherence_time() > 0
+
+
+def test_microtubule_cavity_epistemic_lock() -> None:
+    """Trava epistêmica QNB deve estar presente e imutável em runtime."""
+    cavity = MicrotubuleQEDCavity()
+    q_coeff = QuantumEntanglementCoefficient()
+
+    for target in (MicrotubuleQEDCavity, cavity, QuantumEntanglementCoefficient, q_coeff):
+        assert target.QNB_EPISTEMIC_STATUS == "SYNTHETIC_TOY_MODEL"
+        assert target.QNB_PHYSIOLOGICAL_VALIDATED is False
+        assert target.QNB_COGNITIVE_FUNCTION == "NOT_DEMONSTRATED"
+
+        with pytest.raises(AttributeError):
+            target.QNB_EPISTEMIC_STATUS = "VALIDATED"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            target.QNB_PHYSIOLOGICAL_VALIDATED = True  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            target.QNB_COGNITIVE_FUNCTION = "DEMONSTRATED"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            delattr(target, "QNB_EPISTEMIC_STATUS")
+        with pytest.raises(AttributeError):
+            delattr(target, "QNB_COGNITIVE_FUNCTION")
