@@ -738,7 +738,7 @@ def _encode_jcs_value(value: Any) -> str:
             raise CanonicalizationError(
                 f"String contém sequência Unicode inválida para UTF-8 estrito: {value!r}."
             ) from exc
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_encode_jcs_value(item) for item in value) + "]"
     if isinstance(value, Mapping):

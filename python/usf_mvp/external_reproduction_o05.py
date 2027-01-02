@@ -59,8 +59,27 @@ O05_SIGNATURE_ALGORITHM_ED25519 = "Ed25519"
 O05_SIGNATURE_DOMAIN_SEP = b"ARKHE-O05-EXTERNAL-REPRODUCTION-V1\x00"
 
 JSON_SAFE_INT_MAX = (1 << 53) - 1
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+if __package__:
+    from .contracts import is_strict_lower_hex, is_strict_sha256_digest
+else:  # pragma: no cover - execução standalone isolada sem importar usf_mvp em sys.modules
+    _HEX_LOWER_CHARS = frozenset("0123456789abcdef")
+
+    def is_strict_lower_hex(value: Any, *, length: int | None = None) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        if length is not None and len(value) != length:
+            return False
+        return all(ch in _HEX_LOWER_CHARS for ch in value)
+
+    def is_strict_sha256_digest(value: Any, *, reject_uniform: bool = True) -> bool:
+        if not isinstance(value, str) or not value.startswith("sha256:"):
+            return False
+        hex_part = value[7:]
+        if not is_strict_lower_hex(hex_part, length=64):
+            return False
+        return not (reject_uniform and len(set(hex_part)) == 1)
+
 
 FORBIDDEN_RUNTIME_MODULE_PREFIXES: tuple[str, ...] = (
     "arkhe_runtime",
@@ -889,7 +908,7 @@ def _parse_and_validate_bundle(
         )
 
     payload_jcs_digest = _require_non_empty_str(parsed["payload_jcs_digest"], "payload_jcs_digest")
-    if not _SHA256_DIGEST_RE.fullmatch(payload_jcs_digest):
+    if not is_strict_sha256_digest(payload_jcs_digest):
         raise ExternalReproductionError(
             O05FailureCode.PAYLOAD_DIGEST_MISMATCH,
             f"Formato inválido de payload_jcs_digest: {payload_jcs_digest!r}.",
@@ -941,7 +960,7 @@ def _parse_and_validate_bundle(
             raw_art["relative_path"], f"artifacts[{idx}].relative_path"
         )
         sha256_hex = _require_non_empty_str(raw_art["sha256"], f"artifacts[{idx}].sha256")
-        if not _SHA256_HEX_RE.fullmatch(sha256_hex):
+        if not is_strict_lower_hex(sha256_hex, length=64):
             raise ExternalReproductionError(
                 O05FailureCode.ARTIFACT_INTEGRITY_FAILURE,
                 f"SHA-256 inválido para artefato {artifact_id!r}: {sha256_hex!r}.",
@@ -1004,7 +1023,7 @@ def _parse_and_validate_bundle(
         verdict_digest = _require_non_empty_str(
             raw_ver["verdict_jcs_digest"], f"verdicts[{idx}].verdict_jcs_digest"
         )
-        if not _SHA256_DIGEST_RE.fullmatch(verdict_digest):
+        if not is_strict_sha256_digest(verdict_digest):
             raise ExternalReproductionError(
                 O05FailureCode.VERDICT_REPRODUCTION_MISMATCH,
                 f"Formato inválido de verdict_jcs_digest no veredicto {claim_id!r}.",

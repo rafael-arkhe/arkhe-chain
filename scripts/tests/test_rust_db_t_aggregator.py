@@ -280,7 +280,22 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(by_id["DB-T06"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T06"]["tests"]],
-            ["ledger_ssi_detector_blocks_concurrent_write_skew_fail_closed"],
+            ["ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed"],
+        )
+        self.assertEqual(
+            by_id["DB-T06"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-attestation-daemon",
+                "--test",
+                "wal_durability_recovery",
+                "--",
+                "--exact",
+                "ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed",
+            ],
         )
         self.assertEqual(by_id["DB-T07"]["manifest_status"], "MAPPED")
         self.assertEqual(by_id["DB-T07"]["test_kind"], "integration")
@@ -919,7 +934,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             ),
             (
                 "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
-                "ledger_ssi_detector_blocks_concurrent_write_skew_fail_closed",
+                "ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed",
                 ("DB-T06",),
             ),
             (

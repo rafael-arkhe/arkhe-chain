@@ -4,11 +4,13 @@ Reexporta o catálogo normativo ``CANONICAL_RC_CATALOG`` (`RC-M01..M12`, `RC-I01
 `RC-T001..T016`, `RC-AC01..AC25`) e os protocolos canônicos de interface/reexportação.
 
 Perfis `RealityIR.Physical` do domínio EMW (ver ``python/reality_compiler/README.md``):
-- Frentes 1–7: ativas e protegidas por gate ``python -O`` no CI em
-  ``emw_multiscale_auditor.py``, ``emw_thz_contracts.py``, ``emw_spintronics_contracts.py`` e
-  ``emw_kaband_correlated_contracts.py``, alinhadas ao par modular SSOT em ``arkhe-os``
-  (``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` para a Frente 5 e
-  ``ARKHE-EMW-CORRELATED-PHASES-v0.1`` para as Frentes 6–7).
+- Frentes 1–7 e 9–11 (6/6 famílias canônicas): ativas e protegidas por gate ``python -O`` no CI em
+  ``emw_multiscale_auditor.py``, ``emw_thz_contracts.py``, ``emw_spintronics_contracts.py``,
+  ``emw_kaband_correlated_contracts.py`` e ``emw_thz_tomography_photonics_contracts.py``, alinhadas
+  aos pares modulares SSOT em ``arkhe-os`` (``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` para a Frente 5,
+  ``ARKHE-EMW-CORRELATED-PHASES-v0.1`` para as Frentes 6–7,
+  ``ARKHE-EMW-THZ-TOMOGRAPHY-v0.1`` para a Frente 9 e
+  ``ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1`` para as Frentes 10–11).
 """
 
 from __future__ import annotations

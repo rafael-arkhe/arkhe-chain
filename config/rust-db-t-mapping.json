@@ -127,14 +127,14 @@
         "DB-ASI-I08"
       ],
       "threat_id": "TM-DB-04",
-      "description": "Isolamento serializável SSI (verify_serializable_write_skew / LedgerError::SerializationConflict / ERR_STALE_COMMIT_SEQ) em orchestration/arkhe-attestation-daemon/src/ledger.rs bloqueando fail-closed anomalia de write skew por ciclo rw-antidependency (R1 ∩ W2 ≠ ∅ ∧ R2 ∩ W1 ≠ ∅) e entradas inválidas.",
+      "description": "Detector SSI fail-closed (verify_serializable_write_skew / LedgerError::SerializationConflict) em orchestration/arkhe-attestation-daemon bloqueando ciclos de rw-antidependência (write skew) e preservando o invariante conjunto no AttestationLedger.",
       "cargo_test": {
         "package": "arkhe-attestation-daemon",
         "test_kind": "integration",
         "test_target": "wal_durability_recovery",
         "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
         "test_functions": [
-          "ledger_ssi_detector_blocks_concurrent_write_skew_fail_closed"
+          "ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed"
         ],
         "requires_ignored": false,
         "external_dependencies": []

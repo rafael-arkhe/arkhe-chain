@@ -1240,6 +1240,7 @@ jobs:
       python_version: "3.12"
       working_directory: "."
       uv_sync_args: "--package arkhe-rf --extra analytics --group dev"
+      pytest_args: '-m "not quantum"'
       timeout_minutes: 15
 
   arkhe-rf-ml-quantum-tests:

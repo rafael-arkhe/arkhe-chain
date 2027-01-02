@@ -163,17 +163,83 @@ pub enum LedgerError {
     )]
     SchemaDriftViolation { table: &'static str, detail: String },
     #[error(
-        "FAIL_CLOSED: conflito de serialização SSI (ERR_STALE_COMMIT_SEQ / DB-T06) entre {tx1} e {tx2}: {detail}"
+        "FAIL_CLOSED: conflito de serialização SSI / write skew (DB-T06) entre '{tx1_id}' e '{tx2_id}': {detail}"
     )]
     SerializationConflict {
-        tx1: String,
-        tx2: String,
+        tx1_id: String,
+        tx2_id: String,
         detail: String,
     },
     #[error(
         "FAIL_CLOSED: ciclo de deadlock detectado no grafo wait-for (DB-T08): victim_tx='{victim_tx}', cycle_len={cycle_len}"
     )]
     DeadlockDetected { victim_tx: String, cycle_len: usize },
+}
+
+/// Valida de forma fail-closed (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`) se duas
+/// transações concorrentes sob isolamento `SERIALIZABLE` (SSI) formam um ciclo de
+/// rw-antidependência (*write skew*): `R(tx1) ∩ W(tx2) ≠ ∅` e `R(tx2) ∩ W(tx1) ≠ ∅`.
+///
+/// Retorna `Err(LedgerError::SerializationConflict { .. })` determinístico quando um ciclo
+/// de *write skew* é detectado ou quando identificadores/chaves inválidos impedem a prova de
+/// serializabilidade, abortando `tx2` de forma fail-closed.
+pub fn verify_serializable_write_skew(
+    tx1_id: &str,
+    tx1_read_set: &[&str],
+    tx1_write_set: &[&str],
+    tx2_id: &str,
+    tx2_read_set: &[&str],
+    tx2_write_set: &[&str],
+) -> Result<(), LedgerError> {
+    if tx1_id.trim().is_empty() || tx2_id.trim().is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1_id: tx1_id.to_string(),
+            tx2_id: tx2_id.to_string(),
+            detail: "identificador de transação vazio ou em branco impede prova SSI".to_string(),
+        });
+    }
+
+    fn validate_set<'a>(
+        tx1_id: &str,
+        tx2_id: &str,
+        label: &'static str,
+        keys: &[&'a str],
+    ) -> Result<BTreeSet<&'a str>, LedgerError> {
+        let mut set = BTreeSet::new();
+        for key in keys {
+            if key.trim().is_empty() {
+                return Err(LedgerError::SerializationConflict {
+                    tx1_id: tx1_id.to_string(),
+                    tx2_id: tx2_id.to_string(),
+                    detail: format!("chave vazia ou em branco em {label} impede prova SSI"),
+                });
+            }
+            set.insert(*key);
+        }
+        Ok(set)
+    }
+
+    let r1 = validate_set(tx1_id, tx2_id, "tx1_read_set", tx1_read_set)?;
+    let w1 = validate_set(tx1_id, tx2_id, "tx1_write_set", tx1_write_set)?;
+    let r2 = validate_set(tx1_id, tx2_id, "tx2_read_set", tx2_read_set)?;
+    let w2 = validate_set(tx1_id, tx2_id, "tx2_write_set", tx2_write_set)?;
+
+    let r1_w2: Vec<&str> = r1.intersection(&w2).copied().collect();
+    let r2_w1: Vec<&str> = r2.intersection(&w1).copied().collect();
+
+    if !r1_w2.is_empty() && !r2_w1.is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1_id: tx1_id.to_string(),
+            tx2_id: tx2_id.to_string(),
+            detail: format!(
+                "ciclo rw-antidependência detectado (R({tx1_id})∩W({tx2_id})=[{}], R({tx2_id})∩W({tx1_id})=[{}]); {tx2_id} abortada",
+                r1_w2.join(", "),
+                r2_w1.join(", "),
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -820,49 +886,6 @@ impl AttestationLedger {
         );
         Digest32::blake3(b"AKG:ATTESTATION:FORMAL-STATE:v1\0", payload.as_bytes())
     }
-}
-
-/// Verifica isolamento serializável SSI (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`),
-/// bloqueando de forma fail-closed a anomalia de *write skew* caracterizada por ciclo
-/// *rw-antidependency* (`R1 ∩ W2 ≠ ∅ ∧ R2 ∩ W1 ≠ ∅`).
-pub fn verify_serializable_write_skew(
-    tx1_read_set: &[&str],
-    tx1_write_set: &[&str],
-    tx2_read_set: &[&str],
-    tx2_write_set: &[&str],
-) -> Result<(), LedgerError> {
-    for (label, keys) in [
-        ("tx1_read_set", tx1_read_set),
-        ("tx1_write_set", tx1_write_set),
-        ("tx2_read_set", tx2_read_set),
-        ("tx2_write_set", tx2_write_set),
-    ] {
-        if keys.iter().any(|key| key.trim().is_empty()) {
-            return Err(LedgerError::SerializationConflict {
-                tx1: "tx1".to_string(),
-                tx2: "tx2".to_string(),
-                detail: format!("chave vazia ou em branco rejeitada fail-closed em {label}"),
-            });
-        }
-    }
-
-    let r1: BTreeSet<&str> = tx1_read_set.iter().copied().collect();
-    let w1: BTreeSet<&str> = tx1_write_set.iter().copied().collect();
-    let r2: BTreeSet<&str> = tx2_read_set.iter().copied().collect();
-    let w2: BTreeSet<&str> = tx2_write_set.iter().copied().collect();
-
-    let r1_w2: Vec<&str> = r1.intersection(&w2).copied().collect();
-    let r2_w1: Vec<&str> = r2.intersection(&w1).copied().collect();
-
-    if !r1_w2.is_empty() && !r2_w1.is_empty() {
-        return Err(LedgerError::SerializationConflict {
-            tx1: "tx1".to_string(),
-            tx2: "tx2".to_string(),
-            detail: format!("ciclo rw-antidependency detectado (R1∩W2={r1_w2:?}, R2∩W1={r2_w1:?})"),
-        });
-    }
-
-    Ok(())
 }
 
 /// Detecta deterministicamente ciclos de *deadlock* no grafo *wait-for* (`DB-T08` / `DB-ASI-I08` /
