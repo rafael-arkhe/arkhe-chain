@@ -30,6 +30,9 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q --import-mode=importlib"
 norecursedirs = [".*", "build", "dist", "notebooks", "scripts", "*.egg-info"]
+markers = [
+    "quantum: testes que requerem o extra optional quantum (qiskit/qiskit-aer)",
+]
 
 [tool.ruff]
 line-length = 110

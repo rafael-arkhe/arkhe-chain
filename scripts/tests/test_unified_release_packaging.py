@@ -884,7 +884,7 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             "Cargo.toml",
             "packaging/core/sdk/arkhe_sdk.py",
             "orchestration/arkhe-runtime/openapi.json",
-            "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+            "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
             "cognition/arkhe-cognition-sdk/Cargo.toml",
         ):
             self.assertIsNotNone(

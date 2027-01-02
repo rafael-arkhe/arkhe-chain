@@ -115,8 +115,12 @@ jobs:
           extra-paths: |
             scripts/prepare_triage_review.py
             scripts/evaluate_triage.py
+            scripts/summarize_triage_run.py
+            scripts/check_triage_candidates.py
             scripts/tests/test_prepare_triage_review.py
             docs/evidence/local/2026-10-17/triage-evaluation/run-01/**
+            governance/profiles/triage-report-v1/**
+            governance/trust-registry/**
             .github/workflows/python-monorepo-ci.yml
 
   stage2-cuda-regression:
@@ -217,10 +221,10 @@ jobs:
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
-      - name: Run E01 operator review validator test suite and template --allow-pending check
+      - name: Run E01 operator review validator test suite and template --allow-pending check (python -O fail-closed)
         run: |
-          pytest --noconftest -q scripts/tests/test_validate_e01_operator_review.py
-          python scripts/validate_e01_operator_review.py config/e01-operator-review-template.json --allow-pending
+          python -O -m pytest --noconftest -q scripts/tests/test_validate_e01_operator_review.py
+          python -O scripts/validate_e01_operator_review.py config/e01-operator-review-template.json --allow-pending
 
   external-citation-review-grader:
     name: External Citation Review Grader Gate (Fail-Closed)
@@ -347,6 +351,22 @@ jobs:
 
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
+
+      - name: Fetch pinned arkhe-os AACA-QNB SSOT matrix (SHA-40)
+        env:
+          ARKHE_OS_SSOT_SHA: "c1a723c588c9edc442bd6a86330182a408112467"
+          ARKHE_OS_SSOT_SHA256: "c05dabcbacf02dcc04cbeee9863d3b62811d6c540dcfd38a62454c637fe59348"
+        run: |
+          set -euo pipefail
+          ssot_dir="${RUNNER_TEMP}/aaca-qnb-ssot"
+          ssot_file="${ssot_dir}/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json"
+          mkdir -p "${ssot_dir}"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/rafael-arkhe/arkhe-os/${ARKHE_OS_SSOT_SHA}/docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json" \
+            -o "${ssot_file}"
+          printf '%s  %s\n' "${ARKHE_OS_SSOT_SHA256}" "${ssot_file}" | sha256sum --check -
+          echo "ARKHE_OS_AACA_QNB_MATRIX_PATH=${ssot_file}" >> "${GITHUB_ENV}"
+          echo "ARKHE_REQUIRE_ARKHE_OS_SSOT_MATRIX=1" >> "${GITHUB_ENV}"
 
       - name: Run Reality Compiler stdlib-only test suite (python -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests
@@ -598,7 +618,7 @@ jobs:
             --import-mode=importlib \
             -v
 
-      - name: Run AACA-EST-001 and Ledger v0.6.17 adversarial suites under python -O
+      - name: Run AACA-EST-001, F0.1/F0.2/AG8/Conformal and Ledger v0.6.16/v0.6.17 suites under python -O
         run: |
           uv run --frozen --no-sync python -O -m pytest \
             cognition/arkhe-runtime/tests/test_aaca_est001_adversarial_harness.py \
@@ -606,6 +626,13 @@ jobs:
             --import-mode=importlib \
             -v
           uv run --frozen --no-sync python -O -m pytest \
+            cognition/arkhe-runtime/tests/test_aaca_f02_cross_verifier.py \
+            cognition/arkhe-runtime/tests/test_aaca_formal_bridge_consumer.py \
+            cognition/arkhe-runtime/tests/test_ag8_neural_rl_gate.py \
+            cognition/arkhe-runtime/tests/test_aaca_calibration_conformal_consumer.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0616.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0617_homologation_matrix.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0617_benchmarks_k_and_platform_j.py \
             cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i.py \
             cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i_ext.py \
             --import-mode=importlib \
@@ -646,6 +673,9 @@ jobs:
       - name: Run ARKHE-QGEN fail-closed contract test suites (python -O)
         run: |
           uv run --frozen --no-sync python -O -m pytest tests/test_arkhe_qgen_*.py -v
+
+      - name: Run triage review & scripts fail-closed test suite (python -O)
+        run: uv run --frozen --no-sync python -O -m pytest --noconftest -q scripts/tests/test_prepare_triage_review.py
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:

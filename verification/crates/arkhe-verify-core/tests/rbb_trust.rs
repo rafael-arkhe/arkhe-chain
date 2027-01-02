@@ -40,7 +40,7 @@ fn votes(a: &Assessment, e: &Envelope) -> Vec<Vote> {
 }
 fn fixture() -> (Envelope, Keyset, Assessment, Vec<Vote>, Trust) {
     let raw: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../integration/arkhe-rbb/fixtures/protocol-v3.json"
+        "../../../../integrations/arkhe-rbb/fixtures/protocol-v3.json"
     ))
     .unwrap();
     let mut header: Header = serde_json::from_value(raw["header"].clone()).unwrap();

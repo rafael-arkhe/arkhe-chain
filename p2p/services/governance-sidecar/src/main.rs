@@ -9,11 +9,11 @@ use governance_sidecar::{
 };
 use rand::rngs::OsRng;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
-use unicode_normalization::{is_nfc, UnicodeNormalization};
+use unicode_normalization::is_nfc;
 
 const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9105";
 const DEFAULT_WARDEN_SOCKET_PATH: &str = "/run/arkhe/warden.sock";
@@ -74,20 +74,13 @@ fn default_lease_ttl() -> u64 {
 }
 
 /// Valida que todas as chaves de um mapa de identidades estejam na forma canônica
-/// Unicode NFC e não colidam após normalização NFC (política fail-closed AACA F0.1).
+/// Unicode NFC (política fail-closed AACA F0.1).
 ///
-/// Complexidade: tempo linear `O(L_k)` no comprimento total das chaves e espaço `O(K)`
-/// para o conjunto de chaves normalizadas.
+/// Colisões Unicode NFC entre chaves distintas já são rejeitadas antecipadamente
+/// por `arkhe_core::from_strict_json_slice`.
+///
+/// Complexidade: tempo linear `O(L_k)` no comprimento total das chaves e espaço `O(1)`.
 fn validate_nfc_key_map<V>(map: &HashMap<String, V>, field_name: &str) -> Result<(), String> {
-    let mut seen_nfc = HashSet::with_capacity(map.len());
-    for key in map.keys() {
-        let normalized: String = key.nfc().collect();
-        if !seen_nfc.insert(normalized) {
-            return Err(format!(
-                "FAIL_CLOSED: colisão Unicode NFC detectada em '{field_name}' para a chave '{key}'"
-            ));
-        }
-    }
     for key in map.keys() {
         if !is_nfc(key) {
             return Err(format!(

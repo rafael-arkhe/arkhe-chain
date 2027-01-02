@@ -19,7 +19,7 @@ use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
 };
 use omninode_service::storage::{ChunkStorage, P4DistributedConfig, P4StorageMode};
-use omninode_service::Multiaddr;
+use omninode_service::{Multiaddr, PqcTransportPolicy, TransportAntiDowngradePolicy};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -561,6 +561,20 @@ async fn main() {
         }
     };
 
+    let pqc_policy = match PqcTransportPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração de política PQC de transporte inválida na inicialização (fail-closed)"
+            );
+            eprintln!("Erro de configuração PQC de transporte no OmniNode (fail-closed): {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
     let server = if let Some(verifier) = kya_env_config.build_verifier() {
         let kya_policy = verifier.policy();
@@ -602,7 +616,8 @@ async fn main() {
         )
         .with_insecure_no_kya_handshake()
     }
-    .with_webtransport_addr(webtransport_addr);
+    .with_webtransport_addr(webtransport_addr)
+    .with_transport_policy(TransportAntiDowngradePolicy::strict().with_pqc_policy(pqc_policy));
     let server = if let Some(backend) = distributed_p4_backend {
         tracing::info!(
             service = "omninode",
@@ -887,6 +902,7 @@ async fn main() {
         p4_ipfs_kubo_configured = server.has_distributed_p4_backend(),
         p4_filecoin_lotus_configured = server.is_filecoin_lotus_configured(),
         kya_handshake_required = server.require_kya_handshake(),
+        pqc_strict = pqc_policy.is_pqc_strict(),
         storage_path = ?storage_path,
         trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"

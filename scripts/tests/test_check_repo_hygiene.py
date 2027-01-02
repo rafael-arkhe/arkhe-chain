@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import subprocess
 import sys
@@ -299,39 +300,115 @@ class RepoHygieneGuardTests(unittest.TestCase):
     def test_polyglot_lang_001_015_inventory_blocks_uninventoried_kt_and_stale_allowlist(
         self,
     ) -> None:
+        expected_ssot: dict[str, str] = {
+            "LANG-001": "Go",
+            "LANG-002": "Rust",
+            "LANG-003": "Python",
+            "LANG-004": "Lean 4",
+            "LANG-005": "C",
+            "LANG-006": "C++",
+            "LANG-007": "TypeScript",
+            "LANG-008": "SQL",
+            "LANG-009": "SystemVerilog",
+            "LANG-010": "Solidity",
+            "LANG-011": "Assembly",
+            "LANG-012": "Nix",
+            "LANG-013": "HCL",
+            "LANG-014": "Bash",
+            "LANG-015": "CUDA C++",
+        }
+        actual_ssot = {
+            lang_id: lang_name
+            for lang_id, (lang_name, _) in crh.CANONICAL_LANGUAGE_INVENTORY.items()
+        }
         self.assertEqual(len(crh.CANONICAL_LANGUAGE_INVENTORY), 15)
+        self.assertEqual(actual_ssot, expected_ssot)
+        self.assertNotIn(".kts", crh.CANONICAL_LANGUAGE_EXTENSIONS)
+        self.assertNotIn(".kts", crh.AUXILIARY_NON_BASELINE_EXTENSIONS)
+        self.assertTrue(
+            crh.CANONICAL_LANGUAGE_EXTENSIONS.isdisjoint(crh.AUXILIARY_NON_BASELINE_EXTENSIONS)
+        )
         self.assertTrue(
             crh.CANONICAL_LANGUAGE_EXTENSIONS.isdisjoint(crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS)
         )
+        self.assertTrue(
+            crh.AUXILIARY_NON_BASELINE_EXTENSIONS.isdisjoint(
+                crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS
+            )
+        )
+
+        excluded_extensions = (
+            ".jl",
+            ".r",
+            ".R",
+            ".rmd",
+            ".java",
+            ".kt",
+            ".kts",
+            ".hs",
+            ".lhs",
+            ".erl",
+            ".hrl",
+            ".ex",
+            ".exs",
+            ".ml",
+            ".mli",
+            ".scala",
+            ".sc",
+        )
+        for ext in excluded_extensions:
+            with self.subTest(extension=ext):
+                self.assertIn(ext, crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS)
+                case_tag = "upper" if ext.isupper() else "lower"
+                rel = f"drift/sample_{ext.lstrip('.').lower()}_{case_tag}{ext}"
+                violations = crh.find_polyglot_inventory_drift([rel])
+                self.assertEqual(len(violations), 1, f"expected fail-closed violation for {ext}")
+                self.assertEqual(violations[0][0], rel)
+                self.assertIn("FAIL_CLOSED", violations[0][1])
+
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
-            _init_temp_git_repo(repo, {"mobile/App.kt": "package mobile\n"})
+            excluded_fixtures = {
+                f"drift/excluded_{idx}{ext}": "// excluded language fixture\n"
+                for idx, ext in enumerate(excluded_extensions)
+            }
+            _init_temp_git_repo(repo, excluded_fixtures)
             self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
-            allowlist = repo / ".github" / "repo-hygiene-allowlist.txt"
-            allowlist.parent.mkdir(parents=True, exist_ok=True)
-            allowlist.write_text("lang-inventory:mobile/App.kt\n", encoding="utf-8")
-            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+        for rel, content in (
+            ("mobile/App.kt", "package mobile\n"),
+            ("build.gradle.kts", "plugins {}\n"),
+            ("analysis.R", "summary(cars)\n"),
+        ):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                _init_temp_git_repo(repo, {rel: content})
+                self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
-            allowlist.write_text(
-                "lang-inventory:mobile/App.kt\nlang-inventory:mobile/Deleted.kt\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+                allowlist = repo / ".github" / "repo-hygiene-allowlist.txt"
+                allowlist.parent.mkdir(parents=True, exist_ok=True)
+                allowlist.write_text(f"lang-inventory:{rel}\n", encoding="utf-8")
+                self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+                allowlist.write_text(
+                    f"lang-inventory:{rel}\nlang-inventory:mobile/Deleted.kt\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
     def test_regex_dollar_match_ast_guard_rejects_vulnerable_snippet(self) -> None:
         vulnerable = (
-            'import re\n'
+            "import re\n"
             'SAFE_ID_RE = re.compile(r"^[a-z]+$")\n'
-            'def check(val: str) -> bool:\n'
-            '    return bool(SAFE_ID_RE.match(val))\n'
+            "def check(val: str) -> bool:\n"
+            "    return bool(SAFE_ID_RE.match(val))\n"
         )
         safe = (
-            'import re\n'
+            "import re\n"
             'SAFE_ID_RE = re.compile(r"\\A[a-z]+\\Z", re.ASCII)\n'
             'ML_RE = re.compile(r"^[a-z]+$", re.MULTILINE)\n'
-            'def check(val: str) -> bool:\n'
-            '    return SAFE_ID_RE.fullmatch(val) is not None and bool(ML_RE.match(val))\n'
+            "def check(val: str) -> bool:\n"
+            "    return SAFE_ID_RE.fullmatch(val) is not None and bool(ML_RE.match(val))\n"
         )
         self.assertTrue(
             crh.is_regex_dollar_guard_target(
@@ -339,7 +416,7 @@ class RepoHygieneGuardTests(unittest.TestCase):
             )
         )
         self.assertTrue(crh.is_regex_dollar_guard_target("scripts/verify_example.py"))
-        self.assertTrue(crh.is_regex_dollar_guard_target("orch_m1_m4_recovery_v0617.py"))
+        self.assertTrue(crh.is_regex_dollar_guard_target("scripts/orch_m1_m4_recovery_v0617.py"))
         self.assertFalse(crh.is_regex_dollar_guard_target("scripts/other_helper.py"))
 
         hits = crh.find_unsafe_regex_dollar_match_in_source(
@@ -354,6 +431,49 @@ class RepoHygieneGuardTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_softspace2_manifest_integrity_guard_blocks_drift_and_guides_reseal(self) -> None:
+        manifest_rel = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+        tracked_rel = "scripts/verify_softspace2_contract.py"
+        original_body = '"""stub verifier."""\nVALUE = 1\n'
+        expected_digest = hashlib.sha256(original_body.encode("utf-8")).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(
+                repo,
+                {
+                    tracked_rel: original_body,
+                    manifest_rel: f"{expected_digest}  {tracked_rel}\n",
+                },
+            )
+            self.assertEqual(crh.check_softspace2_manifest_integrity(repo), [])
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+            # Simula drift sem resselar docs/contracts/SOFTSPACE2-MANIFEST.sha256.
+            (repo / tracked_rel).write_text('"""stub verifier."""\nVALUE = 2\n', encoding="utf-8")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = crh.main(["--root", str(repo)])
+            output = stdout.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn(tracked_rel, output)
+            self.assertIn(
+                "python3 scripts/source_manifest.py --scope softspace2 --write",
+                output,
+            )
+
+            # Arquivo selado ausente em disco também falha fechado.
+            (repo / tracked_rel).unlink()
+            missing_violations = crh.check_softspace2_manifest_integrity(repo)
+            self.assertEqual(len(missing_violations), 1)
+            self.assertEqual(missing_violations[0][0], tracked_rel)
+
+            # Linha malformada no manifesto falha fechado.
+            (repo / manifest_rel).write_text("malformed-entry\n", encoding="utf-8")
+            malformed_violations = crh.check_softspace2_manifest_integrity(repo)
+            self.assertEqual(len(malformed_violations), 1)
+            self.assertEqual(malformed_violations[0][0], manifest_rel)
 
 
 if __name__ == "__main__":

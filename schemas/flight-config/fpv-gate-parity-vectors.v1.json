@@ -250,6 +250,109 @@
       "expected": "schema_error",
       "expected_error_substring": "battery.warning_cell_voltage",
       "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_vbat_min_cell_voltage_decivolts_33",
+      "description": "vbat_min_cell_voltage em centivolts Betaflight 4.x igual a 33 (0.33 V) não pode ser mascarado como 3.3 V por divisão por 10.",
+      "append_lines": ["set vbat_min_cell_voltage = 33"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_vbat_min_cell_voltage_raw_volts_3",
+      "description": "vbat_min_cell_voltage em centivolts Betaflight 4.x igual a 3 (0.03 V) não pode ser mascarado como 3.0 V bruto.",
+      "append_lines": ["set vbat_min_cell_voltage = 3"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_feature_rx_serial_disabled",
+      "description": "Desabilitar feature RX_SERIAL (feature -RX_SERIAL) deve falhar fechado em paridade com BF_FEATURE_RX_SERIAL.",
+      "append_lines": ["feature -RX_SERIAL"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_FEATURE_RX_SERIAL"
+    },
+    {
+      "id": "bf_bypass_aux_angle_out_of_pwm_bounds",
+      "description": "Faixa aux de ANGLE fora de [900, 2100] (1700..2200) não pode ser descartada silenciosamente com continue.",
+      "append_lines": ["aux 1 1 1 1700 2200 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "modes.additional_modes",
+      "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "vbat_sub_100_centivolts",
+      "description": "vbat_min_cell_voltage abaixo de 100 centivolts (33 -> 0.33 V) não pode ser reescalado para 3.3 V e deve falhar fechado.",
+      "append_lines": ["set vbat_min_cell_voltage = 33"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "vbat_single_digit_min_3",
+      "description": "vbat_min_cell_voltage de dígito único (3 -> 0.03 V) não pode ser tratado como 3.0 V e deve falhar fechado.",
+      "append_lines": ["set vbat_min_cell_voltage = 3"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "missing_feature_rx_serial",
+      "description": "Ausência de `feature RX_SERIAL` no diff all Betaflight deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "remove_lines": ["feature RX_SERIAL"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_FEATURE_RX_SERIAL"
+    },
+    {
+      "id": "missing_angle_mode",
+      "description": "Ausência do modo ANGLE (mode_id=1) ativo no diff all Betaflight deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "remove_lines": ["aux 1 1 1 1300 1700 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "modes",
+      "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "aux_out_of_bounds_angle_overwrite",
+      "description": "Sobrescrita do slot ANGLE com faixa PWM fora de [900, 2100] (1300..2200) não pode ser silenciada e deve falhar fechado.",
+      "append_lines": ["aux 1 1 1 1300 2200 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "modes.additional_modes",
+      "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "bf_bypass_motor_protocol_dshot150",
+      "description": "Protocolo motor DSHOT150 em perfil Betaflight deve falhar fechado em paridade com BF_MOTOR_PWM_PROTOCOL (exige DSHOT600).",
+      "append_lines": ["set motor_pwm_protocol = DSHOT150"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "bf_bypass_motor_protocol_dshot300",
+      "description": "Protocolo motor DSHOT300 em perfil Betaflight deve falhar fechado em paridade com BF_MOTOR_PWM_PROTOCOL (exige DSHOT600).",
+      "append_lines": ["set motor_pwm_protocol = DSHOT300"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "bf_bypass_motor_protocol_dshot1200",
+      "description": "Protocolo motor DSHOT1200 em perfil Betaflight deve falhar fechado em paridade com BF_MOTOR_PWM_PROTOCOL (exige DSHOT600).",
+      "append_lines": ["set motor_pwm_protocol = DSHOT1200"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "betaflight_rx_serial_provider_alias_rejected",
+      "description": "Alias iNav `set rx_serial_provider = CRSF` em Betaflight sem `serialrx_provider` deve falhar fechado em paridade com BF_SERIALRX_PROVIDER.",
+      "remove_lines": ["set serialrx_provider = CRSF"],
+      "append_lines": ["set rx_serial_provider = CRSF"],
+      "expected": "schema_error",
+      "expected_error_substring": "receiver",
+      "arkhe_fpv_gate_rule": "BF_SERIALRX_PROVIDER"
     }
   ],
   "radio_profile_vectors": [

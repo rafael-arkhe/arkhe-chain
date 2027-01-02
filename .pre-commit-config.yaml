@@ -162,7 +162,7 @@ repos:
         name: Verificador fail-closed do manifesto único de release e checksums SHA-256
         entry: python3 scripts/unified_release_packaging.py --check
         language: system
-        files: '^(Cargo\.toml|config/release-manifest\.json|scripts/(unified_release_packaging|release_governance_contract)\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
+        files: '^(Cargo\.toml|config/release-manifest\.json|scripts/(unified_release_packaging|release_governance_contract)\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
         pass_filenames: false
       - id: softspace2-manifest-sync
         name: Verificador fail-closed de sincronização do manifesto Softspace² (SS-I18/SS-I19)
@@ -208,38 +208,38 @@ repos:
         entry: cargo fmt --all -- --check
         language: system
         files: '\.rs$'
-        exclude: '^integration/(arkhe-p2p|arkhe-pix)/'
+        exclude: '^integrations/(arkhe-p2p|arkhe-pix)/'
         pass_filenames: false
       - id: clippy-workspace
         name: clippy (workspace raiz)
         entry: cargo clippy --workspace --all-targets --locked -- -D warnings
         language: system
         files: '\.(rs|toml)$'
-        exclude: '^integration/(arkhe-p2p|arkhe-pix)/'
+        exclude: '^integrations/(arkhe-p2p|arkhe-pix)/'
         pass_filenames: false
       - id: rustfmt-p2p
-        name: rustfmt (integration/arkhe-p2p)
-        entry: cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
+        name: rustfmt (integrations/arkhe-p2p)
+        entry: cargo fmt --manifest-path integrations/arkhe-p2p/Cargo.toml --check
         language: system
-        files: '^integration/arkhe-p2p/.*\.rs$'
+        files: '^integrations/arkhe-p2p/.*\.rs$'
         pass_filenames: false
       - id: clippy-p2p
-        name: clippy (integration/arkhe-p2p)
-        entry: cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
+        name: clippy (integrations/arkhe-p2p)
+        entry: cargo clippy --manifest-path integrations/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
         language: system
-        files: '^integration/arkhe-p2p/.*\.(rs|toml)$'
+        files: '^integrations/arkhe-p2p/.*\.(rs|toml)$'
         pass_filenames: false
       - id: rustfmt-pix
-        name: rustfmt (integration/arkhe-pix)
-        entry: cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
+        name: rustfmt (integrations/arkhe-pix)
+        entry: cargo fmt --manifest-path integrations/arkhe-pix/Cargo.toml --all --check
         language: system
-        files: '^integration/arkhe-pix/.*\.rs$'
+        files: '^integrations/arkhe-pix/.*\.rs$'
         pass_filenames: false
       - id: clippy-pix
-        name: clippy (integration/arkhe-pix)
-        entry: cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
+        name: clippy (integrations/arkhe-pix)
+        entry: cargo clippy --manifest-path integrations/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
         language: system
-        files: '^integration/arkhe-pix/.*\.(rs|toml)$'
+        files: '^integrations/arkhe-pix/.*\.(rs|toml)$'
         pass_filenames: false
       - id: ng-lint-melodic-lab
         name: Angular ESLint (apps/melodic-lab)
@@ -350,16 +350,16 @@ repos:
         files: '^contracts/agi-n1/.*\.sol$'
         pass_filenames: false
       - id: foundry-fmt-arkhe-rbb
-        name: Foundry format check (integration/arkhe-rbb/contracts)
-        entry: bash -c 'cd integration/arkhe-rbb/contracts && forge fmt --check'
+        name: Foundry format check (integrations/arkhe-rbb/contracts)
+        entry: bash -c 'cd integrations/arkhe-rbb/contracts && forge fmt --check'
         language: system
-        files: '^integration/arkhe-rbb/contracts/.*\.sol$'
+        files: '^integrations/arkhe-rbb/contracts/.*\.sol$'
         pass_filenames: false
       - id: solhint-arkhe-rbb
-        name: Solhint static analysis (integration/arkhe-rbb/contracts)
-        entry: bash -c 'cd integration/arkhe-rbb/contracts && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol" "script/**/*.sol"'
+        name: Solhint static analysis (integrations/arkhe-rbb/contracts)
+        entry: bash -c 'cd integrations/arkhe-rbb/contracts && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol" "script/**/*.sol"'
         language: system
-        files: '^integration/arkhe-rbb/contracts/.*\.sol$'
+        files: '^integrations/arkhe-rbb/contracts/.*\.sol$'
         pass_filenames: false
       - id: foundry-fmt-quasar-anchor
         name: Foundry format check (integrations/quasar-anchor)

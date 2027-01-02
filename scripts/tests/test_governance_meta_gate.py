@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import copy
 import importlib.util
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +26,7 @@ import check_nist_ai_rmf_matrix as nist_rmf  # noqa: E402
 import check_python_undefined_names as cpun  # noqa: E402
 import generate_release_policies as grp  # noqa: E402
 import release_governance_contract as rgc  # noqa: E402
+import verify_federation_contract as vfc  # noqa: E402
 import verify_tlapm_log as vtl  # noqa: E402
 
 
@@ -138,9 +142,9 @@ class ReleaseGovernanceContractTests(unittest.TestCase):
             ),
         )
 
-        # 2. Smoke check --help deve incluir scripts/rust_db_t_aggregator.py.
+        # 2. Smoke check --help deve incluir scripts/rust_db_t_aggregator.py sob python3 -O.
         smoke_marker = "Governance CLI smoke checks (--help)"
-        smoke_end_marker = 'python3 "$script" --help'
+        smoke_end_marker = 'python3 -O "$script" --help'
         self.assertIn(smoke_marker, workflow_text)
         self.assertIn(smoke_end_marker, workflow_text)
         smoke_block = workflow_text[
@@ -1295,6 +1299,42 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             msg=violations_traversal,
         )
 
+    def test_fails_closed_on_whitespace_or_newline_in_local_artifacts_and_verification_tests(
+        self,
+    ) -> None:
+        """Contrato fail-first: rejeita espaços nas extremidades ou \\n/\\r em local_artifacts e verification_tests."""
+        base_payload = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        self.assertEqual(nist_rmf.validate_matrix_payload(base_payload, ROOT), [])
+
+        valid_artifact = base_payload["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"][0]
+        valid_test = base_payload["nist_ai_rmf_1_0"]["Govern"][0]["verification_tests"][0]
+
+        for field_key, valid_path in (
+            ("local_artifacts", valid_artifact),
+            ("verification_tests", valid_test),
+        ):
+            for label, bad_path in (
+                ("leading_space", f" {valid_path}"),
+                ("trailing_space", f"{valid_path} "),
+                ("trailing_newline", f"{valid_path}\n"),
+                ("trailing_cr", f"{valid_path}\r"),
+            ):
+                with self.subTest(field=field_key, case=label):
+                    mutated = copy.deepcopy(base_payload)
+                    mutated["nist_ai_rmf_1_0"]["Govern"][0][field_key][0] = bad_path
+                    violations = nist_rmf.validate_matrix_payload(mutated, ROOT)
+                    self.assertTrue(
+                        any(
+                            v.code == nist_rmf.ERR_MATRIX_SCHEMA_VIOLATION
+                            and f".{field_key}[0]" in v.path
+                            for v in violations
+                        ),
+                        msg=(
+                            f"Esperava rejeição fail-closed ({nist_rmf.ERR_MATRIX_SCHEMA_VIOLATION}) "
+                            f"para {field_key}={bad_path!r}: {violations}"
+                        ),
+                    )
+
     def test_validate_matrix_file_rejects_f01_strict_json_violations(self) -> None:
         """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicatas, NFC/NFD, NaN/Infinity/1e309/-1e309 e surrogates em chave/valor."""
         matrix_raw = (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
@@ -1502,7 +1542,7 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
         self.assertIn("security_recovery_drill.py", ir_text)
 
     def test_gpai_sha256_validator_rejects_internal_whitespace_bypass(self) -> None:
-        """_is_non_zero_sha256_hex em check_eu_ai_act_gpai deve rejeitar espaços, tabs e newlines internos."""
+        """is_non_degenerate_sha256_hex (SSOT) deve rejeitar espaços, tabs e newlines internos."""
         malformed_digests = (
             "aa" + (" " * 60) + "bb",
             "aa" + ("\t" * 60) + "bb",
@@ -1511,12 +1551,12 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
         )
         for bad_digest in malformed_digests:
             with self.subTest(bad_digest=repr(bad_digest)):
-                self.assertFalse(ceag._is_non_zero_sha256_hex(bad_digest))
-        self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(bad_digest))
+        self.assertTrue(vfc.is_non_degenerate_sha256_hex("0123456789abcdef" * 4))
 
     def test_eu_ai_act_gpai_sha256_hex_rejects_whitespace_bypass(self) -> None:
-        """Fail-closed: _is_non_zero_sha256_hex rejeita espaços/tabs/newlines aceitos por bytes.fromhex."""
-        self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
+        """Fail-closed: is_non_degenerate_sha256_hex rejeita espaços/tabs/newlines aceitos por bytes.fromhex."""
+        self.assertTrue(vfc.is_non_degenerate_sha256_hex("0123456789abcdef" * 4))
         for bad_hex in (
             " " * 64,
             "a" * 30 + "  " + "b" * 32,
@@ -1525,9 +1565,129 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
             "  " + "a" * 62,
         ):
             self.assertFalse(
-                ceag._is_non_zero_sha256_hex(bad_hex),
-                msg=f"_is_non_zero_sha256_hex não deve aceitar whitespace em {bad_hex!r}",
+                vfc.is_non_degenerate_sha256_hex(bad_hex),
+                msg=f"is_non_degenerate_sha256_hex não deve aceitar whitespace em {bad_hex!r}",
             )
+
+    def test_eu_ai_act_gpai_rejects_zero_sha256_and_whitespace_padded_fields(self) -> None:
+        """Contrato fail-first: rejeita sha256 nulo/com whitespace e versões com whitespace/newline."""
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+        self.assertEqual(ceag.validate_package_structure(base_payload, repo_root=ROOT), [])
+
+        art53_cd = base_payload["art_53_1_c_d_training_data_and_copyright"]
+        valid_sha = art53_cd["training_data_provenance_records"][0]["sha256"]
+        valid_card_ver = art53_cd["versioned_data_card"]["version"]
+        valid_cards_ver = art53_cd["versioned_data_cards"][0]["version"]
+
+        # 1. training_data_provenance_records[0].sha256 == "0"*64 ou com whitespace/newline -> fail-closed
+        for bad_sha in ("0" * 64, "  " + valid_sha + "\n", valid_sha + "\n"):
+            with self.subTest(case="provenance_sha256", bad_sha=repr(bad_sha)):
+                mutated = json.loads(json.dumps(base_payload))
+                mutated["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = bad_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE
+                        and v.field
+                        == "art_53_1_c_d_training_data_and_copyright.training_data_provenance_records[0].sha256"
+                        for v in violations
+                    ),
+                    msg=f"Esperava rejeição fail-closed para sha256={bad_sha!r}: {violations}",
+                )
+
+        # 2. versioned_data_card.version com whitespace/newline -> fail-closed
+        for bad_ver in (" " + valid_card_ver + "\n", valid_card_ver + "\n"):
+            with self.subTest(case="versioned_data_card_version", bad_ver=repr(bad_ver)):
+                mutated = json.loads(json.dumps(base_payload))
+                mutated["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "version"
+                ] = bad_ver
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD
+                        and v.field
+                        == "art_53_1_c_d_training_data_and_copyright.versioned_data_card.version"
+                        for v in violations
+                    ),
+                    msg=(
+                        f"Esperava rejeição fail-closed para versioned_data_card.version="
+                        f"{bad_ver!r}: {violations}"
+                    ),
+                )
+
+        # 3. versioned_data_cards[0].version com whitespace/newline -> fail-closed
+        for bad_ver in (" " + valid_cards_ver + "\n", valid_cards_ver + "\n"):
+            with self.subTest(case="versioned_data_cards_version", bad_ver=repr(bad_ver)):
+                mutated = json.loads(json.dumps(base_payload))
+                mutated["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+                    "version"
+                ] = bad_ver
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE
+                        and v.field
+                        == "art_53_1_c_d_training_data_and_copyright.versioned_data_cards[0].version"
+                        for v in violations
+                    ),
+                    msg=(
+                        f"Esperava rejeição fail-closed para versioned_data_cards[0].version="
+                        f"{bad_ver!r}: {violations}"
+                    ),
+                )
+
+        # 4. Regexes de runtime ancoradas com \A...\Z e schemas JSON preservando ECMA-262 (^...$)
+        for regex_name, compiled_re, sample in (
+            ("_SEMVER_DATA_CARD_RE", ceag._SEMVER_DATA_CARD_RE, valid_card_ver),
+            ("SHA256_HEX_RE", ceag.SHA256_HEX_RE, valid_sha),
+            ("SEMVER_RE", ceag.SEMVER_RE, valid_cards_ver),
+        ):
+            with self.subTest(regex=regex_name):
+                self.assertTrue(compiled_re.pattern.startswith(r"\A"))
+                self.assertTrue(compiled_re.pattern.endswith(r"\Z"))
+                self.assertIsNotNone(compiled_re.fullmatch(sample))
+                self.assertIsNone(compiled_re.fullmatch(sample + "\n"))
+
+        for schema_pattern in (
+            ceag.TRAINING_DATA_PROVENANCE_RECORD_SCHEMA["properties"]["sha256"]["pattern"],
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["version"]["pattern"],
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["hash"]["pattern"],
+        ):
+            self.assertTrue(schema_pattern.startswith("^"))
+            self.assertTrue(schema_pattern.endswith("$"))
+            self.assertNotIn(r"\A", schema_pattern)
+            self.assertNotIn(r"\Z", schema_pattern)
+
+    def test_check_eu_ai_act_gpai_forbids_assert_and_workflow_enforces_python_o(self) -> None:
+        """Guarda AST: proíbe ast.Assert em check_eu_ai_act_gpai.py e exige python3 -O no workflow."""
+        script_path = ROOT / "scripts" / "check_eu_ai_act_gpai.py"
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+        assert_lines = sorted(
+            node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)
+        )
+        self.assertEqual(
+            assert_lines,
+            [],
+            msg=(
+                "scripts/check_eu_ai_act_gpai.py não pode conter instruções `assert` "
+                f"(removidas sob `python3 -O`); encontradas nas linhas: {assert_lines}"
+            ),
+        )
+
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 -O scripts/check_eu_ai_act_gpai.py --check",
+            workflow_text,
+            msg=(
+                "governance-meta-gate.yml deve executar check_eu_ai_act_gpai.py com `python3 -O` "
+                "para garantir execução fail-closed sem dependência de `assert`."
+            ),
+        )
 
 
 class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
@@ -1839,6 +1999,581 @@ class StrictJsonGovernanceGuardTests(unittest.TestCase):
             [(8, "let _ = serde_json::from_str::<()>(raw);")],
             msg=f"Guarda estática deve detectar chamada de produção após método #[cfg(test)]: {findings}",
         )
+
+
+def _pattern_has_unescaped_dollar_anchor(pattern: str) -> bool:
+    """Retorna True se o padrão regex contiver âncora `$` fora de classe `[...]` e sem escape."""
+    in_char_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "[" and not in_char_class:
+            in_char_class = True
+            continue
+        if ch == "]" and in_char_class:
+            in_char_class = False
+            continue
+        if ch == "$" and not in_char_class:
+            return True
+    return False
+
+
+def _call_uses_multiline_flag(call: ast.Call, pattern: str) -> bool:
+    """Retorna True quando a chamada `re.*` habilita modo multiline (`(?m)` / `re.MULTILINE` / `re.M`)."""
+    if "(?m)" in pattern or re.search(r"\(\?[aiLmsux]*m[aiLmsux]*[:)]", pattern):
+        return True
+    flag_nodes = list(call.args[1:]) + [kw.value for kw in call.keywords if kw.arg == "flags"]
+    for node in flag_nodes:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Attribute) and sub.attr in ("MULTILINE", "M"):
+                return True
+            if isinstance(sub, ast.Name) and sub.id in ("MULTILINE", "M"):
+                return True
+    return False
+
+
+def _find_runtime_dollar_regex_violations(source: str, filename: str) -> list[tuple[int, str]]:
+    """Detecta regexes runtime (`re.compile`/`match`/`fullmatch`/`search`) com âncora `$` não-multiline."""
+    tree = ast.parse(source, filename=filename)
+    findings: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if not (
+            isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "re"
+            and node.func.attr in ("compile", "match", "fullmatch", "search")
+        ):
+            continue
+        if not node.args:
+            continue
+        arg0 = node.args[0]
+        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+            pat = arg0.value
+        else:
+            continue
+        if _call_uses_multiline_flag(node, pat):
+            continue
+        if _pattern_has_unescaped_dollar_anchor(pat):
+            findings.append((node.lineno, pat))
+    return sorted(findings)
+
+
+def _load_verify_handoff_module() -> object:
+    path = (
+        ROOT / "docs" / "evidence" / "2026-12-26-agi-external-audit-handoff" / "verify_handoff.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_verify_handoff_hardening", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Não foi possível carregar {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class GovernanceValidatorsHardeningGuardTests(unittest.TestCase):
+    """Guarda AST multi-script (sem `ast.Assert`, sem `$` runtime) e casos negativos fail-closed sob `python3 -O`."""
+
+    GOVERNANCE_VALIDATOR_SCRIPTS: tuple[str, ...] = (
+        "scripts/unified_release_packaging.py",
+        "scripts/check_python_undefined_names.py",
+        "scripts/check_eu_ai_act_gpai.py",
+        "scripts/check_release_gates.py",
+        "scripts/check_architecture_registry.py",
+        "scripts/sync_constitutional_invariants.py",
+        "scripts/check_ci_ignored_tests.py",
+        "scripts/check_nist_ai_rmf_matrix.py",
+        "scripts/check_l2_manifest_audit.py",
+        "scripts/rust_db_t_aggregator.py",
+        "scripts/verify_federated_sovereignty_contract.py",
+        "tools/scripts/check_repo_hygiene.py",
+        "scripts/static_audit.py",
+        "scripts/check_formal_lockfile.py",
+        "scripts/generate_release_policies.py",
+        "tools/scripts/guardrail_preflight.py",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py",
+    )
+
+    def test_governance_validators_forbid_ast_assert_and_runtime_dollar_anchor(self) -> None:
+        """Falha se qualquer validador do governance-meta-gate ou verify_handoff usar `ast.Assert` ou `$` runtime."""
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        wf_text = workflow_path.read_text(encoding="utf-8")
+        wf_scripts = {
+            m.group(1)
+            for m in re.finditer(r"((?:scripts|tools/scripts)/[A-Za-z0-9_]+\.py)\b", wf_text)
+        }
+        uncovered = sorted(wf_scripts - set(self.GOVERNANCE_VALIDATOR_SCRIPTS))
+        self.assertEqual(
+            uncovered,
+            [],
+            msg=(
+                "Validadores listados em governance-meta-gate.yml devem estar cobertos pela guarda AST: "
+                f"{uncovered}"
+            ),
+        )
+
+        assert_violations: list[str] = []
+        regex_violations: list[str] = []
+        for rel in self.GOVERNANCE_VALIDATOR_SCRIPTS:
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), msg=f"Validador monitorado ausente: {rel}")
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    assert_violations.append(f"{rel}:{node.lineno}")
+            for lineno, pat in _find_runtime_dollar_regex_violations(source, rel):
+                regex_violations.append(f"{rel}:{lineno}: {pat!r}")
+
+        self.assertEqual(
+            assert_violations,
+            [],
+            msg=(
+                "Validadores de governança não podem depender de `assert` (removido sob `python3 -O`): "
+                f"{assert_violations}"
+            ),
+        )
+        self.assertEqual(
+            regex_violations,
+            [],
+            msg=(
+                "Regexes runtime de validadores de governança devem ancorar com `\\A...\\Z` "
+                "(sem `$` não-multiline fora de blocos JSON Schema): "
+                f"{regex_violations}"
+            ),
+        )
+
+    def test_gpai_validators_reject_zero_sha_whitespace_and_trailing_newline(self) -> None:
+        """Fail-closed: check_eu_ai_act_gpai rejeita 0*64, whitespace e `\\n` final com `\\A...\\Z` + `.fullmatch()`."""
+        self.assertEqual(ceag.SHA256_HEX_RE.pattern, r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(ceag.SEMVER_RE.pattern, r"\A\d+\.\d+\.\d+\Z")
+        self.assertEqual(
+            ceag._SEMVER_DATA_CARD_RE.pattern,
+            r"\Av?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\Z",
+        )
+
+        # Blocos JSON Schema devem manter padrões ECMA-262 (`^...$`), nunca `\A...\Z`.
+        self.assertEqual(
+            ceag.TRAINING_DATA_PROVENANCE_RECORD_SCHEMA["properties"]["sha256"]["pattern"],
+            r"^[0-9a-f]{64}$",
+        )
+        self.assertEqual(
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["hash"]["pattern"],
+            r"^[0-9a-f]{64}$",
+        )
+        self.assertEqual(
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["version"]["pattern"],
+            r"^\d+\.\d+\.\d+$",
+        )
+
+        valid_sha = "0123456789abcdef" * 4
+        bad_shas = (
+            "0" * 64,
+            "a" * 64,
+            "f" * 64,
+            f"{valid_sha}\n",
+            f" {valid_sha}",
+            f"{valid_sha} ",
+            f"\t{valid_sha}\r",
+            "a" * 31 + "\n" + "b" * 32,
+        )
+        for bad_sha in bad_shas:
+            with self.subTest(kind="sha256_helper", bad_sha=repr(bad_sha)):
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(bad_sha))
+                if len(set(bad_sha)) > 1:
+                    self.assertIsNone(ceag.SHA256_HEX_RE.fullmatch(bad_sha))
+                    self.assertIsNone(ceag.SHA256_HEX_RE.match(bad_sha))
+
+        for bad_semver in ("1.0.0\n", " 1.0.0", "1.0.0 ", "1.0.0\t"):
+            with self.subTest(kind="semver_regex", bad_semver=repr(bad_semver)):
+                self.assertIsNone(ceag.SEMVER_RE.fullmatch(bad_semver))
+                self.assertIsNone(ceag.SEMVER_RE.match(bad_semver))
+                self.assertIsNone(ceag._SEMVER_DATA_CARD_RE.fullmatch(bad_semver))
+                self.assertIsNone(ceag._SEMVER_DATA_CARD_RE.match(bad_semver))
+
+        base_pkg = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+
+        # 1. training_data_provenance_records[*].sha256 rejeita 0*64, whitespace e \n final
+        for bad_sha in bad_shas:
+            with self.subTest(kind="provenance_sha256", bad_sha=repr(bad_sha)):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = bad_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith(".sha256") for v in violations),
+                    msg=f"Deveria rejeitar sha256={bad_sha!r}: {violations}",
+                )
+
+        # 2. versioned_data_card.version e versioned_data_cards[*].version rejeitam whitespace e \n final
+        for bad_ver in ("1.2.3\n", " 1.2.3", "1.2.3 "):
+            with self.subTest(kind="data_card_version", bad_ver=repr(bad_ver)):
+                mutated_summary = copy.deepcopy(base_pkg)
+                mutated_summary["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "version"
+                ] = bad_ver
+                summary_violations = ceag.validate_package_structure(
+                    mutated_summary, repo_root=ROOT
+                )
+                self.assertTrue(
+                    any(
+                        v.field.endswith("versioned_data_card.version") for v in summary_violations
+                    ),
+                    msg=f"Deveria rejeitar version={bad_ver!r}: {summary_violations}",
+                )
+
+                mutated_card = copy.deepcopy(base_pkg)
+                mutated_card["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+                    "version"
+                ] = bad_ver
+                card_violations = ceag.validate_package_structure(mutated_card, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith(".version") for v in card_violations),
+                    msg=f"Deveria rejeitar card version={bad_ver!r}: {card_violations}",
+                )
+
+    def test_gpai_rejects_uniform_sha256_and_whitespace_paths_or_runbook_section(self) -> None:
+        """Contrato fail-first: rejeita SHA-256 uniformes (f*64/a*64) e paths/runbook_section com whitespace ou \\n."""
+        base_pkg = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+        self.assertEqual(ceag.validate_package_structure(base_pkg, repo_root=ROOT), [])
+
+        # 1. Digests uniformes degenerados rejeitados em provenance.sha256 e versioned_data_card(s).hash
+        for uniform_sha in ("0" * 64, "a" * 64, "f" * 64):
+            with self.subTest(kind="uniform_sha256_helper", sha=uniform_sha[:4]):
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(uniform_sha))
+
+            with self.subTest(kind="provenance_sha256", sha=uniform_sha[:4]):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = uniform_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE and v.field.endswith(".sha256")
+                        for v in violations
+                    ),
+                    msg=f"Deveria rejeitar provenance sha256={uniform_sha!r}: {violations}",
+                )
+
+            with self.subTest(kind="versioned_data_card_hash", sha=uniform_sha[:4]):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "hash"
+                ] = uniform_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD
+                        and v.field.endswith("versioned_data_card.hash")
+                        for v in violations
+                    ),
+                    msg=f"Deveria rejeitar versioned_data_card.hash={uniform_sha!r}: {violations}",
+                )
+
+            with self.subTest(kind="versioned_data_cards_hash", sha=uniform_sha[:4]):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+                    "hash"
+                ] = uniform_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD
+                        and v.field.endswith("versioned_data_cards[0].hash")
+                        for v in violations
+                    ),
+                    msg=f"Deveria rejeitar versioned_data_cards[0].hash={uniform_sha!r}: {violations}",
+                )
+
+        # 2. runbook_path e manifest_path com espaço inicial/final ou \n/\r -> ERR_INVALID_FIELD_VALUE
+        valid_manifest = base_pkg["art_53_1_c_d_training_data_and_copyright"][
+            "training_data_provenance_records"
+        ][0]["manifest_path"]
+        valid_runbook = base_pkg["art_55_systemic_risk_mitigation"][
+            "serious_incident_notification"
+        ]["runbook_path"]
+
+        for label, bad_manifest in (
+            ("leading_space", f" {valid_manifest}"),
+            ("trailing_newline", f"{valid_manifest}\n"),
+            ("trailing_cr", f"{valid_manifest}\r"),
+        ):
+            with self.subTest(kind="manifest_path", case=label):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["manifest_path"] = bad_manifest
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE
+                        and v.field.endswith(".manifest_path")
+                        for v in violations
+                    ),
+                    msg=f"Deveria rejeitar manifest_path={bad_manifest!r}: {violations}",
+                )
+
+        for label, bad_runbook in (
+            ("leading_space", f" {valid_runbook}"),
+            ("trailing_newline", f"{valid_runbook}\n"),
+            ("trailing_cr", f"{valid_runbook}\r"),
+        ):
+            with self.subTest(kind="runbook_path", case=label):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                    "runbook_path"
+                ] = bad_runbook
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE and v.field.endswith(".runbook_path")
+                        for v in violations
+                    ),
+                    msg=f"Deveria rejeitar runbook_path={bad_runbook!r}: {violations}",
+                )
+
+        # 3. runbook_section com \n final ou espaços extras nas extremidades -> ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION
+        valid_section = base_pkg["art_55_systemic_risk_mitigation"][
+            "serious_incident_notification"
+        ]["runbook_section"]
+        for label, bad_section in (
+            ("leading_space", f" {valid_section}"),
+            ("trailing_space", f"{valid_section} "),
+            ("trailing_newline", f"{valid_section}\n"),
+            ("trailing_cr", f"{valid_section}\r"),
+        ):
+            with self.subTest(kind="runbook_section", case=label):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                    "runbook_section"
+                ] = bad_section
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION
+                        and v.field.endswith(".runbook_section")
+                        for v in violations
+                    ),
+                    msg=f"Deveria rejeitar runbook_section={bad_section!r}: {violations}",
+                )
+
+    def test_verify_handoff_sha256_regex_and_manifest_reject_zero_whitespace_and_newline(
+        self,
+    ) -> None:
+        """Fail-closed: verify_handoff.py usa `\\A[0-9a-f]{64}\\Z` e rejeita 0*64, whitespace e `\\n`."""
+        vh = _load_verify_handoff_module()
+        self.assertEqual(vh.SHA256_HEX_RE.pattern, r"\A[0-9a-f]{64}\Z")
+
+        valid_sha = "a" * 64
+        self.assertIsNotNone(vh.SHA256_HEX_RE.fullmatch(valid_sha))
+        for bad_sha in (
+            f"{valid_sha}\n",
+            f" {valid_sha}",
+            f"{valid_sha} ",
+            "a" * 31 + " " + "b" * 32,
+            "a" * 31 + "\t" + "b" * 32,
+        ):
+            with self.subTest(bad_sha=repr(bad_sha)):
+                self.assertIsNone(vh.SHA256_HEX_RE.fullmatch(bad_sha))
+                self.assertIsNone(vh.SHA256_HEX_RE.match(bad_sha))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            handoff_dir = root / "docs" / "evidence" / "2026-12-26-agi-external-audit-handoff"
+            handoff_dir.mkdir(parents=True)
+            dummy = handoff_dir / "README.md"
+            dummy.write_text("# dummy\n", encoding="utf-8")
+            manifest = handoff_dir / "MANIFEST.sha256"
+            for label, line in (
+                (
+                    "zero_sha",
+                    f"{'0' * 64}  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md\n",
+                ),
+                (
+                    "internal_space",
+                    f"{'a' * 31} {'b' * 32}  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md\n",
+                ),
+                (
+                    "trailing_tab_in_hash",
+                    f"{valid_sha}\t  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md\n",
+                ),
+            ):
+                with self.subTest(label=label):
+                    manifest.write_text(line, encoding="utf-8")
+                    ok, errors = vh.verify_manifest_file(manifest, root, handoff_dir=handoff_dir)
+                    self.assertFalse(ok)
+                    self.assertTrue(
+                        any("hash invalido (SHA-256)" in err for err in errors),
+                        msg=errors,
+                    )
+
+    def test_governance_meta_gate_workflow_runs_validators_under_python_O(self) -> None:
+        """Falha se governance-meta-gate.yml deixar de executar validadores sob `python3 -O` / `PYTHONOPTIMIZE`."""
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        wf_text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            'PYTHONOPTIMIZE: "1"',
+            wf_text,
+            msg='governance-meta-gate.yml deve exportar PYTHONOPTIMIZE: "1" para rodar validadores sob -O.',
+        )
+        self.assertIn('python3 -O "$script" --help', wf_text)
+        self.assertIn("python3 -O scripts/check_eu_ai_act_gpai.py --check", wf_text)
+        self.assertIn(
+            "python3 -O scripts/verify_federated_sovereignty_contract.py --self-check", wf_text
+        )
+
+    def test_ssot_strict_sha256_and_path_helpers_reject_degenerate_digests_and_whitespace(
+        self,
+    ) -> None:
+        """Fail-first (SSOT): rejeita 'f'*64, 'a'*64, espaços iniciais e \\n/\\r em GPAI e NIST."""
+        # 1. Contrato SSOT de SHA-256 não degenerado
+        self.assertTrue(vfc.is_non_degenerate_sha256_hex("0123456789abcdef" * 4))
+        for degenerate in ("0" * 64, "a" * 64, "f" * 64, " " + "0123456789abcdef" * 4):
+            with self.subTest(ssot_sha256=repr(degenerate)):
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(degenerate))
+
+        # Cópia local permissiva removida de check_eu_ai_act_gpai.py (delegação ao SSOT)
+        self.assertFalse(
+            hasattr(ceag, "_is_non_zero_sha256_hex"),
+            msg="check_eu_ai_act_gpai.py deve delegar ao SSOT em vez de manter _is_non_zero_sha256_hex.",
+        )
+
+        # 2. Contrato SSOT de caminho relativo estrito
+        ok_valid, valid_detail = vfc.validate_strict_repo_relative_path(
+            ceag.DEFAULT_PACKAGE_REL, ROOT
+        )
+        self.assertTrue(ok_valid, msg=valid_detail)
+
+        for bad_rel in (
+            f" {ceag.DEFAULT_PACKAGE_REL}",
+            f"{ceag.DEFAULT_PACKAGE_REL} ",
+            f"{ceag.DEFAULT_PACKAGE_REL}\n",
+            f"{ceag.DEFAULT_PACKAGE_REL}\r",
+            "docs/compliance\n/eu-ai-act-gpai-package.json",
+            "docs/compliance\r/eu-ai-act-gpai-package.json",
+            "/etc/passwd",
+            r"docs\compliance\eu-ai-act-gpai-package.json",
+            "../etc/passwd",
+            "",
+            "   ",
+            None,
+        ):
+            with self.subTest(ssot_path=repr(bad_rel)):
+                ok, reason = vfc.validate_strict_repo_relative_path(bad_rel, ROOT)
+                self.assertFalse(ok, msg=f"Deveria rejeitar caminho {bad_rel!r}, obtido ok=True")
+                self.assertTrue(reason)
+
+        # 3. Consumidor check_eu_ai_act_gpai.py: rejeita 'f'*64, 'a'*64, espaços iniciais e \n/\r
+        base_gpai = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+        for degenerate in ("f" * 64, "a" * 64):
+            with self.subTest(gpai_degenerate_sha=degenerate[:8]):
+                mut_card = copy.deepcopy(base_gpai)
+                mut_card["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "hash"
+                ] = degenerate
+                v_card = ceag.validate_package_structure(mut_card, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD
+                        and v.field.endswith("versioned_data_card.hash")
+                        for v in v_card
+                    ),
+                    msg=f"Deveria rejeitar versioned_data_card.hash={degenerate[:8]}...: {v_card}",
+                )
+
+                mut_prov = copy.deepcopy(base_gpai)
+                mut_prov["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = degenerate
+                v_prov = ceag.validate_package_structure(mut_prov, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE and v.field.endswith(".sha256")
+                        for v in v_prov
+                    ),
+                    msg=f"Deveria rejeitar provenance sha256={degenerate[:8]}...: {v_prov}",
+                )
+
+        valid_artifact = base_gpai["art_53_1_c_d_training_data_and_copyright"]["artifacts"][0]
+        valid_runbook = base_gpai["art_55_systemic_risk_mitigation"][
+            "serious_incident_notification"
+        ]["runbook_path"]
+        valid_section = base_gpai["art_55_systemic_risk_mitigation"][
+            "serious_incident_notification"
+        ]["runbook_section"]
+
+        for label, bad_path in (
+            ("leading_space", f" {valid_artifact}"),
+            ("trailing_lf", f"{valid_artifact}\n"),
+            ("trailing_cr", f"{valid_artifact}\r"),
+        ):
+            with self.subTest(gpai_artifact_path=label):
+                mut_art = copy.deepcopy(base_gpai)
+                mut_art["art_53_1_c_d_training_data_and_copyright"]["artifacts"][0] = bad_path
+                v_art = ceag.validate_package_structure(mut_art, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith("artifacts[0]") for v in v_art),
+                    msg=f"Deveria rejeitar artifacts[0]={bad_path!r}: {v_art}",
+                )
+
+        for label, bad_runbook, bad_section in (
+            ("leading_space", f" {valid_runbook}", f" {valid_section}"),
+            ("trailing_lf", f"{valid_runbook}\n", f"{valid_section}\n"),
+            ("trailing_cr", f"{valid_runbook}\r", f"{valid_section}\r"),
+        ):
+            with self.subTest(gpai_runbook=label):
+                mut_rb = copy.deepcopy(base_gpai)
+                mut_rb["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                    "runbook_path"
+                ] = bad_runbook
+                v_rb = ceag.validate_package_structure(mut_rb, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith("runbook_path") for v in v_rb),
+                    msg=f"Deveria rejeitar runbook_path={bad_runbook!r}: {v_rb}",
+                )
+
+                mut_sec = copy.deepcopy(base_gpai)
+                mut_sec["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                    "runbook_section"
+                ] = bad_section
+                v_sec = ceag.validate_package_structure(mut_sec, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith("runbook_section") for v in v_sec),
+                    msg=f"Deveria rejeitar runbook_section={bad_section!r}: {v_sec}",
+                )
+
+        # 4. Consumidor check_nist_ai_rmf_matrix.py: rejeita espaços iniciais e \n/\r
+        base_nist = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        valid_nist_art = base_nist["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"][0]
+        valid_nist_test = base_nist["nist_ai_rmf_1_0"]["Govern"][0]["verification_tests"][0]
+        for label, bad_art, bad_test in (
+            ("leading_space", f" {valid_nist_art}", f" {valid_nist_test}"),
+            ("trailing_lf", f"{valid_nist_art}\n", f"{valid_nist_test}\n"),
+            ("trailing_cr", f"{valid_nist_art}\r", f"{valid_nist_test}\r"),
+        ):
+            with self.subTest(nist_path=label):
+                mut_nist_art = copy.deepcopy(base_nist)
+                mut_nist_art["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"][0] = bad_art
+                v_nist_art = nist_rmf.validate_matrix_payload(mut_nist_art, ROOT)
+                self.assertTrue(
+                    any("local_artifacts[0]" in v.path for v in v_nist_art),
+                    msg=f"Deveria rejeitar local_artifacts[0]={bad_art!r}: {v_nist_art}",
+                )
+
+                mut_nist_test = copy.deepcopy(base_nist)
+                mut_nist_test["nist_ai_rmf_1_0"]["Govern"][0]["verification_tests"][0] = bad_test
+                v_nist_test = nist_rmf.validate_matrix_payload(mut_nist_test, ROOT)
+                self.assertTrue(
+                    any("verification_tests[0]" in v.path for v in v_nist_test),
+                    msg=f"Deveria rejeitar verification_tests[0]={bad_test!r}: {v_nist_test}",
+                )
 
 
 if __name__ == "__main__":

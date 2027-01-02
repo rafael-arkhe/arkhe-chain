@@ -445,6 +445,88 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await expect(inspectorDialog).toHaveCount(0);
   });
 
+  test('Composer Cognitivo (/assistente): agi-evidence-inspector restaura foco exatamente ao botão de citação clicado com múltiplas citações JCS', async ({ page }) => {
+    const firstDigest = `sha256:${'1'.repeat(64)}`;
+    const secondDigest = `sha256:${'2'.repeat(64)}`;
+
+    await page.context().route(/\/api\/assistant(?:\?.*)?$/, async route => {
+      const request = route.request();
+      if (request.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            runtime: 'bitllm-local-7778',
+            healthy: true,
+            endpointUrl: 'http://127.0.0.1:7778/health',
+            checkedAtUtc: '2027-01-01T12:00:00Z',
+            detailPtBr: 'Runtime local saudável em http://127.0.0.1:7778/health.',
+          }),
+        });
+        return;
+      }
+      if (request.method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      const sseBody = [
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Resposta com duas citações JCS auditáveis.' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: firstDigest, source_uri: 'arkhe://receipts/e2e-multi-01', signature_status: 'VERIFIED', label: 'Recibo Multi-01' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: secondDigest, source_uri: 'arkhe://receipts/e2e-multi-02', signature_status: 'VERIFIED', label: 'Recibo Multi-02' })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+      await route.fulfill({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        body: sseBody,
+      });
+    });
+
+    await loginAs(page, 'owner', '/assistente');
+
+    await page.getByTestId('runtime-option-bitllm-local-7778').click();
+    await expect(page.getByTestId('runtime-health-bitllm-local-7778')).toContainText('Saudável');
+
+    await page.locator('#prompt').fill('Comparar duas citações JCS.');
+    await page.getByTestId('composer-submit-btn').click();
+
+    const citationBadges = page.getByTestId('composer-citation-badge');
+    await expect(citationBadges).toHaveCount(2);
+
+    const firstCitationButton = citationBadges.nth(0);
+    const secondCitationButton = citationBadges.nth(1);
+    const inspectorDialog = page.locator('#agi-evidence-inspector');
+
+    // 1. Clica na primeira citação (índice 0) e fecha via Escape: foco deve retornar ao índice 0
+    await firstCitationButton.click();
+    await expect(inspectorDialog).toBeVisible();
+    await expect(inspectorDialog).toContainText(firstDigest);
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/assistente-evidence-inspector-open.png', fullPage: false });
+    }
+    await page.keyboard.press('Escape');
+    await expect(inspectorDialog).toHaveCount(0);
+    await expect(firstCitationButton).toBeFocused();
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/assistente-evidence-inspector-focus-restored.png', fullPage: false });
+    }
+
+    // 2. Clica novamente na primeira citação e fecha via botão Fechar painel: foco deve retornar ao índice 0
+    await firstCitationButton.click();
+    await expect(inspectorDialog).toBeVisible();
+    await inspectorDialog.getByRole('button', { name: 'Fechar painel' }).click();
+    await expect(inspectorDialog).toHaveCount(0);
+    await expect(firstCitationButton).toBeFocused();
+
+    // 3. Clica na segunda citação (índice 1) e fecha via Escape: foco deve retornar ao índice 1
+    await secondCitationButton.click();
+    await expect(inspectorDialog).toBeVisible();
+    await expect(inspectorDialog).toContainText(secondDigest);
+    await page.keyboard.press('Escape');
+    await expect(inspectorDialog).toHaveCount(0);
+    await expect(secondCitationButton).toBeFocused();
+  });
+
   test('Standalone App AGI Web: Top Bar Epistêmica, Cmd/Ctrl+K, Composer DPG S1, ActionGate G0..G5, O-06 48/48 e mobile 360px cumprem WCAG 2.2 AA', async ({ page }) => {
     await loginAs(page, 'owner', '/usf');
 
@@ -510,14 +592,16 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     }
   });
 
-  test('EpistemicTopBar fail-closed (BitLLM: UNPROBED_OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
+  test('EpistemicTopBar fail-closed (BitLLM: OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
     await loginAs(page, 'owner', '/usf');
 
     const topBar = page.getByTestId('epistemic-topbar');
     await expect(topBar).toBeVisible();
-    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'OFFLINE');
     await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
-    await expect(topBar).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-operational-profile', 'DEGRADED');
+    await expect(topBar).toContainText('BitLLM: OFFLINE');
+    await expect(topBar).toContainText('Perfil: DEGRADED');
     await expect(topBar).toContainText('Freeze Gate: NOT_AUTHORIZED');
     await expect(topBar).toContainText('Sem autoridade de segurança');
 
@@ -536,7 +620,7 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Enter');
     const blockedAlert = page.getByTestId('command-palette-blocked-alert');
     await expect(blockedAlert).toBeVisible();
-    await expect(blockedAlert).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(blockedAlert).toContainText('BitLLM: OFFLINE');
 
     await assertNoWcag22AaViolations(page, '/usf EpistemicTopBar + CommandPalette aberta');
 
@@ -565,7 +649,8 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     const topBar = page.getByTestId('epistemic-topbar');
     await expect(topBar).toBeVisible();
     await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
-    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'OFFLINE');
+    await expect(topBar).toHaveAttribute('data-operational-profile', 'DEGRADED');
     await expect(page.getByTestId('epistemic-workspace-id')).toHaveAttribute(
       'data-workspace-id',
       'ws-local-default',

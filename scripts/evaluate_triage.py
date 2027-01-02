@@ -9,6 +9,11 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+try:
+    from prepare_triage_review import parse_strict_json
+except ImportError:
+    from scripts.prepare_triage_review import parse_strict_json
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -53,7 +58,7 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "config/ollama.json")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
+    dataset = parse_strict_json(args.dataset.read_text(encoding="utf-8"))
     cases = dataset["cases"]
     _require(
         len({c["id"] for c in cases}) == len(cases), "Duplicate case IDs in evaluation dataset"
@@ -65,7 +70,7 @@ def main():
     binary = ROOT / (
         "target/debug/ollama_triage.exe" if os.name == "nt" else "target/debug/ollama_triage"
     )
-    config = json.loads(args.config.read_text(encoding="utf-8"))
+    config = parse_strict_json(args.config.read_text(encoding="utf-8"))
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     # Preserve exact evaluation inputs; labels/rationales never enter the model prompt.
@@ -84,7 +89,9 @@ def main():
         "repetitions": 1,
         "retries": 0,
     }
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (output / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8"
+    )
     rows = []
     env = {**os.environ, "ARKHE_OLLAMA_CONFIG": str(args.config.resolve())}
     for case in cases:
@@ -100,7 +107,7 @@ def main():
             "affected_assets": [],
         }
         source = folder / "report.json"
-        source.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        source.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
         command = [str(binary), str(source), case["severity"], "Triaged"]
         start = time.monotonic()
         row = {
@@ -126,7 +133,7 @@ def main():
             if result.returncode:
                 row["error"] = result.stderr.strip()
             else:
-                value = json.loads(result.stdout)
+                value = parse_strict_json(result.stdout)
                 _require(
                     value["status"] == "UNTRUSTED_PROPOSAL",
                     f"Unexpected triage status: {value['status']!r}",
@@ -152,7 +159,8 @@ def main():
         row["elapsed_seconds"] = round(time.monotonic() - start, 3)
         rows.append(row)
         (output / "results.json").write_text(
-            json.dumps({"metrics": metrics(rows), "cases": rows}, indent=2), encoding="utf-8"
+            json.dumps({"metrics": metrics(rows), "cases": rows}, indent=2, allow_nan=False),
+            encoding="utf-8",
         )
         print(f"{case['id']}: {row['outcome']} ({row['elapsed_seconds']}s)", flush=True)
     summary = metrics(rows)
@@ -164,7 +172,7 @@ def main():
         "Rótulos foram fixados antes da inferência e não enviados ao modelo. Uma execução por caso, sem retries.",
         "",
         "```json",
-        json.dumps(summary, indent=2),
+        json.dumps(summary, indent=2, allow_nan=False),
         "```",
         "",
         "TP/TN: suporte/rejeição corretos; FP: suporte indevido; FN: rejeição de proposta sustentada.",
@@ -187,7 +195,7 @@ def main():
         "Nenhuma mudança de prompt ou de modelo foi feita em resposta a este conjunto.",
     ]
     (output / "RESULTS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(json.dumps(summary), flush=True)
+    print(json.dumps(summary, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":

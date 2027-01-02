@@ -22,7 +22,7 @@ js-bindings = [
 ]
 
 [dependencies]
-arkhe-auth-md = { path = "../../../integration/auth-md", default-features = false, optional = true }
+arkhe-auth-md = { path = "../../../integrations/auth-md", default-features = false, optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 arkhe-pqc-core = { workspace = true, default-features = false, features = ["verify-only", "ml-dsa-65"], optional = true }
 ed25519-dalek = { version = "2.2.0", optional = true }

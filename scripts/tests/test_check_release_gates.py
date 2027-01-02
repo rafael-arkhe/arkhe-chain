@@ -51,9 +51,9 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rgc.AACA_EVIDENCE_SCHEMA_REL,
         *rgc.AACA_REQUIRED_RUNTIME_MODULES,
         rg.EVIDENCE_VERIFIER_REL,
-        "integration/arkhe-crm-bridge/salesforce/package.json",
-        "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
-        "integration/arkhe-crm-bridge/Cargo.toml",
+        "integrations/arkhe-crm-bridge/salesforce/package.json",
+        "integrations/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
+        "integrations/arkhe-crm-bridge/Cargo.toml",
         rg.ONPREM_REHEARSAL_SCRIPT_REL,
         rg.ONPREM_ALERTS_REL,
         rg.STATUS_MD_REL,
@@ -617,6 +617,42 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
             self.assertIn("Failed to parse", nan_errors[0])
             self.assertIn("FAIL_CLOSED", nan_errors[0])
 
+    def test_pinned_sha_and_barrier_digest_reject_trailing_newline(self) -> None:
+        """PINNED_SHA_RE (\\Z) e HEX64_RE compartilhado devem rejeitar '\\n' final."""
+        valid_action_ref = f"actions/checkout@{COMMIT_SHA}"
+        self.assertIsNotNone(rg.PINNED_SHA_RE.search(valid_action_ref))
+        self.assertIsNone(
+            rg.PINNED_SHA_RE.search(f"{valid_action_ref}\n"),
+            msg="PINNED_SHA_RE deve usar \\Z e rejeitar quebra de linha final",
+        )
+
+        self.assertIs(rg.HEX64_RE, ev.HEX64_RE)
+        self.assertIsNotNone(rg.HEX64_RE.fullmatch(VALID_SHA256))
+        self.assertIsNone(
+            rg.HEX64_RE.fullmatch(f"{VALID_SHA256}\n"),
+            msg="HEX64_RE deve rejeitar quebra de linha final",
+        )
+
+        res = rg.validate_target_sandbox_qualification(
+            {
+                rg.SANDBOX_QUALIFICATION_ENVELOPE_KEY: {
+                    "schema": rg.SANDBOX_QUALIFICATION_SCHEMA,
+                    "backend": "landlock-lsm",
+                    "target_environment": "production",
+                    "landlock_active": True,
+                    "landlock_abi_version": rg.MIN_LANDLOCK_ABI_VERSION,
+                    "firecracker_active": False,
+                    "permissive_fallback_allowed": False,
+                    "fallback_mode": "none",
+                    "enforce_fail_closed": True,
+                    "barrier_qualification_sha256": f"{VALID_SHA256}\n",
+                    "synthetic": False,
+                }
+            }
+        )
+        self.assertFalse(res.ok)
+        self.assertIn(rg.ERR_SANDBOX_BARRIER_DIGEST_INVALID, res.error_codes)
+
 
 def _parse_workflow_trigger_paths(workflow_text: str, trigger_name: str) -> list[str]:
     """Extrai a lista `on.<trigger_name>.paths` de um workflow GitHub Actions usando apenas stdlib."""
@@ -736,6 +772,13 @@ class ReleaseGateWorkflowTriggerTests(unittest.TestCase):
             workflow_text,
             msg=f"{rg.GATE0_WORKFLOW_REL} deve permanecer fail-closed (sem continue-on-error: true).",
         )
+
+    def test_pinned_sha_re_rejects_trailing_newline(self) -> None:
+        """PINNED_SHA_RE deve rejeitar referências `uses:` com quebra de linha final."""
+        pinned = "actions/checkout@" + "a" * 40
+        self.assertIsNotNone(rg.PINNED_SHA_RE.search(pinned))
+        self.assertIsNone(rg.PINNED_SHA_RE.search(pinned + "\n"))
+        self.assertIsNone(rg.PINNED_SHA_RE.search(pinned + "\r\n"))
 
 
 if __name__ == "__main__":

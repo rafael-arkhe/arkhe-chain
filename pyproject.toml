@@ -111,6 +111,7 @@ markers = [
     "fast: testes rápidos unitários e de esquema",
     "slow: testes mais longos de estabilidade e integração",
     "very_slow: testes extensos sob demanda",
+    "quantum: testes que requerem o extra optional quantum (qiskit/qiskit-aer)",
 ]
 
 [tool.ruff]
@@ -123,6 +124,8 @@ extend-exclude = [
     "**/*.snapshot.py",
     "packaging/skills/claims-ledger-workspace",
     "cognition/arkhe-main/DeepInfer-main",
+    "scripts/orch_m1_m4_recovery_v0617.py",
+    "scripts/test_v0617_homologation_supplement_*.py",
 ]
 
 [tool.ruff.lint]

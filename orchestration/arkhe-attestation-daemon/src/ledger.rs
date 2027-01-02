@@ -4,6 +4,7 @@
 //! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
 //! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -161,6 +162,84 @@ pub enum LedgerError {
         "FAIL_CLOSED: violação de contrato de schema (schema drift / DB-T10) na tabela '{table}': {detail}"
     )]
     SchemaDriftViolation { table: &'static str, detail: String },
+    #[error(
+        "FAIL_CLOSED: conflito de serialização SSI / write skew (DB-T06) entre '{tx1_id}' e '{tx2_id}': {detail}"
+    )]
+    SerializationConflict {
+        tx1_id: String,
+        tx2_id: String,
+        detail: String,
+    },
+    #[error(
+        "FAIL_CLOSED: ciclo de deadlock detectado no grafo wait-for (DB-T08): victim_tx='{victim_tx}', cycle_len={cycle_len}"
+    )]
+    DeadlockDetected { victim_tx: String, cycle_len: usize },
+}
+
+/// Valida de forma fail-closed (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`) se duas
+/// transações concorrentes sob isolamento `SERIALIZABLE` (SSI) formam um ciclo de
+/// rw-antidependência (*write skew*): `R(tx1) ∩ W(tx2) ≠ ∅` e `R(tx2) ∩ W(tx1) ≠ ∅`.
+///
+/// Retorna `Err(LedgerError::SerializationConflict { .. })` determinístico quando um ciclo
+/// de *write skew* é detectado ou quando identificadores/chaves inválidos impedem a prova de
+/// serializabilidade, abortando `tx2` de forma fail-closed.
+pub fn verify_serializable_write_skew(
+    tx1_id: &str,
+    tx1_read_set: &[&str],
+    tx1_write_set: &[&str],
+    tx2_id: &str,
+    tx2_read_set: &[&str],
+    tx2_write_set: &[&str],
+) -> Result<(), LedgerError> {
+    if tx1_id.trim().is_empty() || tx2_id.trim().is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1_id: tx1_id.to_string(),
+            tx2_id: tx2_id.to_string(),
+            detail: "identificador de transação vazio ou em branco impede prova SSI".to_string(),
+        });
+    }
+
+    fn validate_set<'a>(
+        tx1_id: &str,
+        tx2_id: &str,
+        label: &'static str,
+        keys: &[&'a str],
+    ) -> Result<BTreeSet<&'a str>, LedgerError> {
+        let mut set = BTreeSet::new();
+        for key in keys {
+            if key.trim().is_empty() {
+                return Err(LedgerError::SerializationConflict {
+                    tx1_id: tx1_id.to_string(),
+                    tx2_id: tx2_id.to_string(),
+                    detail: format!("chave vazia ou em branco em {label} impede prova SSI"),
+                });
+            }
+            set.insert(*key);
+        }
+        Ok(set)
+    }
+
+    let r1 = validate_set(tx1_id, tx2_id, "tx1_read_set", tx1_read_set)?;
+    let w1 = validate_set(tx1_id, tx2_id, "tx1_write_set", tx1_write_set)?;
+    let r2 = validate_set(tx1_id, tx2_id, "tx2_read_set", tx2_read_set)?;
+    let w2 = validate_set(tx1_id, tx2_id, "tx2_write_set", tx2_write_set)?;
+
+    let r1_w2: Vec<&str> = r1.intersection(&w2).copied().collect();
+    let r2_w1: Vec<&str> = r2.intersection(&w1).copied().collect();
+
+    if !r1_w2.is_empty() && !r2_w1.is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1_id: tx1_id.to_string(),
+            tx2_id: tx2_id.to_string(),
+            detail: format!(
+                "ciclo rw-antidependência detectado (R({tx1_id})∩W({tx2_id})=[{}], R({tx2_id})∩W({tx1_id})=[{}]); {tx2_id} abortada",
+                r1_w2.join(", "),
+                r2_w1.join(", "),
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -807,4 +886,46 @@ impl AttestationLedger {
         );
         Digest32::blake3(b"AKG:ATTESTATION:FORMAL-STATE:v1\0", payload.as_bytes())
     }
+}
+
+/// Detecta deterministicamente ciclos de *deadlock* no grafo *wait-for* (`DB-T08` / `DB-ASI-I08` /
+/// `DB-ASI-I09` / `TM-DB-19`) sem depender de *wall-clock*, abortando de forma fail-closed com
+/// seleção determinística de vítima quando houver ciclo, auto-ciclo ou entrada inválida.
+pub fn detect_wait_for_deadlock_cycle(
+    wait_for_graph: &BTreeMap<&str, &str>,
+    start_tx: &str,
+) -> Result<(), LedgerError> {
+    if start_tx.trim().is_empty() {
+        return Err(LedgerError::DeadlockDetected {
+            victim_tx: "<invalid_start_tx>".to_string(),
+            cycle_len: 0,
+        });
+    }
+
+    for (&waiter, &holder) in wait_for_graph {
+        if waiter.trim().is_empty() || holder.trim().is_empty() {
+            return Err(LedgerError::DeadlockDetected {
+                victim_tx: "<invalid_wait_for_edge>".to_string(),
+                cycle_len: 0,
+            });
+        }
+    }
+
+    let mut path: Vec<&str> = Vec::new();
+    let mut current = start_tx;
+
+    while let Some(&next) = wait_for_graph.get(current) {
+        path.push(current);
+        if let Some(cycle_start) = path.iter().position(|&node| node == next) {
+            let cycle = &path[cycle_start..];
+            let victim_tx = cycle.iter().copied().max().unwrap_or(next).to_string();
+            return Err(LedgerError::DeadlockDetected {
+                victim_tx,
+                cycle_len: cycle.len(),
+            });
+        }
+        current = next;
+    }
+
+    Ok(())
 }

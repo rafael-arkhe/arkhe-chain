@@ -228,40 +228,6 @@ class _EpistemicLockMeta(type):
         super().__delattr__(name)
 
 
-class SyntheticMicrotubuleToyModel(metaclass=_EpistemicLockMeta):
-    """Modelo sintético simplificado (toy model) de decaimento exponencial.
-
-    NOTA EPISTÊMICA: Não constitui validação experimental de código de superfície
-    em microtúbulos, não possui comparação contra modelo nulo clássico e não
-    demonstra função cognitiva.
-    """
-
-    QNB_EPISTEMIC_STATUS: Final[str] = "SYNTHETIC_TOY_MODEL"
-    QNB_CLASSICAL_NULL_COMPARED: Final[bool] = False
-    QNB_COGNITIVE_FUNCTION: Final[str] = "NOT_DEMONSTRATED"
-
-    def __init__(self, L: int = 13, p_error: float = 0.008, gamma_corr: float = 8.0):
-        self.L = L
-        self.p_error = p_error
-        self.gamma_corr = gamma_corr
-        self.C_eq = gamma_corr / (p_error + gamma_corr)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
-            raise AttributeError(f"Atributo de trava epistêmica '{name}' é imutável em runtime.")
-        super().__setattr__(name, value)
-
-    def __delattr__(self, name: str) -> None:
-        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
-            raise AttributeError(f"Atributo de trava epistêmica '{name}' não pode ser removido.")
-        super().__delattr__(name)
-
-    def evolve(self, rho: float, t: float) -> float:
-        rate = self.p_error + self.gamma_corr
-        rho_new = self.C_eq + (rho - self.C_eq) * np.exp(np.clip(-rate * t, -50.0, 0.0))
-        return np.clip(rho_new, 0.0, 1.0)
-
-
 class SyntheticExosomeToyBridge(metaclass=_EpistemicLockMeta):
     """Ponte sintética heurística (toy model) de atenuação por campo elétrico.
 
@@ -297,19 +263,6 @@ class SyntheticExosomeToyBridge(metaclass=_EpistemicLockMeta):
         return C_surface * (exo_rate / exo_rate_max)
 
 
-class ValidatedMicrotubuleSurfaceCode(SyntheticMicrotubuleToyModel):
-    """Alias depreciado para ``SyntheticMicrotubuleToyModel``."""
-
-    def __init__(self, L: int = 13, p_error: float = 0.008, gamma_corr: float = 8.0):
-        warnings.warn(
-            "ValidatedMicrotubuleSurfaceCode está depreciada; use SyntheticMicrotubuleToyModel "
-            "(modelo sintético sem validação experimental).",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        super().__init__(L=L, p_error=p_error, gamma_corr=gamma_corr)
-
-
 class ValidatedExosomeBridge(SyntheticExosomeToyBridge):
     """Alias depreciado para ``SyntheticExosomeToyBridge``."""
 
@@ -332,16 +285,13 @@ class ArkheJAXv6:
     def __init__(self, protocol: ProtocolV3 = None, state_file: str = "arkhe_state.json"):
         self.protocol = protocol or ProtocolV3()
         self.controller = LinguisticController(self.protocol)
-        self.surface = SyntheticMicrotubuleToyModel(L=13, p_error=0.008, gamma_corr=8.0)
         self.exosome = SyntheticExosomeToyBridge()
         self.history = []
         self.state_file = state_file
         self.load_state()  # A4: carrega estado persistido
 
     def run_iteration(self, llm_response: str, t: float) -> dict[str, Any]:
-        rho_initial = 1.0
-        rho_evolved = self.surface.evolve(rho_initial, t)
-        C_surface = float(rho_evolved)
+        C_surface = 1.0
         E_field = self.protocol.E0
         fidelity = self.exosome.coherence_fidelity(C_surface, E_field)
         entropy = 1.0 - C_surface

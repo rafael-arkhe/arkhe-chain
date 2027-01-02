@@ -80,17 +80,17 @@ _INVARIANT_ID_RE = re.compile(r"\bDB-ASI-I\d{2}\b")
 _THREAT_ID_RE = re.compile(r"\bTM-DB-\d{2}\b")
 
 _TEST_ATTR_RE = re.compile(
-    r"^#\[\s*(?:(?:tokio|async_std|core::prelude::v1)::)?test(?:\s*\([^]]*\))?\s*\]$",
+    r"\A#\[\s*(?:(?:tokio|async_std|core::prelude::v1)::)?test(?:\s*\([^]]*\))?\s*\]\Z",
     re.DOTALL,
 )
 _IGNORE_ATTR_RE = re.compile(
-    r"^#\[\s*ignore(?:\s*=\s*.*)?\s*\]$",
+    r"\A#\[\s*ignore(?:\s*=\s*.*)?\s*\]\Z",
     re.DOTALL,
 )
 _FN_DECL_RE = re.compile(
     r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
-_RUST_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RUST_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 @dataclass(frozen=True)
@@ -144,7 +144,7 @@ def _is_valid_rust_test_path(value: Any) -> bool:
     if not isinstance(value, str) or not value or value != value.strip():
         return False
     segments = value.split("::")
-    return bool(segments) and all(_RUST_IDENT_RE.match(seg) is not None for seg in segments)
+    return bool(segments) and all(_RUST_IDENT_RE.fullmatch(seg) is not None for seg in segments)
 
 
 def _normalize_rel_path(rel_path: str) -> str | None:
@@ -248,9 +248,9 @@ def extract_rust_tests(source_text: str) -> dict[str, bool]:
                 bracket_depth = 0
                 full_attr = " ".join(attr_buf)
                 attr_buf.clear()
-                if _TEST_ATTR_RE.match(full_attr):
+                if _TEST_ATTR_RE.fullmatch(full_attr):
                     in_test_attr = True
-                elif _IGNORE_ATTR_RE.match(full_attr):
+                elif _IGNORE_ATTR_RE.fullmatch(full_attr):
                     has_ignore_attr = True
             continue
 
@@ -258,9 +258,9 @@ def extract_rust_tests(source_text: str) -> dict[str, bool]:
             bracket_depth = line.count("[") - line.count("]")
             if bracket_depth <= 0:
                 bracket_depth = 0
-                if _TEST_ATTR_RE.match(line):
+                if _TEST_ATTR_RE.fullmatch(line):
                     in_test_attr = True
-                elif _IGNORE_ATTR_RE.match(line):
+                elif _IGNORE_ATTR_RE.fullmatch(line):
                     has_ignore_attr = True
             else:
                 attr_buf = [line]
@@ -882,11 +882,10 @@ def build_cargo_test_command(
             "--exact",
         ]
     else:
-        if not _is_non_empty_str(test_target):
+        if not isinstance(test_target, str) or not test_target.strip():
             raise ValueError(
                 "FAIL_CLOSED: test_target deve ser string não vazia para test_kind == 'integration'."
             )
-        assert test_target is not None
         cmd = [
             "cargo",
             "test",

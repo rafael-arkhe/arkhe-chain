@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import os
 import socket
 import subprocess
@@ -42,6 +43,7 @@ from reality_compiler.service_cli import (  # noqa: E402
     GATE_EVIDENCE_SCHEMA_VERSION,
     WAVE1_SUBSYSTEM_SPECS,
     ComplianceStatus,
+    EpistemicRejectionError,
     EvidenceBundleInput,
     ExternalReviewEvidence,
     InvalidPayloadError,
@@ -2817,3 +2819,266 @@ def test_reality_compiler_ast_forbids_dollar_anchor_regexes() -> None:
         "Violações de âncora '$' ou '.match()' detectadas em python/reality_compiler/:\n"
         + "\n".join(violations)
     )
+
+
+def test_reality_compiler_ast_requires_allow_nan_false_on_json_dumps() -> None:
+    """Invariante AST: todo módulo de produção em `python/reality_compiler/` exige `allow_nan=False` em `json.dumps`."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    prod_modules = sorted(pkg_root.glob("*.py"))
+    expected_modules = {
+        "compiler_engine.py",
+        "diff_physics_backend.py",
+        "ir_contracts.py",
+        "service_cli.py",
+    }
+    found_names = {p.name for p in prod_modules}
+    assert expected_modules.issubset(found_names), (
+        f"Módulos esperados ausentes em {pkg_root}: {expected_modules - found_names}"
+    )
+
+    violations: list[str] = []
+    for module_path in prod_modules:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        json_module_aliases: set[str] = {"json"}
+        json_dumps_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "dumps":
+                        json_dumps_aliases.add(alias.asname or alias.name)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            is_json_dumps = (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dumps"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in json_module_aliases
+            ) or (isinstance(node.func, ast.Name) and node.func.id in json_dumps_aliases)
+            if not is_json_dumps:
+                continue
+
+            has_allow_nan_false = any(
+                kw.arg == "allow_nan"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_allow_nan_false:
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada json.dumps(...) sem allow_nan=False explícito."
+                )
+
+    assert violations == [], (
+        "Chamadas json.dumps sem allow_nan=False detectadas em python/reality_compiler/:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_wave1_backend_evaluate_theory_blocks_empirical_promotion_bypass_vectors() -> None:
+    """Rejeita fail-closed vetores de bypass em Wave1DynamicBackend.evaluate_theory (modo Wave 1 e fallback)."""
+    valid_commitment = "a" * 64
+    valid_token = "b" * 64
+
+    def _base_payload() -> dict[str, Any]:
+        return {
+            "hypothesis_id": "hyp-eval-bypass-guard",
+            "software_formal_proof": "LEAN_OR_WASM_PROVED",
+            "requested_status": "VERIFIED_IN_SCOPE",
+            "verification_rmse_threshold": 0.5,
+            "falsification_rmse_threshold": 1.0,
+            "holdout_evidence": {
+                "sample_count": 12,
+                "rmse": 0.1,
+                "max_abs_error": 0.2,
+                "holdout_commitment_sha256": valid_commitment,
+                "audit_token_hash": valid_token,
+            },
+        }
+
+    wave1_backend = Wave1DynamicBackend()
+    fallback_backend = Wave1DynamicBackend()
+    fallback_backend._eval_mod = None
+    fallback_backend._revision_engine = None
+
+    for backend in (wave1_backend, fallback_backend):
+        # 1. rmse negativo, booleano ou não finito deve ser bloqueado
+        for bad_rmse in (-0.01, -1.0, False, True, math.nan, math.inf, -math.inf):
+            payload = _base_payload()
+            payload["holdout_evidence"]["rmse"] = bad_rmse
+            with pytest.raises(EpistemicRejectionError) as exc_info:
+                backend.evaluate_theory(payload)
+            assert exc_info.value.error_code == "EMPIRICAL_CONFLATION_BLOCKED"
+
+        # 2. max_abs_error como NaN, Inf, negativo, booleano ou não numérico deve ser bloqueado
+        for bad_max_err in (math.nan, math.inf, -math.inf, -0.5, True, False, "invalid", None):
+            payload = _base_payload()
+            payload["holdout_evidence"]["max_abs_error"] = bad_max_err
+            with pytest.raises(EpistemicRejectionError) as exc_info:
+                backend.evaluate_theory(payload)
+            assert exc_info.value.error_code == "EMPIRICAL_CONFLATION_BLOCKED"
+
+        # 3. Limiares Inf, NaN, bool ou string devem ser rejeitados com InvalidPayloadError
+        for ver_thr, fals_thr in (
+            (math.inf, math.inf),
+            (0.5, math.inf),
+            (math.nan, 1.0),
+            (0.5, math.nan),
+            (True, 1.0),
+            (0.5, True),
+            (False, 1.0),
+            ("inf", "inf"),
+        ):
+            payload = _base_payload()
+            payload["verification_rmse_threshold"] = ver_thr
+            payload["falsification_rmse_threshold"] = fals_thr
+            with pytest.raises(InvalidPayloadError):
+                backend.evaluate_theory(payload)
+
+        # 4. Hashes não-hex, nulos, maiúsculos, prefixados ou com whitespace devem ser bloqueados
+        for bad_hash in (
+            "not-a-hex-hash",
+            "z" * 64,
+            "0" * 64,
+            "A" * 64,
+            "0x" + "a" * 64,
+            " " + "a" * 64,
+            "a" * 64 + "\n",
+        ):
+            for hash_field in ("holdout_commitment_sha256", "audit_token_hash"):
+                payload = _base_payload()
+                payload["holdout_evidence"][hash_field] = bad_hash
+                with pytest.raises(EpistemicRejectionError) as exc_info:
+                    backend.evaluate_theory(payload)
+                assert exc_info.value.error_code == "EMPIRICAL_CONFLATION_BLOCKED"
+
+
+def test_wave1_evaluate_theory_and_evidence_bundle_reject_invalid_metrics_and_whitespace_digests() -> (
+    None
+):
+    """Consumidor (RC-M11/RC-M12/F0.1): evaluate_theory e EvidenceBundleInput rejeitam métricas/limiares/digests inválidos."""
+    from reality_compiler.service_cli import EpistemicRejectionError
+
+    backend = Wave1DynamicBackend()
+    valid_holdout = hashlib.sha256(b"wave1-holdout-valid").hexdigest()
+    valid_token = hashlib.sha256(b"wave1-token-valid").hexdigest()
+
+    def _base_payload() -> dict[str, Any]:
+        return {
+            "hypothesis_id": "hyp-wave1-strict-v1",
+            "verification_rmse_threshold": 0.5,
+            "falsification_rmse_threshold": 1.0,
+            "holdout_evidence": {
+                "sample_count": 12,
+                "rmse": 0.12,
+                "max_abs_error": 0.25,
+                "holdout_commitment_sha256": valid_holdout,
+                "audit_token_hash": valid_token,
+            },
+        }
+
+    # 1. Limiares inválidos (bool, NaN, Inf, negativo) -> InvalidPayloadError
+    for bad_verif, bad_falsif in (
+        (True, 1.0),
+        (0.5, True),
+        (float("nan"), 1.0),
+        (0.5, float("nan")),
+        (0.5, float("inf")),
+        (float("inf"), float("inf")),
+        (-0.1, 1.0),
+    ):
+        payload = _base_payload()
+        payload["verification_rmse_threshold"] = bad_verif
+        payload["falsification_rmse_threshold"] = bad_falsif
+        with pytest.raises(InvalidPayloadError):
+            backend.evaluate_theory(payload)
+
+    # 2. Métricas inválidas (rmse < 0, max_abs_error bool/NaN/Inf/<0) -> EpistemicRejectionError
+    for bad_key, bad_val in (
+        ("rmse", -0.05),
+        ("max_abs_error", True),
+        ("max_abs_error", False),
+        ("max_abs_error", float("nan")),
+        ("max_abs_error", float("inf")),
+        ("max_abs_error", -1.0),
+        ("max_abs_error", "0.25"),
+    ):
+        payload = _base_payload()
+        payload["holdout_evidence"][bad_key] = bad_val
+        with pytest.raises(EpistemicRejectionError):
+            backend.evaluate_theory(payload)
+
+    # 3. Hashes inválidos (não-hex, zeroed, com espaços/\n nas bordas) -> EpistemicRejectionError
+    for bad_hash in (
+        "non-hex-digest",
+        "0" * 64,
+        f" {valid_holdout}",
+        f"{valid_holdout}\n",
+        f"  {valid_holdout}  ",
+    ):
+        for hash_field in ("holdout_commitment_sha256", "audit_token_hash"):
+            payload = _base_payload()
+            payload["holdout_evidence"][hash_field] = bad_hash
+            with pytest.raises(EpistemicRejectionError):
+                backend.evaluate_theory(payload)
+
+    # 4. EvidenceBundleInput.from_mapping preserva valor bruto (sem .strip() silencioso)
+    #    para que o verificador F0.1 rejeite digests SHA-256 com espaços/\n nas bordas.
+    valid_digest = hashlib.sha256(b"bundle-strict-digest").hexdigest()
+    padded_digest = f" {valid_digest}\n"
+
+    bundle_padded = EvidenceBundleInput.from_mapping(
+        {
+            "test_executions": [
+                {
+                    "test_id": "RC-T001",
+                    "invariant_id": "RC-I01",
+                    "positive_evidence": ["ok"],
+                    "negative_evidence": ["blocked"],
+                    "evidence_digest_sha256": padded_digest,
+                    "passed": True,
+                }
+            ],
+            "rc_lab_001": {
+                "lab_id": "RC-LAB-001",
+                "seed": 42,
+                "linear_status": "FALSIFIED",
+                "quadratic_status": "VERIFIED_IN_SCOPE",
+                "report_sha256": padded_digest,
+                "holdout_commitment_sha256": padded_digest,
+            },
+            "external_independent_review": {
+                "status": "VERIFIED_IN_SCOPE",
+                "reviewer_id": "external-auditor-1",
+                "generator_id": "arkhe-generator-1",
+                "artifact_digest": padded_digest,
+                "signature": "sig-valid-1",
+                "summary": "ok",
+            },
+            "bundle_digest_sha256": padded_digest,
+        }
+    )
+    assert bundle_padded.test_executions[0].evidence_digest_sha256 == padded_digest
+    assert bundle_padded.rc_lab_001 is not None
+    assert bundle_padded.rc_lab_001.report_sha256 == padded_digest
+    assert bundle_padded.rc_lab_001.holdout_commitment_sha256 == padded_digest
+    assert bundle_padded.external_independent_review is not None
+    assert bundle_padded.external_independent_review.artifact_digest == padded_digest
+    assert bundle_padded.bundle_digest_sha256 == padded_digest
+
+    # Verificador F0.1 rejeita todos os digests com whitespace nas bordas
+    assert _is_valid_sha256_digest(bundle_padded.test_executions[0].evidence_digest_sha256) is False
+    assert _is_valid_sha256_digest(bundle_padded.rc_lab_001.report_sha256) is False
+    assert _is_valid_sha256_digest(bundle_padded.rc_lab_001.holdout_commitment_sha256) is False
+    assert (
+        _is_valid_sha256_digest(bundle_padded.external_independent_review.artifact_digest) is False
+    )
+    assert _is_valid_sha256_digest(bundle_padded.bundle_digest_sha256) is False
+
+    readiness = evaluate_readiness(evidence=bundle_padded)
+    assert readiness.verdict == ReadinessVerdict.FREEZE_NOT_AUTHORIZED

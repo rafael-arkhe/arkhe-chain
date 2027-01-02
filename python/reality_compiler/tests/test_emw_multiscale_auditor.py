@@ -23,18 +23,23 @@ _PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
 if _PYTHON_ROOT not in sys.path:
     sys.path.insert(0, _PYTHON_ROOT)
 
+from reality_compiler import emw_multiscale_auditor as emw_auditor_module  # noqa: E402
 from reality_compiler.emw_multiscale_auditor import (  # noqa: E402
     EmwAuditError,
     EmwMultiscaleAuditor,
     EmwMultiscaleAuditorProtocol,
     EmwSourceFormat,
+    EnvironmentalQualificationStatus,
     MultiscaleEmwSpec,
+    OperationalQualificationError,
     PassivityViolationError,
     RozanovViolationError,
+    TestMatrixType,
     TouchstoneAuditResult,
     TouchstoneParseError,
 )
 from reality_compiler.ir_contracts import (  # noqa: E402
+    SYNTHETIC_ORIGINS,
     DataOrigin,
     EpistemicCategory,
     EpistemicLaunderingError,
@@ -414,3 +419,449 @@ def test_parse_and_spec_validation_fail_closed() -> None:
             non_pec_spec,
             source_id="missing-s21",
         )
+
+
+# ---------------------------------------------------------------------------
+# Guardrail 1 (EMW-I05 / Frente 8 FCN@CAs) — VNA em parafina != qualificação operacional
+# ---------------------------------------------------------------------------
+
+
+def test_fcn_cas_paraffin_vna_blocks_operational_coating_promotion() -> None:
+    """Guardrail EMW-I05: bloqueia promoção de VNA em parafina (FCN@CAs) a revestimento estrutural qualificado."""
+    auditor = EmwMultiscaleAuditor()
+
+    fcn_cas_paraffin_s2p = """
+! Measured on coaxial VNA: FCN@CAs dispersed in paraffin matrix (doi:10.1016/j.jallcom.2026.193449)
+# GHZ S DB R 50
+8.0   -8.0   0.0  -100.0  0.0  -100.0  0.0   -8.0   0.0
+10.0 -22.0 -45.0  -100.0  0.0  -100.0  0.0  -22.0 -45.0
+12.0  -8.0  15.0  -100.0  0.0  -100.0  0.0   -8.0  15.0
+"""
+
+    # 1) Uso legítimo de bancada em parafina (claim_operational_qualification=False):
+    # aceito como observação experimental, porém com operational_qualification_authorized=False.
+    bench_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-paraffin-vna-frente8",
+        atomic_electronic_model="multimetal-fcn-carbon-aerogel-dft",
+        microstructure_model="paraffin-dispersed-aerogel-coaxial-ring",
+        thickness_mm=2.5,
+        static_permeability=1.0,
+        pec_backed=True,
+        test_matrix_type=TestMatrixType.PARAFFIN_LAB_COMPOSITE,
+        claim_operational_qualification=False,
+    )
+    bench_result = auditor.audit_touchstone_s2p(
+        fcn_cas_paraffin_s2p,
+        bench_spec,
+        source_id="vna-coaxial-fcn-cas-paraffin",
+        observed_at_utc="2026-12-30T14:00:00Z",
+    )
+    assert bench_result.origin is DataOrigin.EXPERIMENT
+    assert bench_result.epistemic_category is EpistemicCategory.OBSERVATION
+    assert bench_result.test_matrix_type is TestMatrixType.PARAFFIN_LAB_COMPOSITE
+    assert bench_result.operational_qualification_authorized is False
+    assert bench_result.reality_ir_node.maturity is EpistemicMaturity.VERIFIED_IN_SCOPE
+
+    bench_payload = json.loads(bench_result.reality_ir_node.payload_jcs)
+    assert bench_payload["epistemic_governance"]["invariant_id"] == "EMW-I05"
+    assert bench_payload["epistemic_governance"]["test_matrix_type"] == "paraffin_lab_composite"
+    assert bench_payload["epistemic_governance"]["operational_qualification_authorized"] is False
+
+    # 2) Tentativa de promover amostra FCN@CAs em parafina a qualificação operacional falha fail-closed,
+    # mesmo declarando todas as flags ambientais como True.
+    full_env = EnvironmentalQualificationStatus(
+        thermal_cycling_qualified=True,
+        humidity_qualified=True,
+        oxidation_resistance_qualified=True,
+        industrial_tolerance_qualified=True,
+    )
+    promoted_paraffin_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-paraffin-promoted",
+        atomic_electronic_model="multimetal-fcn-carbon-aerogel-dft",
+        microstructure_model="paraffin-dispersed-aerogel-coaxial-ring",
+        thickness_mm=2.5,
+        test_matrix_type=TestMatrixType.PARAFFIN_LAB_COMPOSITE,
+        environmental_qualification=full_env,
+        claim_operational_qualification=True,
+    )
+    with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+        auditor.audit_touchstone_s2p(
+            fcn_cas_paraffin_s2p,
+            promoted_paraffin_spec,
+            source_id="vna-coaxial-fcn-cas-paraffin",
+            observed_at_utc="2026-12-30T14:05:00Z",
+        )
+
+    # Modo diagnóstico (fail_closed=False) registra FALSIFIED e operational_qualification_authorized=False
+    diag_result = auditor.audit_touchstone_s2p(
+        fcn_cas_paraffin_s2p,
+        promoted_paraffin_spec,
+        source_id="vna-coaxial-fcn-cas-paraffin",
+        observed_at_utc="2026-12-30T14:05:00Z",
+        fail_closed=False,
+    )
+    assert diag_result.operational_qualification_authorized is False
+    assert diag_result.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED
+    assert any("EMW-I05" in v for v in diag_result.violations)
+
+    # 3) Anti-spoofing: .s2p com comentário de parafina/FCN@CAs ainda é bloqueado mesmo se
+    # test_matrix_type for declarado como STRUCTURAL_COATING_QUALIFIED.
+    spoofed_structural_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-spoofed-structural",
+        atomic_electronic_model="multimetal-fcn-carbon-aerogel-dft",
+        microstructure_model="structural-coating-claim",
+        thickness_mm=2.5,
+        test_matrix_type=TestMatrixType.STRUCTURAL_COATING_QUALIFIED,
+        environmental_qualification=full_env,
+        claim_operational_qualification=True,
+    )
+    with pytest.raises(OperationalQualificationError, match="parafina"):
+        auditor.audit_touchstone_s2p(
+            fcn_cas_paraffin_s2p,
+            spoofed_structural_spec,
+            source_id="vna-spoofed-structural",
+            observed_at_utc="2026-12-30T14:10:00Z",
+        )
+
+    # 4) Revestimento estrutural sem qualificação ambiental completa é bloqueado fail-closed.
+    structural_vna_s2p = """
+! Measured on calibrated Keysight N5227B VNA: structural aerospace coating panel
+# GHZ S DB R 50
+8.0   -8.0   0.0  -100.0  0.0  -100.0  0.0   -8.0   0.0
+10.0 -22.0 -45.0  -100.0  0.0  -100.0  0.0  -22.0 -45.0
+12.0  -8.0  15.0  -100.0  0.0  -100.0  0.0   -8.0  15.0
+"""
+    incomplete_env_spec = MultiscaleEmwSpec(
+        design_id="structural-coating-missing-oxidation",
+        atomic_electronic_model="sic-c-ceramic-matrix",
+        microstructure_model="qualified-panel-laminate",
+        thickness_mm=2.5,
+        test_matrix_type=TestMatrixType.STRUCTURAL_COATING_QUALIFIED,
+        environmental_qualification=EnvironmentalQualificationStatus(
+            thermal_cycling_qualified=True,
+            humidity_qualified=True,
+            oxidation_resistance_qualified=False,
+            industrial_tolerance_qualified=True,
+        ),
+        claim_operational_qualification=True,
+    )
+    with pytest.raises(OperationalQualificationError, match="oxidation_resistance_qualified"):
+        auditor.audit_touchstone_s2p(
+            structural_vna_s2p,
+            incomplete_env_spec,
+            source_id="vna-structural-incomplete",
+            observed_at_utc="2026-12-30T14:15:00Z",
+        )
+
+    # 5) Simulação CST/FEM nunca pode ser promovida a qualificação operacional, mesmo com
+    # STRUCTURAL_COATING_QUALIFIED e flags ambientais completas.
+    cst_csv = "freq_ghz,s11_mag\n8.0,0.40\n10.0,0.10\n12.0,0.40\n"
+    with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+        auditor.audit_cst_fem_csv(
+            cst_csv,
+            spoofed_structural_spec,
+            source_id="cst-structural-attempt",
+            observed_at_utc="2026-12-30T14:20:00Z",
+        )
+
+    # 6) Revestimento estrutural empírico com todas as 4 qualificações ambientais aprovadas passa.
+    qualified_result = auditor.audit_touchstone_s2p(
+        structural_vna_s2p,
+        spoofed_structural_spec,
+        source_id="vna-structural-qualified-panel",
+        observed_at_utc="2026-12-30T14:25:00Z",
+    )
+    assert qualified_result.test_matrix_type is TestMatrixType.STRUCTURAL_COATING_QUALIFIED
+    assert qualified_result.operational_qualification_authorized is True
+    assert qualified_result.reality_ir_node.maturity is EpistemicMaturity.VERIFIED_IN_SCOPE
+    qualified_payload = json.loads(qualified_result.reality_ir_node.payload_jcs)
+    assert qualified_payload["epistemic_governance"]["operational_qualification_authorized"] is True
+
+
+def test_fcn_cas_paraffin_epistemic_node_metadata_and_contract_parity() -> None:
+    """EMW-I05: valida modelo único (TestMatrixType + EnvironmentalQualificationStatus), metadado EpistemicNode e remoção do modelo paralelo."""
+    assert not hasattr(emw_auditor_module, "SpecimenMatrix")
+    assert "SpecimenMatrix" not in emw_auditor_module.__all__
+    assert issubclass(OperationalQualificationError, (EmwAuditError, EpistemicLaunderingError))
+
+    # Interface rejeita argumentos legados removidos (SpecimenMatrix / operational_qualification_claimed).
+    with pytest.raises(TypeError):
+        MultiscaleEmwSpec(  # type: ignore[call-arg]
+            design_id="legacy-specimen-matrix-kwarg",
+            thickness_mm=2.5,
+            specimen_matrix="free_standing_coupon",
+        )
+    with pytest.raises(TypeError):
+        MultiscaleEmwSpec(  # type: ignore[call-arg]
+            design_id="legacy-op-claimed-kwarg",
+            thickness_mm=2.5,
+            operational_qualification_claimed=True,
+        )
+
+    auditor = EmwMultiscaleAuditor()
+    fcn_cas_vna_s2p = """
+! VNA coaxial line measurement of FCN@CAs dispersed in paraffin wax (doi:10.1016/j.jallcom.2026.193449)
+# GHZ S DB R 50
+8.0   -8.0   0.0  -100.0  0.0  -100.0  0.0   -8.0   0.0
+10.0 -22.0 -45.0  -100.0  0.0  -100.0  0.0  -22.0 -45.0
+12.0  -9.0  15.0  -100.0  0.0  -100.0  0.0   -9.0  15.0
+"""
+
+    paraffin_bench_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-paraffin-vna-2027",
+        thickness_mm=2.5,
+        atomic_electronic_model="multiscale-entropy-FeCoNi-carbon-aerogel",
+        microstructure_model="paraffin-dispersed-porous-aerogel-coaxial-ring",
+        test_matrix_type=TestMatrixType.PARAFFIN_LAB_COMPOSITE,
+        claim_operational_qualification=False,
+    )
+    bench_result = auditor.audit_touchstone_s2p(
+        fcn_cas_vna_s2p,
+        paraffin_bench_spec,
+        source_id="vna:fcn-cas-paraffin-coaxial-01",
+        observed_at_utc="2027-01-02T12:00:00Z",
+    )
+    assert bench_result.origin is DataOrigin.EXPERIMENT
+    assert bench_result.epistemic_category is EpistemicCategory.OBSERVATION
+    assert bench_result.operational_qualification_authorized is False
+
+    node_meta = json.loads(bench_result.reality_ir_node.metadata_jcs)
+    node_payload = json.loads(bench_result.reality_ir_node.payload_jcs)
+    assert node_meta["emw_invariant"] == "EMW-I05"
+    assert node_meta["test_matrix_type"] == "paraffin_lab_composite"
+    assert node_meta["claim_operational_qualification"] is False
+    assert node_meta["operational_qualification_authorized"] is False
+    assert node_meta["industrial_qualification_boundary"] == "MT50apLf6HA"
+    assert "specimen_matrix" not in node_meta
+    assert "operational_qualification_claimed" not in node_meta
+
+    governance = node_payload["epistemic_governance"]
+    assert governance["invariant_id"] == "EMW-I05"
+    assert governance["test_matrix_type"] == "paraffin_lab_composite"
+    assert governance["claim_operational_qualification"] is False
+    assert governance["operational_qualification_authorized"] is False
+    assert governance["industrial_qualification_boundary"] == "MT50apLf6HA"
+    assert "specimen_matrix" not in governance
+    assert "operational_qualification_claimed" not in governance
+    assert (
+        node_payload["multiscale_layers"]["macroscopic"]["test_matrix_type"]
+        == "paraffin_lab_composite"
+    )
+    assert "specimen_matrix" not in node_payload["multiscale_layers"]["macroscopic"]
+
+    # Validação fail-closed de interface no modelo único.
+    with pytest.raises(EmwAuditError, match="test_matrix_type desconhecido"):
+        MultiscaleEmwSpec(
+            design_id="bad-matrix",
+            thickness_mm=2.5,
+            test_matrix_type="unknown_matrix",  # type: ignore[arg-type]
+        )
+    with pytest.raises(EmwAuditError, match="claim_operational_qualification"):
+        MultiscaleEmwSpec(
+            design_id="bad-claim-flag",
+            thickness_mm=2.5,
+            claim_operational_qualification="yes",  # type: ignore[arg-type]
+        )
+    with pytest.raises(EmwAuditError, match="thermal_cycling_qualified"):
+        EnvironmentalQualificationStatus(
+            thermal_cycling_qualified="yes",  # type: ignore[arg-type]
+        )
+
+
+def test_emw_i05_adversarial_no_bypass_under_python_O() -> None:
+    """Guardrail 1 (regressão adversarial sob python -O): nenhuma combinação inválida autoriza qualificação operacional."""
+    auditor = EmwMultiscaleAuditor()
+
+    clean_vna_s2p = """
+! Measured on calibrated Keysight N5227B VNA: structural aerospace coating panel
+# GHZ S DB R 50
+8.0   -8.0   0.0  -100.0  0.0  -100.0  0.0   -8.0   0.0
+10.0 -22.0 -45.0  -100.0  0.0  -100.0  0.0  -22.0 -45.0
+12.0  -9.0  15.0  -100.0  0.0  -100.0  0.0   -9.0  15.0
+"""
+    paraffin_vna_s2p = """
+! FCN@CAs paraffin lab composite 30 wt% VNA measurement
+# GHZ S DB R 50
+8.0   -8.0   0.0  -100.0  0.0  -100.0  0.0   -8.0   0.0
+10.0 -22.0 -45.0  -100.0  0.0  -100.0  0.0  -22.0 -45.0
+12.0  -9.0  15.0  -100.0  0.0  -100.0  0.0   -9.0  15.0
+"""
+    full_env = EnvironmentalQualificationStatus(
+        thermal_cycling_qualified=True,
+        humidity_qualified=True,
+        oxidation_resistance_qualified=True,
+        industrial_tolerance_qualified=True,
+    )
+
+    # 1) Qualquer test_matrix_type != STRUCTURAL_COATING_QUALIFIED nunca autoriza promoção,
+    # mesmo com todas as 4 flags ambientais True e VNA limpo.
+    for non_qualified_matrix in (
+        TestMatrixType.UNSPECIFIED_SIMULATION,
+        TestMatrixType.PARAFFIN_LAB_COMPOSITE,
+        TestMatrixType.EPOXY_LAB_COUPON,
+    ):
+        for claim in (False, True):
+            spec = MultiscaleEmwSpec(
+                design_id=f"adv-matrix-{non_qualified_matrix.value}-{claim}",
+                thickness_mm=2.5,
+                test_matrix_type=non_qualified_matrix,
+                environmental_qualification=full_env,
+                claim_operational_qualification=claim,
+            )
+            if claim:
+                with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+                    auditor.audit_touchstone_s2p(
+                        clean_vna_s2p,
+                        spec,
+                        source_id="vna:adv-matrix",
+                        observed_at_utc="2027-01-02T12:20:00Z",
+                        fail_closed=True,
+                    )
+            diag = auditor.audit_touchstone_s2p(
+                clean_vna_s2p,
+                spec,
+                source_id="vna:adv-matrix",
+                observed_at_utc="2027-01-02T12:20:00Z",
+                fail_closed=False,
+            )
+            assert diag.operational_qualification_authorized is False
+            if claim:
+                assert diag.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED
+                assert any("EMW-I05" in v and "MT50apLf6HA" in v for v in diag.violations)
+
+    # 2) paraffin_bench_hint_in_comments=True nunca autoriza promoção, mesmo com
+    # STRUCTURAL_COATING_QUALIFIED e todas as 4 flags ambientais True.
+    for claim in (False, True):
+        spec = MultiscaleEmwSpec(
+            design_id=f"adv-paraffin-hint-{claim}",
+            thickness_mm=2.5,
+            test_matrix_type=TestMatrixType.STRUCTURAL_COATING_QUALIFIED,
+            environmental_qualification=full_env,
+            claim_operational_qualification=claim,
+        )
+        if claim:
+            with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+                auditor.audit_touchstone_s2p(
+                    paraffin_vna_s2p,
+                    spec,
+                    source_id="vna:adv-paraffin-hint",
+                    observed_at_utc="2027-01-02T12:21:00Z",
+                    fail_closed=True,
+                )
+        diag = auditor.audit_touchstone_s2p(
+            paraffin_vna_s2p,
+            spec,
+            source_id="vna:adv-paraffin-hint",
+            observed_at_utc="2027-01-02T12:21:00Z",
+            fail_closed=False,
+        )
+        assert diag.operational_qualification_authorized is False
+        if claim:
+            assert diag.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED
+            assert any("parafina" in v for v in diag.violations)
+
+    # 3) Qualquer flag de EnvironmentalQualificationStatus == False nunca autoriza promoção.
+    incomplete_envs = (
+        EnvironmentalQualificationStatus(),
+        EnvironmentalQualificationStatus(
+            thermal_cycling_qualified=False,
+            humidity_qualified=True,
+            oxidation_resistance_qualified=True,
+            industrial_tolerance_qualified=True,
+        ),
+        EnvironmentalQualificationStatus(
+            thermal_cycling_qualified=True,
+            humidity_qualified=False,
+            oxidation_resistance_qualified=True,
+            industrial_tolerance_qualified=True,
+        ),
+        EnvironmentalQualificationStatus(
+            thermal_cycling_qualified=True,
+            humidity_qualified=True,
+            oxidation_resistance_qualified=False,
+            industrial_tolerance_qualified=True,
+        ),
+        EnvironmentalQualificationStatus(
+            thermal_cycling_qualified=True,
+            humidity_qualified=True,
+            oxidation_resistance_qualified=True,
+            industrial_tolerance_qualified=False,
+        ),
+    )
+    for idx, env_status in enumerate(incomplete_envs):
+        spec = MultiscaleEmwSpec(
+            design_id=f"adv-env-incomplete-{idx}",
+            thickness_mm=2.5,
+            test_matrix_type=TestMatrixType.STRUCTURAL_COATING_QUALIFIED,
+            environmental_qualification=env_status,
+            claim_operational_qualification=True,
+        )
+        with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+            auditor.audit_touchstone_s2p(
+                clean_vna_s2p,
+                spec,
+                source_id=f"vna:adv-env-{idx}",
+                observed_at_utc="2027-01-02T12:22:00Z",
+                fail_closed=True,
+            )
+        diag = auditor.audit_touchstone_s2p(
+            clean_vna_s2p,
+            spec,
+            source_id=f"vna:adv-env-{idx}",
+            observed_at_utc="2027-01-02T12:22:00Z",
+            fail_closed=False,
+        )
+        assert diag.operational_qualification_authorized is False
+        assert diag.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED
+        assert any("EMW-I05" in v for v in diag.violations)
+
+    # 4) Qualquer origin in SYNTHETIC_ORIGINS nunca autoriza promoção, mesmo com
+    # STRUCTURAL_COATING_QUALIFIED, 4 flags ambientais True e dados sem menção a parafina.
+    cst_csv = "freq_ghz,rl_db\n8.0,-8.0\n10.0,-22.0\n12.0,-9.0\n"
+    qualified_spec = MultiscaleEmwSpec(
+        design_id="adv-synthetic-origin",
+        thickness_mm=2.5,
+        test_matrix_type=TestMatrixType.STRUCTURAL_COATING_QUALIFIED,
+        environmental_qualification=full_env,
+        claim_operational_qualification=True,
+    )
+    for synthetic_origin in SYNTHETIC_ORIGINS:
+        with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+            auditor.audit_touchstone_s2p(
+                clean_vna_s2p,
+                qualified_spec,
+                source_id=f"sim:{synthetic_origin.value}",
+                origin=synthetic_origin,
+                observed_at_utc="2027-01-02T12:23:00Z",
+                fail_closed=True,
+            )
+        diag_s2p = auditor.audit_touchstone_s2p(
+            clean_vna_s2p,
+            qualified_spec,
+            source_id=f"sim:{synthetic_origin.value}",
+            origin=synthetic_origin,
+            observed_at_utc="2027-01-02T12:23:00Z",
+            fail_closed=False,
+        )
+        assert diag_s2p.operational_qualification_authorized is False
+        assert diag_s2p.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED
+
+        with pytest.raises(OperationalQualificationError, match="EMW-I05"):
+            auditor.audit_cst_fem_csv(
+                cst_csv,
+                qualified_spec,
+                source_id=f"cst:{synthetic_origin.value}",
+                origin=synthetic_origin,
+                observed_at_utc="2027-01-02T12:24:00Z",
+                fail_closed=True,
+            )
+        diag_csv = auditor.audit_cst_fem_csv(
+            cst_csv,
+            qualified_spec,
+            source_id=f"cst:{synthetic_origin.value}",
+            origin=synthetic_origin,
+            observed_at_utc="2027-01-02T12:24:00Z",
+            fail_closed=False,
+        )
+        assert diag_csv.operational_qualification_authorized is False
+        assert diag_csv.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED

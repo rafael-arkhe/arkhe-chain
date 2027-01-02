@@ -1009,7 +1009,12 @@ def evaluate_conformal_shift(
         default_if_unset=NonconformityMode.PROBABILITY_RESIDUAL,
         invariant="AACA-I11",
     )
-    assert resolved_mode is not None
+    if not isinstance(resolved_mode, NonconformityMode):
+        raise CalibrationConformalError(
+            "nonconformity_mode não pode ser None ou inválido em evaluate_conformal_shift.",
+            reason="invalid_nonconformity_mode",
+            invariant="AACA-I11",
+        )
     cal = _validate_scores(
         calibration_scores,
         "calibration_scores",

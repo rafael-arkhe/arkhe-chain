@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/flight-config/flight-controller-profile.v1.schema.json",
   "title": "Perfil de Controlador de Voo FPV (Betaflight / iNav)",
-  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR1234, modo ARM configurado em AUX1 e, para `firmware.family == \"Betaflight\"` (independentemente de `source_format`), UART Serial RX ativa e protocolo de motor DShot.",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR1234, modo ARM configurado em AUX1 e, para `firmware.family == \"Betaflight\"` (independentemente de `source_format`), UART Serial RX ativa, protocolo de motor estritamente `DSHOT600` e modo `ANGLE` ativo em `modes.additional_modes` (preservando o enum `DSHOT150`/`DSHOT300`/`DSHOT600`/`DSHOT1200` apenas para perfis `iNav`).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -41,7 +41,7 @@
         "DSHOT600",
         "DSHOT1200"
       ],
-      "description": "Protocolo digital DShot obrigatório para acionamento de ESC/motores (Etapa 5)."
+      "description": "Protocolo digital DShot obrigatório para acionamento de ESC/motores (Etapa 5); perfis Betaflight exigem estritamente `DSHOT600` em paridade com `arkhe-fpv-gate` (`BF_MOTOR_PWM_PROTOCOL`)."
     },
     "failsafe": {
       "$ref": "#/$defs/failsafe_config"
@@ -77,6 +77,9 @@
           "motor_protocol"
         ],
         "properties": {
+          "motor_protocol": {
+            "const": "DSHOT600"
+          },
           "receiver": {
             "required": [
               "serial_rx_uarts"
@@ -84,6 +87,25 @@
             "properties": {
               "serial_rx_uarts": {
                 "minItems": 1
+              }
+            }
+          },
+          "modes": {
+            "required": [
+              "additional_modes"
+            ],
+            "properties": {
+              "additional_modes": {
+                "contains": {
+                  "properties": {
+                    "mode_name": {
+                      "const": "ANGLE"
+                    }
+                  },
+                  "required": [
+                    "mode_name"
+                  ]
+                }
               }
             }
           }
@@ -223,7 +245,10 @@
         "mode_name": {
           "type": "string",
           "minLength": 1,
-          "description": "Nome do modo auxiliar configurado."
+          "not": {
+            "pattern": "^\\s*[Aa][Rr][Mm]\\s*$"
+          },
+          "description": "Nome do modo auxiliar configurado (ARM é proibido em additional_modes)."
         },
         "aux_channel": {
           "type": "string",

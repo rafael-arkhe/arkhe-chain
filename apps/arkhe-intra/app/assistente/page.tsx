@@ -94,7 +94,6 @@ function resolveAssistantTau(result: AssistantResponse): { tauStatus: Tau; degra
 export default function Assistant() {
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const clearButtonRef = useRef<HTMLButtonElement | null>(null);
-  const evidenceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const turnCounter = useRef(0);
 
@@ -350,18 +349,12 @@ export default function Assistant() {
           {/* Seletor explícito de runtime local (fail-closed por padrão) */}
           <fieldset
             data-testid="cognitive-runtime-selector"
-            style={{
-              border: '1px solid var(--arkhe-border-strong, #64748b)',
-              borderRadius: 8,
-              padding: '12px 14px',
-              marginBottom: 16,
-              background: 'var(--surface)',
-            }}
+            className="composer-runtime-fieldset"
           >
-            <legend style={{ fontSize: 12, fontWeight: 700, padding: '0 6px' }}>
+            <legend className="composer-runtime-legend">
               Runtime local obrigatório (fail-closed · somente loopback)
             </legend>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+            <div className="composer-runtime-list">
               {COGNITIVE_RUNTIME_IDS.map(runtimeId => {
                 const descriptor = COGNITIVE_RUNTIMES[runtimeId];
                 const health = runtimeHealth[runtimeId];
@@ -369,16 +362,11 @@ export default function Assistant() {
                 return (
                   <div
                     key={runtimeId}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '6px 10px',
-                      borderRadius: 6,
-                      border: isSelected
-                        ? '2px solid var(--accent, #3755c3)'
-                        : '1px solid var(--arkhe-border-strong, #64748b)',
-                    }}
+                    className={
+                      isSelected
+                        ? 'composer-runtime-card composer-runtime-card--selected'
+                        : 'composer-runtime-card'
+                    }
                   >
                     <button
                       type="button"
@@ -393,7 +381,7 @@ export default function Assistant() {
                     </button>
                     <span
                       data-testid={`runtime-health-${runtimeId}`}
-                      style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}
+                      className="composer-runtime-health"
                     >
                       {health.status === 'healthy'
                         ? 'Saudável'
@@ -419,7 +407,7 @@ export default function Assistant() {
                 </button>
               ) : null}
             </div>
-            <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--text-secondary)' }} role="status" aria-live="polite">
+            <p className="composer-runtime-status" role="status" aria-live="polite">
               {selectedRuntime
                 ? runtimeHealth[selectedRuntime].detailPtBr
                 : 'Nenhum runtime selecionado. Escolha BitLLM (127.0.0.1:7778) ou Ollama local e aguarde o health check para habilitar o envio.'}
@@ -477,21 +465,13 @@ export default function Assistant() {
                   <div
                     role="alert"
                     data-testid="dpg-s1-reject-banner"
-                    style={{
-                      marginTop: 10,
-                      marginBottom: 10,
-                      padding: '10px 12px',
-                      borderRadius: 6,
-                      border: '1px solid #760009',
-                      background: '#fff5f5',
-                      color: '#760009',
-                    }}
+                    className="composer-dpg-alert"
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                    <div className="composer-dpg-alert__header">
                       <AlertOctagon size={16} aria-hidden="true" />
                       <span>DPG · S1 {message.dpgReject.code}</span>
                     </div>
-                    <p style={{ margin: '6px 0 0', color: '#760009' }}>{message.dpgReject.reason_pt_br}</p>
+                    <p className="composer-dpg-alert__reason">{message.dpgReject.reason_pt_br}</p>
                   </div>
                 ) : null}
 
@@ -512,19 +492,12 @@ export default function Assistant() {
                 {message.role === 'assistant' && message.reasoning ? (
                   <details
                     data-testid="composer-reasoning-details"
-                    style={{
-                      marginTop: 10,
-                      marginBottom: 10,
-                      padding: '8px 10px',
-                      borderRadius: 6,
-                      border: '1px solid var(--arkhe-border-strong, #64748b)',
-                      background: 'var(--surface)',
-                    }}
+                    className="composer-reasoning"
                   >
-                    <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                    <summary className="composer-reasoning__summary">
                       Raciocínio estruturado (trilha colapsável separada)
                     </summary>
-                    <p style={{ margin: '8px 0 0', fontSize: 13, whiteSpace: 'pre-wrap' }}>
+                    <p className="composer-reasoning__body">
                       {message.reasoning}
                     </p>
                   </details>
@@ -534,20 +507,12 @@ export default function Assistant() {
                 {message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0 ? (
                   <ul
                     data-testid="composer-tool-calls"
-                    style={{ listStyle: 'none', padding: 0, margin: '8px 0', display: 'flex', flexWrap: 'wrap', gap: 6 }}
+                    className="composer-tool-calls"
                   >
                     {message.toolCalls.map(tc => (
                       <li
                         key={tc.call_id}
-                        style={{
-                          fontSize: 12,
-                          padding: '3px 8px',
-                          borderRadius: 4,
-                          border: '1px solid var(--arkhe-border-strong, #64748b)',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
+                        className="composer-tool-call"
                       >
                         <Wrench size={12} aria-hidden="true" />
                         <span>
@@ -564,17 +529,15 @@ export default function Assistant() {
                 {message.role === 'assistant' && message.citations && message.citations.length > 0 ? (
                   <div
                     data-testid="composer-citations-list"
-                    style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}
+                    className="composer-citations"
                   >
                     {message.citations.map(citation => (
                       <button
                         key={`${citation.jcs_sha256}-${citation.source_uri}`}
-                        ref={evidenceTriggerRef}
                         type="button"
-                        className="button secondary"
+                        className="button secondary composer-citation-btn"
                         data-testid="composer-citation-badge"
                         onClick={() => openEvidenceInspector(citation, message.requestId)}
-                        style={{ fontSize: 12, padding: '4px 10px' }}
                       >
                         <Link2 size={13} aria-hidden="true" />
                         <span>
@@ -587,16 +550,7 @@ export default function Assistant() {
                 ) : null}
 
                 {message.role === 'assistant' ? (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      marginTop: 12,
-                    }}
-                  >
+                  <div className="composer-message-footer">
                     <small>
                       Estado: {message.status ?? 'UNTRUSTED_PROPOSAL'}
                       {message.requestId ? ` · protocolo ${message.requestId}` : ''}
@@ -643,58 +597,28 @@ export default function Assistant() {
               placeholder="Descreva sua ideia ou escreva uma pergunta…"
             />
             <div className="composer-actions">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div className="composer-hint-stack">
                 <small>
                   Cada pergunta é independente · {prompt.length.toLocaleString('pt-BR')} / 8.000 caracteres
                 </small>
                 <span
                   id="prompt-shortcut-hint"
-                  style={{
-                    fontSize: 12,
-                    color: 'var(--text-secondary)',
-                    display: 'inline-flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    gap: 4,
-                  }}
+                  className="composer-shortcut-hint"
                 >
                   Enviar com{' '}
-                  <kbd
-                    style={{
-                      fontFamily: 'inherit',
-                      fontSize: 11,
-                      fontWeight: 600,
-                      padding: '1px 5px',
-                      borderRadius: 4,
-                      border: '1px solid var(--border-control)',
-                      background: 'var(--surface)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
+                  <kbd className="composer-kbd">
                     Ctrl+Enter
                   </kbd>{' '}
                   /{' '}
-                  <kbd
-                    style={{
-                      fontFamily: 'inherit',
-                      fontSize: 11,
-                      fontWeight: 600,
-                      padding: '1px 5px',
-                      borderRadius: 4,
-                      border: '1px solid var(--border-control)',
-                      background: 'var(--surface)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
+                  <kbd className="composer-kbd">
                     Cmd+Enter
                   </kbd>
                 </span>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              <div className="composer-submit-group">
                 {busy ? <button type="button" className="button secondary" onClick={cancelRequest}><Square size={15} aria-hidden="true" />Cancelar resposta</button> : null}
                 <button
-                  className="button"
-                  style={{ flexShrink: 0 }}
+                  className="button composer-submit-btn"
                   data-testid="composer-submit-btn"
                   disabled={busy || !dispatchAllowed || !prompt.trim()}
                 >
@@ -709,12 +633,12 @@ export default function Assistant() {
         <aside>
           {/* Aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785) */}
           <section className="panel" data-testid="wormgraph-causal-panel" aria-label="WormGraph (NEG) e Timeline Causal JCS (RFC 8785)">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <div className="composer-panel-header">
               <GitBranch size={20} aria-hidden="true" />
-              <h2 style={{ margin: 0, fontSize: 16 }}>WormGraph (NEG) + Timeline Causal JCS (RFC 8785)</h2>
+              <h2 className="composer-panel-title">WormGraph (NEG) + Timeline Causal JCS (RFC 8785)</h2>
             </div>
 
-            <div role="tablist" aria-label="Abas de auditoria causal" style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+            <div role="tablist" aria-label="Abas de auditoria causal" className="composer-tablist">
               <button
                 type="button"
                 role="tab"
@@ -741,46 +665,48 @@ export default function Assistant() {
 
             {causalDrawerTab === 'wormgraph' ? (
               <div id="panel-wormgraph-neg" role="tabpanel" aria-labelledby="tab-wormgraph-neg">
-                <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+                <div className="composer-filter-row">
                   {(['NEG', 'POS', 'ALL'] as const).map(pol => (
                     <button
                       key={pol}
                       type="button"
-                      className={wormPolarityFilter === pol ? 'button' : 'button secondary'}
+                      className={
+                        wormPolarityFilter === pol
+                          ? 'button composer-filter-btn'
+                          : 'button secondary composer-filter-btn'
+                      }
                       aria-pressed={wormPolarityFilter === pol}
                       data-testid={`wormgraph-filter-${pol}`}
                       onClick={() => setWormPolarityFilter(pol)}
-                      style={{ fontSize: 12, padding: '4px 8px' }}
                     >
                       {pol === 'ALL' ? 'Todos' : pol}
                     </button>
                   ))}
                 </div>
                 {filteredWormEdges.length === 0 ? (
-                  <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                  <p className="composer-muted-copy">
                     Nenhuma aresta WormGraph ({wormPolarityFilter}) registrada nesta sessão.
                   </p>
                 ) : (
-                  <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'grid', gap: 8 }}>
+                  <ul className="composer-worm-list">
                     {filteredWormEdges.map(edge => (
                       <li
                         key={`${edge.node_id}-${edge.parent_jcs_sha256}`}
                         data-testid={`wormgraph-edge-${edge.polarity}`}
-                        style={{
-                          padding: '8px 10px',
-                          borderRadius: 6,
-                          border: edge.polarity === 'NEG' ? '1px solid #760009' : '1px solid var(--arkhe-border-strong, #64748b)',
-                          fontSize: 12,
-                        }}
+                        className={
+                          edge.polarity === 'NEG'
+                            ? 'composer-worm-item composer-worm-item--neg'
+                            : 'composer-worm-item'
+                        }
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+                        <div className="composer-worm-item__header">
                           <span>{edge.node_id}</span>
                           <span>{edge.polarity}</span>
                         </div>
-                        <div style={{ fontFamily: 'monospace', marginTop: 4 }}>
+                        <div className="composer-worm-item__parent">
                           pai: {formatCompactDigest(edge.parent_jcs_sha256)}
                         </div>
-                        {edge.label_pt_br ? <p style={{ margin: '4px 0 0' }}>{edge.label_pt_br}</p> : null}
+                        {edge.label_pt_br ? <p className="composer-worm-item__label">{edge.label_pt_br}</p> : null}
                       </li>
                     ))}
                   </ul>
@@ -789,17 +715,17 @@ export default function Assistant() {
             ) : (
               <div id="panel-timeline-jcs" role="tabpanel" aria-labelledby="tab-timeline-jcs">
                 {allCitations.length === 0 ? (
-                  <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                  <p className="composer-muted-copy">
                     Nenhuma evidência RFC 8785 JCS registrada nesta sessão.
                   </p>
                 ) : (
-                  <ol style={{ paddingLeft: 18, margin: 0, display: 'grid', gap: 8 }}>
+                  <ol className="composer-timeline-list">
                     {allCitations.map(citation => (
-                      <li key={`${citation.jcs_sha256}-${citation.source_uri}`} style={{ fontSize: 12 }}>
+                      <li key={`${citation.jcs_sha256}-${citation.source_uri}`} className="composer-timeline-item">
                         <div>
                           <strong>{citation.source_uri}</strong> · {citation.signature_status}
                         </div>
-                        <div style={{ fontFamily: 'monospace' }}>{formatCompactDigest(citation.jcs_sha256)}</div>
+                        <div className="composer-mono">{formatCompactDigest(citation.jcs_sha256)}</div>
                       </li>
                     ))}
                   </ol>
@@ -808,7 +734,7 @@ export default function Assistant() {
             )}
           </section>
 
-          <section className="trust-note" style={{ marginTop: 20 }}>
+          <section className="trust-note composer-trust-note">
             <ShieldAlert size={23} aria-hidden="true" />
             <h3>Loopback local e fail-closed</h3>
             <p>
@@ -828,18 +754,17 @@ export default function Assistant() {
         eyebrow="RFC 8785 JCS · CITAÇÃO VERIFICÁVEL"
         title="Inspetor de Evidência AGI"
         description="Inspeção determinística da citação JCS emitida no fluxo CognitiveStreamEventV1."
-        returnFocusTo={evidenceTriggerRef}
       >
         {activeEvidence ? (
-          <div style={{ display: 'grid', gap: 12 }}>
+          <div className="composer-evidence-stack">
             <dl>
               <div>
                 <dt>Origem (source_uri)</dt>
-                <dd style={{ fontFamily: 'monospace' }}>{activeEvidence.source_uri}</dd>
+                <dd className="composer-mono">{activeEvidence.source_uri}</dd>
               </div>
               <div>
                 <dt>Digest SHA-256 (JCS)</dt>
-                <dd style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>{activeEvidence.jcs_sha256}</dd>
+                <dd className="composer-mono--break">{activeEvidence.jcs_sha256}</dd>
               </div>
               <div>
                 <dt>Status de assinatura</dt>
@@ -850,7 +775,7 @@ export default function Assistant() {
                 <dd>{activeEvidence.runtime}</dd>
               </div>
             </dl>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div className="composer-evidence-actions">
               <CopyButton
                 value={activeEvidence.canonical_json}
                 label="Copiar recibo JCS"
@@ -869,16 +794,7 @@ export default function Assistant() {
             {evidenceCopyFeedback ? (
               <Notice error={evidenceCopyFeedback.kind === 'err'}>{evidenceCopyFeedback.message}</Notice>
             ) : null}
-            <pre
-              style={{
-                padding: 10,
-                borderRadius: 6,
-                background: 'var(--surface)',
-                border: '1px solid var(--arkhe-border-strong, #64748b)',
-                fontSize: 12,
-                overflowX: 'auto',
-              }}
-            >
+            <pre className="composer-evidence-pre">
               {activeEvidence.canonical_json}
             </pre>
           </div>

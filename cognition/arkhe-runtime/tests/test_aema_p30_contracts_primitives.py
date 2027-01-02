@@ -990,3 +990,41 @@ def test_classify_verdict_mutual_exclusivity_and_inconclusive_semantics() -> Non
     assert res_inc.verdict == Verdict.INCONCLUSIVE
     assert res_inc.error_class == ErrorClass.NONE
     assert res_inc.internal_fault is False
+
+
+def test_classify_verdict_fail_closed_under_python_optimize_f01(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão F0.1 / python3 -O: classify_verdict falha explicitamente em None ou tipo inválido."""
+    import arkhe_runtime.aema_p30_primitives as primitives_mod
+
+    chk_opt = CheckInput(
+        check_id="chk-opt-f01",
+        result=TriBool.TRUE,
+        evidence_required=False,
+        evidence_status=EvidenceStatus.NOT_REQUIRED,
+    )
+
+    # Caminho normal: validate_classify_inputs rejeita entradas None ou tipo inválido.
+    for bad_checks, bad_hist, bad_results in (
+        (None, HistoricalEvidence.PROVEN, {}),
+        ([chk_opt], HistoricalEvidence.PROVEN, None),
+        ([chk_opt], "PROVEN", {}),
+    ):
+        res = classify_verdict(bad_checks, bad_hist, bad_results)
+        assert res.verdict == Verdict.REJECT
+        assert res.reason_code == "MALFORMED_INPUT"
+        assert res.error_class == ErrorClass.DETERMINISTIC_INPUT_VIOLATION
+
+    # Defesa em profundidade sob python3 -O: mesmo se validate_classify_inputs retornar None,
+    # as guardas explícitas (sem ast.Assert) devem falhar de forma fail-closed.
+    monkeypatch.setattr(primitives_mod, "validate_classify_inputs", lambda *args, **kwargs: None)
+
+    with pytest.raises(ValueError, match="checks"):
+        classify_verdict(None, HistoricalEvidence.PROVEN, {})
+
+    with pytest.raises(ValueError, match="validation_results"):
+        classify_verdict([chk_opt], HistoricalEvidence.PROVEN, None)
+
+    with pytest.raises(TypeError, match="historical_status"):
+        classify_verdict([chk_opt], "PROVEN", {})

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data:;" />
+  <title>Arkhe AFiR Desktop — Verificador Offline</title>
+</head>
+<body>
+  <main>
+    <h1>Verificador Offline de Pacotes AFiR</h1>
+    <p>Inspeção determinística local sem autoridade de transição protegida.</p>
+    <section aria-labelledby="secao-pacote">
+      <h2 id="secao-pacote">Entrada do Pacote JSON</h2>
+      <label for="afir-bundle-input">Conteúdo JSON do pacote AFiR</label>
+      <textarea id="afir-bundle-input" rows="10" cols="80" placeholder='{"schema":"arkhe-afir-bundle/v1"}'></textarea>
+      <div>
+        <button id="btn-verificar" type="button">Verificar pacote offline</button>
+      </div>
+    </section>
+    <section aria-labelledby="secao-resultado">
+      <h2 id="secao-resultado">Veredito Local</h2>
+      <pre id="veredito-saida">Aguardando pacote para conferência offline.</pre>
+    </section>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

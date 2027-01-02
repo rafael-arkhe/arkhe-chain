@@ -110,6 +110,61 @@ def test_action_gate_boundary_uses_canonical_reality_compiler() -> None:
     assert bridge_result.execution_result.outputs == ((1.0, 2.0), (2.0, 4.0))
 
 
+def test_action_gate_authorization_rejects_pipe_delimiter_collision_and_control_chars() -> None:
+    """Teste consumidor (RC-I11/RC-AC20): assinatura HMAC rejeita colisão por '|' e caracteres de controle."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionEngine,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    secret = "canonical-rc-hmac-secret"
+    engine = ExecutionEngine(signing_secret=secret)
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    # Assinatura legitimamente emitida para (token_id="t1", scope="a|b")
+    original_sig = ExecutionEngine.compute_authorization_signature(
+        token_id="t1",
+        scope="a|b",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+
+    # Reapresentação maliciosa deslocando o delimitador '|' para (token_id="t1|a", scope="b")
+    forged_auth = ActionGateAuthorization(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        signature_sha256=original_sig,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(
+            forged_auth,
+            required_scope="b",
+            now_utc=fixed_now,
+        )
+
+    # Controle negativo: caracteres de controle (\r, \n, \x00) devem ser rejeitados fail-closed
+    for bad_token, bad_scope, bad_approver in (
+        ("tok\nid", "scope:ok", "operator-1"),
+        ("tok-1", "scope\r:bad", "operator-1"),
+        ("tok-1", "scope:ok", "op\x00erator"),
+    ):
+        with pytest.raises(UnauthorizedPhysicalExecutionError):
+            ExecutionEngine.compute_authorization_signature(
+                token_id=bad_token,
+                scope=bad_scope,
+                expires_at_utc=expires_at,
+                approved_by=bad_approver,
+                signing_secret=secret,
+            )
+
+
 def test_eval_receipt_ed25519_fails_closed_without_cryptography(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -965,3 +1020,121 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
     assert proc.returncode == 0, (
         f"Falha na ponte Eixo 4 Bloco B -> Bloco A sem numpy (-O): {proc.stderr or proc.stdout}"
     )
+
+
+def test_action_gate_reality_adapter_blocks_hmac_pipe_delimiter_collision() -> None:
+    """Consumidor da fronteira ActionGate -> Reality Compiler rejeita forjamento por colisão de delimitador '|'."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionMode,
+        ModelSpec,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        action_scope="a|b",
+    )
+    adapter = ActionGateRealityCompilerAdapter(
+        action_gate_client=client,
+        signing_secret="consumer-hmac-pipe-secret",
+    )
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    legit_sig = adapter.engine.compute_authorization_signature(
+        token_id="t1",
+        scope="a|b",
+        expires_at_utc=expires_at,
+        approved_by="action_gate:0x11",
+        signing_secret="consumer-hmac-pipe-secret",
+    )
+    forged_auth = ActionGateAuthorization(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        signature_sha256=legit_sig,
+        approved_by="action_gate:0x11",
+    )
+    spec = ModelSpec(
+        model_id="thermal-chamber-v1",
+        name="ThermalChamber",
+        expression="2.0 * x",
+    )
+    actuator_calls = 0
+
+    def physical_executor(_spec: object, xs: list[float]) -> list[tuple[float, float]]:
+        nonlocal actuator_calls
+        actuator_calls += 1
+        return [(float(x), float(x) * 2.0) for x in xs]
+
+    with pytest.raises(UnauthorizedPhysicalExecutionError, match="assinatura"):
+        adapter.engine.execute(
+            spec,
+            [1.0],
+            ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+            authorization=forged_auth,
+            required_scope="b",
+            now_utc=fixed_now,
+            physical_executor=physical_executor,
+        )
+    assert actuator_calls == 0
+
+
+def test_action_gate_reality_adapter_rejects_whitespace_padded_scope() -> None:
+    """Consumidor (RC-M10/RC-I11): rejeita fail-closed scope ou required_scope com whitespace nas bordas."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionEngine,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    secret = "consumer-scope-whitespace-secret"
+    engine = ExecutionEngine(signing_secret=secret)
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    # 1. authorization.scope com espaços nas bordas -> rejeitado fail-closed
+    padded_scope = "  lab:phys:1  "
+    sig_padded = ExecutionEngine.compute_authorization_signature(
+        token_id="tok-ws-1",
+        scope=padded_scope,
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    auth_padded = ActionGateAuthorization(
+        token_id="tok-ws-1",
+        scope=padded_scope,
+        expires_at_utc=expires_at,
+        signature_sha256=sig_padded,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_padded, required_scope="lab:phys:1", now_utc=fixed_now)
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_padded, required_scope=padded_scope, now_utc=fixed_now)
+
+    # 2. required_scope com espaços nas bordas -> rejeitado fail-closed
+    sig_clean = ExecutionEngine.compute_authorization_signature(
+        token_id="tok-ws-2",
+        scope="lab:phys:1",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    auth_clean = ActionGateAuthorization(
+        token_id="tok-ws-2",
+        scope="lab:phys:1",
+        expires_at_utc=expires_at,
+        signature_sha256=sig_clean,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_clean, required_scope=padded_scope, now_utc=fixed_now)

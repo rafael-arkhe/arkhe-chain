@@ -79,7 +79,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--source",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "integration/arkhe-ollama/README.md",
+        default=Path(__file__).resolve().parents[1] / "integrations/arkhe-ollama/README.md",
     )
     parser.add_argument("--bridge-exe", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)

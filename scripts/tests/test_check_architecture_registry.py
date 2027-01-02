@@ -6,6 +6,7 @@ import ast
 import contextlib
 import hashlib
 import io
+import json
 import re
 import subprocess
 import sys
@@ -2174,7 +2175,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertIn("arkhe-federation-proto", registry["reserved_crates"])
         spec = registry["reserved_crates"]["arkhe-federation-proto"]
         self.assertEqual(spec["owner_repo"], "rafael-arkhe/arkhe-chain")
-        self.assertEqual(spec["canonical_path"], "integration/arkhe-federation-proto")
+        self.assertEqual(spec["canonical_path"], "integrations/arkhe-federation-proto")
         self.assertEqual(spec["min_rev"], canonical_rev)
         self.assertEqual(spec["layer"], "integration")
 
@@ -3290,9 +3291,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 arch_lines.append(f"- **{inv_id} (Nome)**: Descrição canônica.")
             arch_section = "\n".join(arch_lines) + "\n"
             arch_full = (
-                arch_section
-                + check_architecture_registry.ARCH_SECTION_END_MARKER
-                + "\nFim.\n"
+                arch_section + check_architecture_registry.ARCH_SECTION_END_MARKER + "\nFim.\n"
             )
 
             (sat_root / "locales/pt-BR.json").write_text(
@@ -3492,7 +3491,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             bad_sol_owner_reg = Path(tmp) / "bad-sol-owner-registry.toml"
             bad_sol_owner_reg.write_text(
                 reg_raw
-                + '\n[reserved_solidity_subtrees.rogue-datatables]\n'
+                + "\n[reserved_solidity_subtrees.rogue-datatables]\n"
                 + 'owner_repo = "rafael-arkhe/DataTablesSrc"\n'
                 + 'canonical_path = "contracts"\n',
                 encoding="utf-8",
@@ -3514,12 +3513,14 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 any("has_rust_workspace = false" in e and "Cargo.toml" in e for e in crate_errors),
                 msg=crate_errors,
             )
-            cargo_file.write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+            cargo_file.write_text("[workspace]\nmembers = []\n", encoding="utf-8")
             ws_errors = check_architecture_registry.validate_workspaces(
                 root, "rafael-arkhe/DataTablesSrc", registry
             )
             self.assertTrue(
-                any("has_rust_workspace = false" in e and "Workspace Cargo" in e for e in ws_errors),
+                any(
+                    "has_rust_workspace = false" in e and "Workspace Cargo" in e for e in ws_errors
+                ),
                 msg=ws_errors,
             )
             cargo_file.unlink()
@@ -3674,10 +3675,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 root, "rafael-arkhe/LMCache", missing_ws_registry
             )
             self.assertTrue(
-                any(
-                    '[workspaces."rafael-arkhe/LMCache"] ausente' in e
-                    for e in missing_ws_errors
-                ),
+                any('[workspaces."rafael-arkhe/LMCache"] ausente' in e for e in missing_ws_errors),
                 msg=missing_ws_errors,
             )
 
@@ -3700,7 +3698,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             bad_sol_owner_reg = Path(tmp) / "bad-lmcache-sol-owner.toml"
             bad_sol_owner_reg.write_text(
                 reg_raw
-                + '\n[reserved_solidity_subtrees.rogue-lmcache]\n'
+                + "\n[reserved_solidity_subtrees.rogue-lmcache]\n"
                 + 'owner_repo = "rafael-arkhe/LMCache"\n'
                 + 'canonical_path = "contracts"\n',
                 encoding="utf-8",
@@ -3712,7 +3710,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             bad_cw_owner_reg = Path(tmp) / "bad-lmcache-cw-owner.toml"
             bad_cw_owner_reg.write_text(
                 reg_raw
-                + '\n[reserved_cosmwasm_contracts.rogue-lmcache-cw]\n'
+                + "\n[reserved_cosmwasm_contracts.rogue-lmcache-cw]\n"
                 + 'owner_repo = "rafael-arkhe/LMCache"\n'
                 + 'canonical_path = "contracts/cw"\n',
                 encoding="utf-8",
@@ -3748,7 +3746,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 root, "rafael-arkhe/LMCache", registry
             )
             self.assertTrue(
-                any("Workspace Cargo" in e and "has_rust_workspace = false" in e for e in ws_errors),
+                any(
+                    "Workspace Cargo" in e and "has_rust_workspace = false" in e for e in ws_errors
+                ),
                 msg=ws_errors,
             )
             root_ws_cargo.unlink()
@@ -3792,6 +3792,474 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             with self.assertRaises(ValueError) as exc_ctx:
                 check_architecture_registry.load_registry(bad_exc_reg)
             self.assertIn("path inválido", str(exc_ctx.exception))
+
+    def test_strict_anchor_regexes_reject_trailing_newline(self) -> None:
+        """Garante que SHA256_RE, GIT_REV_RE, ISO_DATE_RE e SEMVER_TAG_RE rejeitam \\n final."""
+        cases = [
+            ("SHA256_RE", check_architecture_registry.SHA256_RE, "a" * 64),
+            ("GIT_REV_RE", check_architecture_registry.GIT_REV_RE, "b" * 40),
+            ("ISO_DATE_RE", check_architecture_registry.ISO_DATE_RE, "2026-12-31"),
+            ("SEMVER_TAG_RE", check_architecture_registry.SEMVER_TAG_RE, "v1.2.3-rc.1"),
+        ]
+        for name, pattern, valid_value in cases:
+            with self.subTest(regex=name):
+                self.assertIsNotNone(pattern.fullmatch(valid_value))
+                self.assertIsNone(
+                    pattern.match(valid_value + "\n"),
+                    msg=f"{name}.match() deveria rejeitar quebra de linha final",
+                )
+                self.assertIsNone(
+                    pattern.fullmatch(valid_value + "\n"),
+                    msg=f"{name}.fullmatch() deveria rejeitar quebra de linha final",
+                )
+
+    def test_ast_guard_forbids_dollar_anchor_match_in_check_architecture_registry(self) -> None:
+        """Guarda AST: proíbe regexes de digest/SHA/hex/ancoradas com `$` combinadas com `.match()`."""
+        vulnerable_digest = (
+            "import re\n"
+            'SHA256_RE = re.compile(r"^[0-9a-f]{64}$")\n'
+            "def ok(v: str) -> bool:\n"
+            "    return bool(SHA256_RE.match(v))\n"
+        )
+        vulnerable_inline = (
+            "import re\n"
+            "def ok(v: str) -> bool:\n"
+            '    return bool(re.compile(r"^[0-9a-f]{40}$").match(v))\n'
+        )
+        vulnerable_digest_compile_only = (
+            "import re\n"
+            'PREREG_HEX_RE = re.compile(r"^[0-9a-f]+$")\n'
+            "def ok(v: str) -> bool:\n"
+            "    return bool(PREREG_HEX_RE.fullmatch(v))\n"
+        )
+        safe_snippet = (
+            "import re\n"
+            'SHA256_RE = re.compile(r"\\A[0-9a-f]{64}\\Z", re.ASCII)\n'
+            'ML_RE = re.compile(r"^[0-9a-f]{64}$", re.MULTILINE)\n'
+            "def ok(v: str) -> bool:\n"
+            "    return SHA256_RE.fullmatch(v) is not None and bool(ML_RE.match(v))\n"
+        )
+
+        self.assertTrue(
+            _find_unsafe_regex_dollar_match_in_source(
+                vulnerable_digest, filename="vulnerable_digest.py"
+            )
+        )
+        self.assertTrue(
+            _find_unsafe_regex_dollar_match_in_source(
+                vulnerable_inline, filename="vulnerable_inline.py"
+            )
+        )
+        self.assertTrue(
+            _find_unsafe_regex_dollar_match_in_source(
+                vulnerable_digest_compile_only, filename="vulnerable_digest_compile_only.py"
+            )
+        )
+        self.assertEqual(
+            _find_unsafe_regex_dollar_match_in_source(safe_snippet, filename="safe_snippet.py"),
+            [],
+        )
+
+        script_source = SCRIPT_PATH.read_text(encoding="utf-8")
+        violations = _find_unsafe_regex_dollar_match_in_source(
+            script_source, filename=str(SCRIPT_PATH)
+        )
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                "Encontradas regexes vulneráveis com âncora `$` e/ou `.match()` em "
+                f"{SCRIPT_PATH.name}: {violations}"
+            ),
+        )
+
+    def test_prereg_and_registry_reject_trailing_newline_non_strict_hex_and_non_f01_json(
+        self,
+    ) -> None:
+        """Testes negativos comportamentais: rejeita `\\n` final, hex permissivo e JSON não-F0.1."""
+        valid_sha256 = "a" * 64
+        valid_git_rev = "b" * 40
+        valid_pubkey = "c" * 64
+        valid_sig = "d" * 128
+        valid_utc = "2026-12-20T12:00:00Z"
+
+        # 1. Regexes ancoradas devem rejeitar '\n' final tanto em .match() quanto em .fullmatch().
+        for regex_name, good_val in (
+            ("SHA256_RE", valid_sha256),
+            ("GIT_REV_RE", valid_git_rev),
+            ("ISO_DATE_RE", "2026-12-20"),
+            ("SEMVER_TAG_RE", "v1.2.3"),
+            ("PREREG_HEX_RE", valid_pubkey),
+            ("PREREG_ISO_UTC_RE", valid_utc),
+        ):
+            pattern = getattr(check_architecture_registry, regex_name)
+            with self.subTest(regex=regex_name):
+                self.assertIsNotNone(pattern.fullmatch(good_val))
+                self.assertIsNone(pattern.match(good_val + "\n"))
+                self.assertIsNone(pattern.fullmatch(good_val + "\n"))
+
+        # 2. _is_valid_nonzero_sha256 rejeita '\n' final, zeros, maiúsculas e whitespace.
+        self.assertTrue(check_architecture_registry._is_valid_nonzero_sha256(valid_sha256))
+        for bad_sha in (
+            valid_sha256 + "\n",
+            "0" * 64,
+            "A" * 64,
+            " " + valid_sha256,
+            valid_sha256 + " ",
+            "a" * 63,
+        ):
+            with self.subTest(bad_sha=bad_sha):
+                self.assertFalse(check_architecture_registry._is_valid_nonzero_sha256(bad_sha))
+
+        # 3. _verify_prereg_ed25519_signature rejeita whitespace / '\n' / maiúsculas em hex e digest.
+        for bad_pk, bad_sig, bad_digest in (
+            (valid_pubkey + "\n", valid_sig, valid_sha256),
+            ("cc " * 32, valid_sig, valid_sha256),
+            (valid_pubkey.upper(), valid_sig, valid_sha256),
+            (valid_pubkey, valid_sig + "\n", valid_sha256),
+            (valid_pubkey, "dd " * 64, valid_sha256),
+            (valid_pubkey, valid_sig, valid_sha256 + "\n"),
+            (valid_pubkey, valid_sig, "0" * 64),
+        ):
+            with self.subTest(bad_ed25519=(bad_pk[:8], bad_sig[:8], bad_digest[:8])):
+                self.assertFalse(
+                    check_architecture_registry._verify_prereg_ed25519_signature(
+                        bad_pk, bad_sig, bad_digest
+                    )
+                )
+
+        # 4. parse_prereg_protocol_manifest rejeita JSON fora da disciplina F0.1 (duplicadas, NFC, NaN/Inf).
+        def _valid_manifest_dict() -> dict[str, object]:
+            payload = {
+                "schema_version": check_architecture_registry.PREREG_PROTOCOL_MANIFEST_SCHEMA,
+                "protocol_id": "acal-f01-test-v1",
+                "status": "locked",
+                "locked_files": {"docs/proto.md": valid_sha256},
+                "supersedes_manifest_sha256": None,
+                "signed_commit_sha": valid_git_rev,
+            }
+            digest = check_architecture_registry.compute_prereg_manifest_digest(payload)
+            return {
+                **payload,
+                "manifest_sha256": digest,
+                "signature": {
+                    "signature_scheme": "cosign-oidc-bundle-v0.3",
+                    "signer_pubkey_hex": valid_pubkey,
+                    "signature_hex": valid_sig,
+                    "signed_at_utc": valid_utc,
+                },
+            }
+
+        base_manifest = _valid_manifest_dict()
+        parsed_ok, violations_ok = check_architecture_registry.parse_prereg_protocol_manifest(
+            json.dumps(base_manifest), "docs/preregistration/ok.prereg.manifest.json"
+        )
+        self.assertIsNotNone(parsed_ok, msg=violations_ok)
+        self.assertEqual(violations_ok, [])
+
+        # 4a. Chaves JSON duplicadas
+        dup_key_raw = (
+            '{"schema_version": "arkhe.prereg.protocol.manifest/v1", '
+            '"protocol_id": "p1", "protocol_id": "p2", "status": "draft", "locked_files": {}}'
+        )
+        parsed_dup, viol_dup = check_architecture_registry.parse_prereg_protocol_manifest(
+            dup_key_raw, "docs/preregistration/dup.prereg.manifest.json"
+        )
+        self.assertIsNone(parsed_dup)
+        self.assertIn(
+            check_architecture_registry.PREREG_MANIFEST_INVALID_JSON,
+            {v.code for v in viol_dup},
+        )
+
+        # 4b. Colisão de chaves após normalização Unicode NFC ("e\u0301" vs "\u00e9")
+        nfc_collision_raw = '{"e\\u0301": 1, "\\u00e9": 2}'
+        parsed_nfc, viol_nfc = check_architecture_registry.parse_prereg_protocol_manifest(
+            nfc_collision_raw, "docs/preregistration/nfc.prereg.manifest.json"
+        )
+        self.assertIsNone(parsed_nfc)
+        self.assertIn(
+            check_architecture_registry.PREREG_MANIFEST_INVALID_JSON,
+            {v.code for v in viol_nfc},
+        )
+
+        # 4c. Constantes JSON não finitas (NaN / Infinity / overflow IEEE-754)
+        for bad_json_literal in ("NaN", "Infinity", "-Infinity", "1e309"):
+            with self.subTest(bad_json_literal=bad_json_literal):
+                raw_non_finite = f'{{"extra": {bad_json_literal}}}'
+                parsed_nf, viol_nf = check_architecture_registry.parse_prereg_protocol_manifest(
+                    raw_non_finite, "docs/preregistration/nf.prereg.manifest.json"
+                )
+                self.assertIsNone(parsed_nf)
+                self.assertIn(
+                    check_architecture_registry.PREREG_MANIFEST_INVALID_JSON,
+                    {v.code for v in viol_nf},
+                )
+
+        # 4d. '\n' final e hex inválido nos campos do manifesto
+        bad_cases = [
+            (
+                "locked_files_newline",
+                lambda m: m["locked_files"].__setitem__("docs/proto.md", valid_sha256 + "\n"),
+                check_architecture_registry.PREREG_MANIFEST_SCHEMA_INVALID,
+            ),
+            (
+                "supersedes_newline",
+                lambda m: m.__setitem__("supersedes_manifest_sha256", valid_sha256 + "\n"),
+                check_architecture_registry.PREREG_MANIFEST_SCHEMA_INVALID,
+            ),
+            (
+                "signed_commit_sha_newline",
+                lambda m: m.__setitem__("signed_commit_sha", valid_git_rev + "\n"),
+                check_architecture_registry.PREREG_MANIFEST_SCHEMA_INVALID,
+            ),
+            (
+                "manifest_sha256_newline",
+                lambda m: m.__setitem__("manifest_sha256", str(m["manifest_sha256"]) + "\n"),
+                check_architecture_registry.PREREG_MANIFEST_DIGEST_MISMATCH,
+            ),
+            (
+                "pubkey_newline",
+                lambda m: m["signature"].__setitem__("signer_pubkey_hex", valid_pubkey + "\n"),
+                check_architecture_registry.PREREG_SIGNATURE_INVALID,
+            ),
+            (
+                "pubkey_odd_hex",
+                lambda m: m["signature"].__setitem__("signer_pubkey_hex", "a" * 63),
+                check_architecture_registry.PREREG_SIGNATURE_INVALID,
+            ),
+            (
+                "sig_newline",
+                lambda m: m["signature"].__setitem__("signature_hex", valid_sig + "\n"),
+                check_architecture_registry.PREREG_SIGNATURE_INVALID,
+            ),
+            (
+                "sig_odd_hex",
+                lambda m: m["signature"].__setitem__("signature_hex", "d" * 65),
+                check_architecture_registry.PREREG_SIGNATURE_INVALID,
+            ),
+            (
+                "signed_at_utc_newline",
+                lambda m: m["signature"].__setitem__("signed_at_utc", valid_utc + "\n"),
+                check_architecture_registry.PREREG_SIGNATURE_INVALID,
+            ),
+        ]
+        for case_name, mutator, expected_code in bad_cases:
+            with self.subTest(case=case_name):
+                mutated = json.loads(json.dumps(base_manifest))
+                mutator(mutated)
+                parsed_bad, viol_bad = check_architecture_registry.parse_prereg_protocol_manifest(
+                    json.dumps(mutated), f"docs/preregistration/{case_name}.prereg.manifest.json"
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn(expected_code, {v.code for v in viol_bad}, msg=viol_bad)
+
+        # 5. Delegação SSOT a f01_jcs_core quando disponível e paridade em modo fallback standalone.
+        self.assertIsNotNone(
+            getattr(check_architecture_registry, "_F01_JCS_CORE", None),
+            msg="Quando f01_jcs_core está disponível no repositório, check_architecture_registry deve delegar ao SSOT.",
+        )
+        for fn_name in (
+            "strict_json_loads",
+            "is_strict_hex",
+            "is_strict_sha256_hex",
+            "parse_strict_hex_bytes",
+        ):
+            fn = getattr(check_architecture_registry, fn_name, None)
+            self.assertIsNotNone(fn, msg=f"Helper F0.1 ausente: {fn_name}")
+            self.assertTrue(
+                fn.__module__.endswith("f01_jcs_core"),
+                msg=f"{fn_name} deve delegar a f01_jcs_core, obtido {fn.__module__!r}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            standalone_copy = Path(tmp) / "check_architecture_registry.py"
+            standalone_copy.write_bytes(SCRIPT_PATH.read_bytes())
+            probe_code = (
+                "import importlib.util, sys\n"
+                "sys.meta_path.insert(0, type('BlockArkhe', (), {\n"
+                "    'find_spec': staticmethod(lambda name, *a, **kw: (_ for _ in ()).throw(ImportError('blocked')) if name.startswith('arkhe_runtime') else None)\n"
+                "})())\n"
+                f"spec = importlib.util.spec_from_file_location('standalone_reg', {str(standalone_copy)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['standalone_reg'] = mod\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert mod._F01_JCS_CORE is None, 'esperado modo fallback standalone'\n"
+                "assert not mod._is_valid_nonzero_sha256('a' * 64 + '\\n')\n"
+                "assert not mod._is_valid_nonzero_sha256('0' * 64)\n"
+                "assert mod._is_valid_nonzero_sha256('a' * 64)\n"
+                "assert not mod._verify_prereg_ed25519_signature('c' * 64 + '\\n', 'd' * 128, 'a' * 64)\n"
+                "p_dup, v_dup = mod.parse_prereg_protocol_manifest('{\"a\":1,\"a\":2}', 'm.json')\n"
+                "assert p_dup is None and any(v.code == mod.PREREG_MANIFEST_INVALID_JSON for v in v_dup)\n"
+                "p_nfc, v_nfc = mod.parse_prereg_protocol_manifest('{\"e\\\\u0301\":1,\"\\\\u00e9\":2}', 'm.json')\n"
+                "assert p_nfc is None and any(v.code == mod.PREREG_MANIFEST_INVALID_JSON for v in v_nfc)\n"
+                "p_nan, v_nan = mod.parse_prereg_protocol_manifest('{\"x\":NaN}', 'm.json')\n"
+                "assert p_nan is None and any(v.code == mod.PREREG_MANIFEST_INVALID_JSON for v in v_nan)\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", probe_code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+
+_DIGEST_REGEX_NAME_TOKENS: tuple[str, ...] = ("SHA", "HEX", "DIGEST", "REV")
+
+
+def _ast_pattern_has_unescaped_dollar_anchor(pattern: str) -> bool:
+    """Retorna True se o padrão regex termina com âncora `$` não escapada."""
+    if not pattern.endswith("$"):
+        return False
+    backslashes = 0
+    idx = len(pattern) - 2
+    while idx >= 0 and pattern[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return (backslashes % 2) == 0
+
+
+def _ast_extract_str_pattern(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _ast_extract_str_pattern(node.left)
+        right = _ast_extract_str_pattern(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _ast_flags_has_multiline(flags_node: ast.AST | None, re_aliases: set[str]) -> bool:
+    if flags_node is None:
+        return False
+    for sub in ast.walk(flags_node):
+        if (
+            isinstance(sub, ast.Attribute)
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id in re_aliases
+            and sub.attr in {"MULTILINE", "M"}
+        ):
+            return True
+        if isinstance(sub, ast.Name) and sub.id in {"MULTILINE", "M"}:
+            return True
+    return False
+
+
+def _ast_extract_dollar_compile_pattern(
+    call: ast.Call,
+    re_aliases: set[str],
+    compile_aliases: set[str],
+) -> str | None:
+    is_re_compile = (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id in re_aliases
+        and call.func.attr == "compile"
+    ) or (isinstance(call.func, ast.Name) and call.func.id in compile_aliases)
+    if not is_re_compile:
+        return None
+    pattern_arg: ast.AST | None = call.args[0] if call.args else None
+    flags_arg: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
+    for kw in call.keywords:
+        if kw.arg == "pattern" and pattern_arg is None:
+            pattern_arg = kw.value
+        elif kw.arg == "flags":
+            flags_arg = kw.value
+    if pattern_arg is None or _ast_flags_has_multiline(flags_arg, re_aliases):
+        return None
+    pat = _ast_extract_str_pattern(pattern_arg)
+    if pat is not None and _ast_pattern_has_unescaped_dollar_anchor(pat):
+        return pat
+    return None
+
+
+def _find_unsafe_regex_dollar_match_in_source(
+    source: str,
+    *,
+    filename: str = "<unknown>",
+) -> list[tuple[int, str]]:
+    """Guarda AST: detecta regexes com âncora `$` combinadas com `.match()` e regexes de digest/SHA com `$` ou `.match()`."""
+    tree = ast.parse(source, filename=filename)
+    re_aliases: set[str] = {"re"}
+    compile_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "re":
+                    re_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "re":
+            for alias in node.names:
+                if alias.name == "compile":
+                    compile_aliases.add(alias.asname or alias.name)
+
+    dollar_vars: dict[str, int] = {}
+    digest_regex_vars: dict[str, int] = {}
+    hits: list[tuple[int, str]] = []
+
+    for node in ast.walk(tree):
+        var_name: str | None = None
+        call_node: ast.Call | None = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+        ):
+            var_name = node.targets[0].id
+            call_node = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Call)
+        ):
+            var_name = node.target.id
+            call_node = node.value
+        if var_name is None or call_node is None:
+            continue
+
+        is_re_compile = (
+            isinstance(call_node.func, ast.Attribute)
+            and isinstance(call_node.func.value, ast.Name)
+            and call_node.func.value.id in re_aliases
+            and call_node.func.attr == "compile"
+        ) or (isinstance(call_node.func, ast.Name) and call_node.func.id in compile_aliases)
+        if not is_re_compile:
+            continue
+
+        pat = _ast_extract_dollar_compile_pattern(call_node, re_aliases, compile_aliases)
+        upper_name = var_name.upper()
+        is_digest_var = any(tok in upper_name for tok in _DIGEST_REGEX_NAME_TOKENS)
+        if is_digest_var:
+            digest_regex_vars[var_name] = node.lineno
+            if pat is not None:
+                hits.append((node.lineno, f"digest-regex-dollar-anchor:{var_name}"))
+        if pat is not None:
+            dollar_vars[var_name] = node.lineno
+
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "match"
+        ):
+            continue
+        target = node.func.value
+        if isinstance(target, ast.Name):
+            if target.id in dollar_vars:
+                hits.append(
+                    (node.lineno, f"regex-dollar-match:{target.id}@L{dollar_vars[target.id]}")
+                )
+            elif target.id in digest_regex_vars:
+                hits.append(
+                    (node.lineno, f"digest-regex-match:{target.id}@L{digest_regex_vars[target.id]}")
+                )
+        elif isinstance(target, ast.Call):
+            if _ast_extract_dollar_compile_pattern(target, re_aliases, compile_aliases) is not None:
+                hits.append((node.lineno, "regex-dollar-match:inline"))
+
+    hits.sort()
+    return hits
 
 
 def test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry() -> None:
@@ -3888,6 +4356,20 @@ def test_lmcache_registry_contract_and_fail_closed_guards() -> None:
     CheckArchitectureRegistryTests(
         "test_lmcache_registry_contract_and_fail_closed_guards"
     ).test_lmcache_registry_contract_and_fail_closed_guards()
+
+
+def test_ast_guard_forbids_dollar_anchor_match_in_check_architecture_registry() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_ast_guard_forbids_dollar_anchor_match_in_check_architecture_registry"
+    ).test_ast_guard_forbids_dollar_anchor_match_in_check_architecture_registry()
+
+
+def test_prereg_and_registry_reject_trailing_newline_non_strict_hex_and_non_f01_json() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_prereg_and_registry_reject_trailing_newline_non_strict_hex_and_non_f01_json"
+    ).test_prereg_and_registry_reject_trailing_newline_non_strict_hex_and_non_f01_json()
 
 
 if __name__ == "__main__":

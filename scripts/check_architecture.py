@@ -248,9 +248,9 @@ ADR_SCOPE_DIRS = {
     "P2P": "p2p/docs/adr",
     "VERIF": "verification/docs/ADR",
     "GOV": "governance/arkhe-governance/docs",
-    "PIX": "integration/arkhe-pix/docs/adr",
-    "KYA": "integration/arkhe-kya/docs/adr",
-    "ENT": "arkhe-enterprise/specs/adr",
+    "PIX": "integrations/arkhe-pix/docs/adr",
+    "KYA": "integrations/arkhe-kya/docs/adr",
+    "ENT": "apps/arkhe-enterprise/docs/specs/adr",
 }
 VALID_ADR_STATUSES = frozenset(
     {
@@ -2036,7 +2036,6 @@ RUST_CRATE_ROOTS = (
     "orchestration",
     "storage",
     "verification",
-    "integration",
     "integrations",
     "barrier",
     "state",
@@ -2049,6 +2048,7 @@ RUST_CRATE_ROOTS = (
     "firmware",
     "packaging",
     "python",
+    "examples",
     "fuzz",
 )
 
@@ -3177,10 +3177,12 @@ def main():
     )
     for path in ["storage/sql/Cargo.toml", "verification/Cargo.toml"]:
         check(not (ROOT / path).exists(), "obsolete nested workspace: " + path)
+    excluded_node_packages = _pnpm_workspace_excluded_packages(ROOT)
     discovered_nodes = {
         p.parent.relative_to(ROOT).as_posix()
         for base in ["apps", "integrations"]
         for p in (ROOT / base).glob("*/package.json")
+        if p.parent.relative_to(ROOT).as_posix() not in excluded_node_packages
     }
     check(
         discovered_nodes == set(architecture["node_packages"]),
@@ -3248,6 +3250,8 @@ def main():
     errors.extend(check_slo_budgets_parity(ROOT))
     errors.extend(check_adr_catalog(ROOT))
     errors.extend(check_verify_wasm_strict_json_boundary(ROOT))
+    errors.extend(check_root_topology(ROOT, architecture))
+    errors.extend(check_root_files_allowlist(ROOT))
     if errors:
         for error in errors:
             print("FAIL " + error)
@@ -3255,6 +3259,85 @@ def main():
     print(
         f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {total_migrations} immutable migrations; historical and packaged boundaries preserved"
     )
+
+
+ALLOWED_ROOT_FILES = frozenset(
+    {
+        ".dockerignore",
+        ".env.example",
+        ".git-blame-ignore-revs",
+        ".gitattributes",
+        ".gitignore",
+        ".gitmodules",
+        ".lighthouserc.json",
+        ".npmrc",
+        ".pre-commit-config.yaml",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "Cargo.lock",
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSING.md",
+        "MANIFEST.sha256",
+        "Makefile",
+        "README.md",
+        "architecture-registry.toml",
+        "arkhe-chain.properties",
+        "deny.toml",
+        "design.md",
+        "docker-compose.yml",
+        "dvc.yaml",
+        "genesis.md",
+        "golden-vectors-v1.json",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "pyproject.toml",
+        "rust-toolchain.toml",
+        "uv.lock",
+    }
+)
+FORBIDDEN_ROOT_EXTENSIONS = frozenset({".pdf", ".png", ".zip", ".py"})
+DATED_ROOT_REPORT_RE = re.compile(r"(?:\b\d{4}-\d{2}-\d{2}\b|\b20\d{6}\b)")
+
+
+def check_root_files_allowlist(root: Path = ROOT) -> list[str]:
+    """Fail closed when loose files (.pdf, .png, .zip, .py, dated reports, or non-allowlisted files) appear in repo root."""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return [f"root allowlist: diretório raiz inexistente: {root_path}"]
+
+    errors: list[str] = []
+    for entry in sorted(root_path.iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        name = entry.name
+        if name in ALLOWED_ROOT_FILES:
+            continue
+        suffix = entry.suffix.lower()
+        if suffix == ".pdf":
+            errors.append(
+                f"root allowlist: documento .pdf avulso proibido na raiz '{name}' (mover para docs/audits/ ou docs/)"
+            )
+        elif suffix in {".png", ".zip"}:
+            errors.append(
+                f"root allowlist: artefato visual/bundle '{suffix}' avulso proibido na raiz '{name}' (mover para design/ ou docs/audits/)"
+            )
+        elif suffix == ".py":
+            errors.append(
+                f"root allowlist: script .py avulso proibido na raiz '{name}' (mover para scripts/)"
+            )
+        elif DATED_ROOT_REPORT_RE.search(name):
+            errors.append(
+                f"root allowlist: relatório datado avulso proibido na raiz '{name}' (mover para docs/audits/)"
+            )
+        else:
+            errors.append(
+                f"root allowlist: arquivo avulso não permitido na raiz '{name}' (mover para pasta canônica apropriada)"
+            )
+    return errors
 
 
 def check_verify_wasm_strict_json_boundary(root: Path) -> list[str]:
@@ -3310,6 +3393,96 @@ def check_verify_wasm_strict_json_boundary(root: Path) -> list[str]:
                 errors.append(
                     f"verify-wasm F0.1 boundary: uso direto proibido de serde_json::from_str/from_slice fora de #[cfg(test)] em {rel_path}:{line_no}"
                 )
+
+    return errors
+
+
+EPHEMERAL_ROOT_DIRS = frozenset(
+    {
+        "target",
+        "node_modules",
+        "__pycache__",
+        "dist",
+        "build",
+        "out",
+        "cache",
+        "TestResults",
+    }
+)
+
+
+def _pnpm_workspace_excluded_packages(root: Path) -> set[str]:
+    """Extrai exclusões explícitas ('!caminho') de pnpm-workspace.yaml."""
+    ws_file = root / "pnpm-workspace.yaml"
+    if not ws_file.is_file():
+        return set()
+    excluded: set[str] = set()
+    in_packages = False
+    for raw_line in ws_file.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            in_packages = stripped == "packages:"
+            continue
+        if in_packages and stripped.startswith("-"):
+            item = stripped[1:].strip().strip('"').strip("'")
+            if item.startswith("!"):
+                excluded.add(item[1:].rstrip("/"))
+    return excluded
+
+
+def check_root_topology(root: Path, architecture: dict) -> list[str]:
+    """Garante fail-closed que diretórios legados não reapareçam na raiz e que a topologia siga root_topology."""
+    errors: list[str] = []
+    topology = architecture.get("root_topology")
+    if not isinstance(topology, dict):
+        return ["root_topology ausente ou inválido em config/architecture.json"]
+
+    canonical = topology.get("canonical_root_dirs")
+    forbidden_dirs = topology.get("forbidden_root_dirs")
+    forbidden_prefixes = topology.get("forbidden_root_prefixes")
+    forbidden_legacy_paths = topology.get("forbidden_legacy_paths", [])
+
+    if not isinstance(canonical, list) or not canonical:
+        errors.append("root_topology.canonical_root_dirs deve ser uma lista não vazia")
+        return errors
+    if not isinstance(forbidden_dirs, list) or not isinstance(forbidden_prefixes, list):
+        errors.append(
+            "root_topology.forbidden_root_dirs e forbidden_root_prefixes devem ser listas"
+        )
+        return errors
+
+    canonical_set = set(canonical)
+    forbidden_set = set(forbidden_dirs)
+
+    overlap = sorted(canonical_set & forbidden_set)
+    if overlap:
+        errors.append(
+            "root_topology: diretórios simultaneamente canônicos e proibidos: " + ", ".join(overlap)
+        )
+
+    for name in sorted(forbidden_set):
+        if (root / name).exists():
+            errors.append(f"root_topology: diretório legado proibido presente na raiz: {name}/")
+
+    for rel_path in forbidden_legacy_paths:
+        if (root / rel_path).exists():
+            errors.append(f"root_topology: caminho legado proibido presente: {rel_path}")
+
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        name = entry.name
+        if name.startswith(".") or name in EPHEMERAL_ROOT_DIRS:
+            continue
+        if any(name.startswith(prefix) for prefix in forbidden_prefixes):
+            errors.append(f"root_topology: diretório raiz com prefixo legado proibido: {name}/")
+            continue
+        if name not in forbidden_set and name not in canonical_set:
+            errors.append(
+                f"root_topology: diretório raiz fora da lista canônica em config/architecture.json: {name}/"
+            )
 
     return errors
 

@@ -18,20 +18,20 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 CANONICAL_CHAIN_REPO_URL = "https://github.com/rafael-arkhe/arkhe-chain"
-CANONICAL_PROTO_CRATE_RELPATH = "integration/arkhe-federation-proto"
+CANONICAL_PROTO_CRATE_RELPATH = "integrations/arkhe-federation-proto"
 CANONICAL_PROTO_CONTRACT_PATHS: tuple[str, ...] = (
-    "integration/arkhe-federation-proto/proto",
-    "integration/arkhe-federation-proto/src",
+    "integrations/arkhe-federation-proto/proto",
+    "integrations/arkhe-federation-proto/src",
 )
 CANONICAL_PROTO_MANIFEST_PATHS: tuple[str, ...] = (
-    "integration/arkhe-federation-proto/Cargo.toml",
+    "integrations/arkhe-federation-proto/Cargo.toml",
 )
 PIN_DRIFT_REASON_PROTO_CONTRACT = "proto_contract_pin_drift"
 PIN_DRIFT_REASON_MANIFEST = "manifest_dependency_pin_drift"
 CANONICAL_PROTO_RELPATH = (
-    "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+    "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
 )
-CANONICAL_BUF_YAML_RELPATH = "integration/arkhe-federation-proto/buf.yaml"
+CANONICAL_BUF_YAML_RELPATH = "integrations/arkhe-federation-proto/buf.yaml"
 CANONICAL_OOD_HARNESS_CONTRACT_RELPATH = "deploy/federation/ood-eval-harness-contract.v1.json"
 QUADRATIC_OOD_HARNESS_CONTRACT_CANDIDATES: tuple[str, ...] = (
     "deploy/federation/ood-eval-harness-contract.v1.json",
@@ -258,6 +258,46 @@ def loads_strict_json_object(
             reason=STRICT_JSON_REASON_NON_OBJECT_ROOT,
         )
     return parsed
+
+
+def is_non_degenerate_sha256_hex(value: Any) -> bool:
+    """Valida digest SHA-256 hexadecimal minúsculo de 64 caracteres não degenerado.
+
+    Rejeita valores fora de `\\A[0-9a-f]{64}\\Z` (incluindo espaços e `\\n`/`\\r`)
+    e digests compostos por um único caractere repetido (`len(set(value)) <= 1`,
+    como `'0' * 64`, `'a' * 64` e `'f' * 64`).
+    """
+    if not isinstance(value, str) or SHA256_HEX_RE.fullmatch(value) is None:
+        return False
+    return len(set(value)) > 1
+
+
+def validate_strict_repo_relative_path(raw_path: Any, repo_root: Path) -> tuple[bool, str]:
+    """Valida caminho estrito relativo à raiz do repositório em modo fail-closed.
+
+    Rejeita strings vazias, whitespace inicial/final (`raw != raw.strip()`),
+    quebras de linha (`\\n`/`\\r`), caminhos absolutos, separador `\\\\`, `..`
+    e qualquer resolução que escape de `repo_root`.
+
+    Retorna `(True, raw_path)` quando válido ou `(False, reason)` em caso de rejeição.
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False, "empty"
+    if raw_path != raw_path.strip() or "\n" in raw_path or "\r" in raw_path:
+        return False, "whitespace_or_newline"
+    if "\\" in raw_path or raw_path.startswith("/") or ":" in raw_path.split("/", 1)[0]:
+        return False, "path_traversal"
+
+    rel = Path(raw_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return False, "path_traversal"
+
+    resolved_root = repo_root.resolve()
+    candidate = (resolved_root / rel).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        return False, "path_traversal"
+
+    return True, raw_path
 
 
 def canonicalize_nfc_jcs(value: Any) -> str:
@@ -790,7 +830,7 @@ def resolve_canonical_proto_sha(
     *,
     paths: tuple[str, ...] | None = None,
 ) -> str:
-    """Resolve o commit canônico mais recente para `paths` (ou `integration/arkhe-federation-proto`) em `arkhe-chain`."""
+    """Resolve o commit canônico mais recente para `paths` (ou `integrations/arkhe-federation-proto`) em `arkhe-chain`."""
     target_paths = paths if paths else (CANONICAL_PROTO_CRATE_RELPATH,)
     try:
         proc = subprocess.run(
@@ -1606,7 +1646,7 @@ def validate_ood_hold_state_contract(
                 reexport_block = lib_rs_content[pb_start.end() : idx - 1]
         if not reexport_block or not re.search(r"\bOodHoldState\b", reexport_block):
             errors.append(
-                "OodHoldState must be re-exported from pb in integration/arkhe-federation-proto/src/lib.rs"
+                "OodHoldState must be re-exported from pb in integrations/arkhe-federation-proto/src/lib.rs"
             )
 
     return errors
@@ -2000,7 +2040,7 @@ def validate_federation_contract(
     """Substitui a checagem parcial de protos pela validação completa (Protobuf + HarnessContractParity)."""
     errors: list[str] = []
     chain_proto = chain_dir / CANONICAL_PROTO_RELPATH
-    chain_proto_lib_rs = chain_dir / "integration/arkhe-federation-proto/src/lib.rs"
+    chain_proto_lib_rs = chain_dir / "integrations/arkhe-federation-proto/src/lib.rs"
 
     if chain_proto.is_file():
         content = chain_proto.read_text(encoding="utf-8")
@@ -2098,14 +2138,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-canonical-sha",
         default=None,
-        help="Override minimum canonical commit SHA for integration/arkhe-federation-proto",
+        help="Override minimum canonical commit SHA for integrations/arkhe-federation-proto",
     )
     parser.add_argument(
         "--strict-manifest-pins",
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Treat manifest/dependency-only pin drift in integration/arkhe-federation-proto/Cargo.toml "
+            "Treat manifest/dependency-only pin drift in integrations/arkhe-federation-proto/Cargo.toml "
             "as a blocking error (default: enabled for release CI; pass --no-strict-manifest-pins "
             "to downgrade manifest-only drift to a warning while keeping proto/API contract drift blocking)."
         ),
@@ -2203,7 +2243,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     chain_proto = (
-        chain_dir / "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+        chain_dir / "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
     )
 
     errors: list[str] = []

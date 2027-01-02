@@ -1,0 +1,15 @@
+{
+  "package": "@arkhe/ui",
+  "version": "0.1.1+72e0678a9bea",
+  "sourceRepo": "rafael-arkhe/arkhe",
+  "sourceCommit": "72e0678a9bea75ce1cded7d0b1f29a86f3c8c615",
+  "tarball": "arkhe-ui-0.1.1.tgz",
+  "sha256": "40075170ba9e87640f109c2cbe730874fd96f9ae4e5fc0234ed2f79cf0e0ab7f",
+  "requiredElementSymbols": [
+    "deriveArkheAgiOperationalProfile",
+    "p2p-connected",
+    "recovery-mode",
+    "ARKHE_AGI_OPERATIONAL_PROFILES",
+    "showModal"
+  ]
+}

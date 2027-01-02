@@ -686,13 +686,34 @@ def test_load_a3_lean_convexity_proof_rejects_admit_and_nested_comment_bypass(
 
 
 def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
-    """Regressão AST F0.1: proíbe json.loads/load nu e json.dumps/dump sem allow_nan=False nas fronteiras."""
+    """Regressão AST F0.1 / python -O: proíbe assert, json.loads sem travas F0.1 e json.dumps sem allow_nan=False."""
     import ast
 
     runtime_pkg = Path(__file__).resolve().parents[1] / "arkhe_runtime"
     boundary_modules = (
         runtime_pkg / "http_egress.py",
         runtime_pkg / "bridge_worker.py",
+        *sorted(runtime_pkg.glob("aaca_*.py")),
+        runtime_pkg / "ag8_neural_rl_gate.py",
+        runtime_pkg / "aema_p30_primitives.py",
+        runtime_pkg / "local_testing_authority.py",
+        runtime_pkg / "trajectory_risk_audit.py",
+        runtime_pkg / "wormgraph_client.py",
+        *sorted((runtime_pkg / "ledger_v0616").glob("*.py")),
+    )
+    required_modules = {
+        runtime_pkg / "aaca_f02_verifier.py",
+        runtime_pkg / "aaca_formal_bridge.py",
+        runtime_pkg / "aaca_est001_adversarial_runner.py",
+        runtime_pkg / "aaca_calibration_conformal.py",
+        runtime_pkg / "ag8_neural_rl_gate.py",
+        runtime_pkg / "aema_p30_primitives.py",
+        runtime_pkg / "local_testing_authority.py",
+        runtime_pkg / "trajectory_risk_audit.py",
+        runtime_pkg / "wormgraph_client.py",
+    }
+    assert required_modules.issubset(set(boundary_modules)), (
+        f"Módulos obrigatórios ausentes da guarda AST F0.1: {required_modules - set(boundary_modules)}"
     )
 
     violations: list[str] = []
@@ -718,6 +739,12 @@ def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
 
         rel_path = module_path.relative_to(runtime_pkg.parent)
         for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: ast.Assert proibido em produção (removido por python -O); "
+                    "use validação explícita fail-closed (ValueError/IntegrityError)"
+                )
+                continue
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
@@ -728,9 +755,21 @@ def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
                 and func.attr in {"loads", "load"}
             ) or (isinstance(func, ast.Name) and func.id in loads_aliases)
             if is_loads:
-                violations.append(
-                    f"{rel_path}:{node.lineno}: json.loads/load nu proibido; use strict_json_loads (F0.1)"
+                has_parse_constant = any(
+                    kw.arg == "parse_constant"
+                    and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                    for kw in node.keywords
                 )
+                has_object_pairs_hook = any(
+                    kw.arg == "object_pairs_hook"
+                    and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                    for kw in node.keywords
+                )
+                if not (has_parse_constant and has_object_pairs_hook):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: json.loads/load sem travas F0.1 "
+                        "(parse_constant + object_pairs_hook); use strict_json_loads"
+                    )
                 continue
 
             is_dumps = (

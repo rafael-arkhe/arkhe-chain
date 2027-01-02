@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
@@ -252,6 +253,7 @@ def test_ibm_and_azure_qpu_stubs_fail_closed_without_credentials_and_validate_wr
         )
 
 
+@pytest.mark.quantum
 def test_qiskit_and_aer_adapters_emit_validated_envelopes() -> None:
     qiskit = pytest.importorskip("qiskit")
     from arkhe_rf.qpe_estimator import run_qpe
@@ -874,11 +876,12 @@ def test_codesign_budget_negative_vectors_fail_closed(
         validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
 
 
+@pytest.mark.quantum
 def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() -> None:
     """Teste consumidor: adaptadores, QPE e pipeline QML em arkhe-rf emitem QG-2/QNT-08 válido."""
+    qiskit = pytest.importorskip("qiskit")
+    qiskit_aer_noise = pytest.importorskip("qiskit_aer.noise")
     import numpy as np
-    from qiskit import QuantumCircuit
-    from qiskit_aer.noise import NoiseModel, depolarizing_error
 
     from arkhe_rf.qpe_estimator import run_qpe, run_qpe_with_plasma_noise
     from arkhe_rf.quantum_envelope import (
@@ -890,13 +893,13 @@ def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() 
     from arkhe_rf.quantum_pipeline import QuantumSVMPipeline, VQClassifier
 
     schema_validator = jsonschema.Draft202012Validator(_load_schema())
-    qc = QuantumCircuit(2, 2)
+    qc = qiskit.QuantumCircuit(2, 2)
     qc.h(0)
     qc.cx(0, 1)
     qc.measure([0, 1], [0, 1])
 
-    noise = NoiseModel()
-    noise.add_all_qubit_quantum_error(depolarizing_error(0.01, 1), ["h", "x"])
+    noise = qiskit_aer_noise.NoiseModel()
+    noise.add_all_qubit_quantum_error(qiskit_aer_noise.depolarizing_error(0.01, 1), ["h", "x"])
 
     _, env_sv = StatevectorSamplerAdapter().run(qc, shots=64, seed=7)
     _, env_aer = AerSimulatorAdapter(noise_model=noise, calibration_timestamp="2026-12-30T12:00:00Z").run(
@@ -928,3 +931,99 @@ def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() 
         assert env["payload"]["timing_breakdown"]["T_total"] >= 0.0
         assert env["payload"]["codesign_budget"]["physical_qubits"] >= 1
         assert env["payload"]["codesign_budget"]["logical_qubits"] >= 1
+
+
+def test_optional_qiskit_imports_use_importorskip() -> None:
+    """Contrato do perfil leve (`arkhe-rf-tests`): `qiskit`/`qiskit_aer` só via `pytest.importorskip`."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    direct_imports: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".", 1)[0] in {"qiskit", "qiskit_aer"}:
+                    direct_imports.append(f"linha {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".", 1)[0] in {"qiskit", "qiskit_aer"}:
+                direct_imports.append(f"linha {node.lineno}: from {node.module} import ...")
+    assert not direct_imports, (
+        "Imports diretos de qiskit/qiskit_aer quebram o perfil leve `arkhe-rf-tests`; "
+        f"use `pytest.importorskip(...)`: {direct_imports}"
+    )
+
+
+# ----------------- paridade F0.1 / RFC 3339 ASCII / surrogates ------------
+
+
+def test_rejects_nfc_colliding_keys_in_payload_f01() -> None:
+    """Paridade F0.1 Python↔Rust: colisão de chaves JSON após normalização NFC falha fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+    )
+
+    env = _valid_envelope()
+    env["payload"] = {"caf\u00e9": 1, "cafe\u0301": 2}
+    _resign(env)
+    raw_json = json.dumps(env, ensure_ascii=False)
+
+    with pytest.raises(QuantumEnvelopeError, match="NFC"):
+        parse_quantum_envelope_json(raw_json, schema_path=SCHEMA_PATH)
+
+
+def test_rejects_non_ascii_unicode_digits_in_rfc3339_timestamps(tmp_path: Path) -> None:
+    """Paridade Python↔Rust e JSON Schema: dígitos Unicode não-ASCII em RFC 3339 falham fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    arabic_indic_ts = "٢٠٢٧-٠١-٠٢T١٢:٠٠:٠٠Z"
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    absent_schema = tmp_path / "absent-schema.json"
+
+    # 1. calibration_timestamp com dígitos arábicos-índicos
+    bad_cal = _valid_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        noise_model_applied=True,
+        calibration_timestamp=arabic_indic_ts,
+    )
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(bad_cal)
+    with pytest.raises(QuantumEnvelopeError, match="calibration_timestamp"):
+        validate_quantum_execution_envelope(bad_cal, schema_path=absent_schema)
+    with pytest.raises(QuantumEnvelopeError, match="calibration_timestamp"):
+        parse_quantum_envelope_json(json.dumps(bad_cal, ensure_ascii=False), schema_path=SCHEMA_PATH)
+
+    # 2. provenance_signature.signed_at com dígitos arábicos-índicos
+    bad_signed = _valid_envelope()
+    bad_signed["provenance_signature"]["signed_at"] = arabic_indic_ts
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(bad_signed)
+    with pytest.raises(QuantumEnvelopeError, match="signed_at"):
+        validate_quantum_execution_envelope(bad_signed, schema_path=absent_schema)
+    with pytest.raises(QuantumEnvelopeError, match="signed_at"):
+        parse_quantum_envelope_json(json.dumps(bad_signed, ensure_ascii=False), schema_path=SCHEMA_PATH)
+
+
+def test_rejects_lone_surrogate_with_typed_quantum_envelope_error() -> None:
+    """Paridade Python↔Rust: lone surrogate `\\ud800` levanta QuantumEnvelopeError, nunca UnicodeEncodeError."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    base = _valid_envelope()
+    base["payload"] = {"marker": "__SURROGATE_PLACEHOLDER__"}
+    _resign(base)
+    raw_with_surrogate = json.dumps(base).replace("__SURROGATE_PLACEHOLDER__", "\\ud800")
+
+    with pytest.raises(QuantumEnvelopeError, match="surrogate"):
+        parse_quantum_envelope_json(raw_with_surrogate, schema_path=SCHEMA_PATH)
+
+    direct_env = _valid_envelope()
+    direct_env["payload"] = {"marker": "\ud800"}
+    with pytest.raises(QuantumEnvelopeError, match="surrogate"):
+        validate_quantum_execution_envelope(direct_env, schema_path=SCHEMA_PATH)

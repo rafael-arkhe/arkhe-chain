@@ -1,0 +1,11 @@
+[package]
+name = "arkhe-containers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Registro determinístico fail-closed de perfis de sandbox multi-runtime (Podman, gVisor, runwasi, Firecracker) sem herança implícita de qualificação (A01)"
+
+[dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

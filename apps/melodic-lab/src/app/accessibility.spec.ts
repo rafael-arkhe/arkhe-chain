@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import type { ArkheAgiTopBarElement } from '@arkhe/ui/elements';
 import { vi } from 'vitest';
 import { App } from './app';
 import { AudioPlayerBar } from './components/audio-player-bar';
@@ -582,6 +583,38 @@ describe('Melodic Lab Accessibility', () => {
       );
       expect(customTitle).toBeTruthy();
       expect(customTitle?.textContent).toContain('Comparador Melódico Personalizado');
+    });
+  });
+
+  describe('AGI Epistemic Top Bar (@arkhe/ui/elements) in Header', () => {
+    it('renders <arkhe-agi-top-bar> in browser-outbound mode with derived fail-closed operational profile and accessible region', async () => {
+      await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
+      const fixture = TestBed.createComponent(Header);
+      fixture.detectChanges();
+
+      const topBar = (fixture.nativeElement as HTMLElement).querySelector<ArkheAgiTopBarElement>(
+        'arkhe-agi-top-bar[data-testid="melodic-agi-top-bar"]',
+      );
+      expect(topBar).toBeTruthy();
+      expect(topBar?.getAttribute('node-mode')).toBe('browser-outbound');
+      expect(topBar?.nodeMode).toBe('browser-outbound');
+      expect(topBar?.tauState).toBe('HOLD');
+      expect(topBar?.freezeGateStatus).toBe('NOT_AUTHORIZED');
+      expect(topBar?.bitllmHealth).toBe('OFFLINE');
+      expect(topBar?.operationalProfile).toBe('DEGRADED');
+      expect(topBar?.isAuthorityLocked).toBe(true);
+
+      const region = topBar?.shadowRoot?.querySelector('section[role="region"]');
+      expect(region?.getAttribute('aria-label')).toBe('Barra epistêmica AGI do Melodic Lab');
+      expect(region?.getAttribute('data-node-mode')).toBe('browser-outbound');
+      expect(region?.getAttribute('data-operational-profile')).toBe('DEGRADED');
+      expect(
+        topBar?.shadowRoot?.querySelector('[data-testid="agi-top-bar-node-mode"]')?.textContent,
+      ).toBe('Browser Node · Somente Saída');
+      expect(
+        topBar?.shadowRoot?.querySelector('[data-testid="agi-top-bar-operational-profile"]')
+          ?.textContent,
+      ).toBe('Perfil: DEGRADED');
     });
   });
 });
