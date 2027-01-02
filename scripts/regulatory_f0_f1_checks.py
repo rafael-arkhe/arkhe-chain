@@ -19,10 +19,10 @@ commands = [
         ROOT,
         ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
     ),
-    ("pix-tests", ROOT / "integration/arkhe-pix", ["cargo", "test", "--workspace", "--locked"]),
+    ("pix-tests", ROOT / "integrations/arkhe-pix", ["cargo", "test", "--workspace", "--locked"]),
     (
         "pix-clippy",
-        ROOT / "integration/arkhe-pix",
+        ROOT / "integrations/arkhe-pix",
         ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
     ),
     (
@@ -88,9 +88,9 @@ report["source_sha256"] = {
         "orchestration/arkhe-runtime/src/http_routes.rs",
         "orchestration/arkhe-runtime/tests/http_versioning.rs",
         "evidence/arkhe-wormgraph/src/retention.rs",
-        "integration/arkhe-pix/crates/arkhe-pix-bcb/src/certificates.rs",
-        "integration/arkhe-pix/crates/arkhe-pix-bcb/src/lib.rs",
-        "integration/arkhe-pix/crates/arkhe-pix-bcb/tests/certificates.rs",
+        "integrations/arkhe-pix/crates/arkhe-pix-bcb/src/certificates.rs",
+        "integrations/arkhe-pix/crates/arkhe-pix-bcb/src/lib.rs",
+        "integrations/arkhe-pix/crates/arkhe-pix-bcb/tests/certificates.rs",
         "scripts/regulatory_f0_f1_live.py",
         "scripts/regulatory_f0_f1_checks.py",
     ]

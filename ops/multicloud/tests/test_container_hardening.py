@@ -660,7 +660,7 @@ class ContainerHardeningTests(unittest.TestCase):
     def test_discover_dockerfiles_excludes_ignored_dirs_and_finds_repo_dockerfiles(self) -> None:
         discovered = _discover_dockerfiles()
         self.assertIn(
-            "integration/arkhe-crm-bridge/receipt-receiver/deploy/Dockerfile",
+            "integrations/arkhe-crm-bridge/receipt-receiver/deploy/Dockerfile",
             discovered,
         )
         self.assertIn(

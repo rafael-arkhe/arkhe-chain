@@ -3,7 +3,7 @@
   "shared": [
     {
       "domain": "AKG:CHECKPOINT:v1",
-      "crates": ["integration/arkhe-bugbounty", "verification/crates/arkhe-verify-core"],
+      "crates": ["integrations/arkhe-bugbounty", "verification/crates/arkhe-verify-core"],
       "reason": "Same MMR checkpoint object (version, tenant_id, stream_id, leaf_count, mmr_size, mmr_root, profile_digest, covered_up_to_hash); export_checkpoint.rs and examples/gov_fixture.rs encode it with two AKG-CBOR encoders"
     },
     {

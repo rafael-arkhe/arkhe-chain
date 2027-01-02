@@ -9,7 +9,7 @@ const LEGACY_MLDSA44_SIG_LEN: usize = 2420;
 
 fn vector() -> Value {
     serde_json::from_str(include_str!(
-        "../../../../integration/arkhe-rbb/fixtures/protocol-v3.json"
+        "../../../../integrations/arkhe-rbb/fixtures/protocol-v3.json"
     ))
     .unwrap()
 }

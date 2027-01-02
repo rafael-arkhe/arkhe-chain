@@ -282,7 +282,7 @@ $$ LANGUAGE plpgsql;
                 "apps/arkhe-ask/migrations",
                 "storage/sql/migrations",
                 "apps/arkhe-custody/migrations",
-                "integration/arkhe-ritual/migrations",
+                "integrations/arkhe-ritual/migrations",
                 "packaging/core/deploy/cloud/migrations",
                 "evidence/aaca-evidence-api/migrations",
             ),
@@ -302,9 +302,9 @@ $$ LANGUAGE plpgsql;
             linter.HISTORICAL_ARKHE_RITUAL_MIGRATIONS,
             frozenset(
                 {
-                    "integration/arkhe-ritual/migrations/20261201000001_ritual.sql",
-                    "integration/arkhe-ritual/migrations/20261201000002_stripe_test.sql",
-                    "integration/arkhe-ritual/migrations/20261219000003_tenant_mmr_state.sql",
+                    "integrations/arkhe-ritual/migrations/20261201000001_ritual.sql",
+                    "integrations/arkhe-ritual/migrations/20261201000002_stripe_test.sql",
+                    "integrations/arkhe-ritual/migrations/20261219000003_tenant_mmr_state.sql",
                 }
             ),
         )
@@ -352,7 +352,7 @@ $$ LANGUAGE plpgsql;
     def test_default_dirs_reject_blocking_migrations_in_custody_and_ritual(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir)
-            for rel_dir in ("apps/arkhe-custody/migrations", "integration/arkhe-ritual/migrations"):
+            for rel_dir in ("apps/arkhe-custody/migrations", "integrations/arkhe-ritual/migrations"):
                 mig_dir = repo / rel_dir
                 mig_dir.mkdir(parents=True)
                 (mig_dir / "20261222000099_blocking.sql").write_text(
@@ -367,7 +367,7 @@ $$ LANGUAGE plpgsql;
                 "apps/arkhe-custody/migrations/20261222000099_blocking.sql", violating_files
             )
             self.assertIn(
-                "integration/arkhe-ritual/migrations/20261222000099_blocking.sql", violating_files
+                "integrations/arkhe-ritual/migrations/20261222000099_blocking.sql", violating_files
             )
             rules = {v.rule for v in report.violations}
             self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, rules)
@@ -1217,7 +1217,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
         )
 
     def test_ritual_destination_keys_pqc_migration_and_lock_contract(self) -> None:
-        mig_rel = "integration/arkhe-ritual/migrations/20270101000005_ritual_destination_keys_pqc.sql"
+        mig_rel = "integrations/arkhe-ritual/migrations/20270101000005_ritual_destination_keys_pqc.sql"
         mig_path = ROOT / mig_rel
 
         self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
@@ -2229,8 +2229,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 "storage/sql/crates/arkhe-sql/src",
                 "orchestration/arkhe-broker-daemon/src",
                 "orchestration/arkhe-runtime/src",
-                "integration/arkhe-bugbounty/src",
-                "integration/arkhe-ritual/src",
+                "integrations/arkhe-bugbounty/src",
+                "integrations/arkhe-ritual/src",
             ),
         )
         # 1. Repositório real deve passar limpo com --check-rust-uuid-v4 após migração para UUIDv7.
@@ -2258,8 +2258,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         for expected_file in (
             "orchestration/arkhe-broker-daemon/src/queue.rs",
             "orchestration/arkhe-runtime/src/preview/dispatch.rs",
-            "integration/arkhe-bugbounty/src/postgres.rs",
-            "integration/arkhe-ritual/src/store.rs",
+            "integrations/arkhe-bugbounty/src/postgres.rs",
+            "integrations/arkhe-ritual/src/store.rs",
         ):
             self.assertIn(
                 expected_file,

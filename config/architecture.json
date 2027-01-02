@@ -165,7 +165,7 @@
     },
     {
       "id": "integration",
-      "path": "integration",
+      "path": "integrations",
       "layer": "integration",
       "ring": "anchors-and-adapters",
       "status": "active",
@@ -291,7 +291,7 @@
     },
     {
       "id": "auth-md",
-      "path": "integration/auth-md",
+      "path": "integrations/auth-md",
       "layer": "integration",
       "ring": "anchors-and-adapters",
       "status": "local-candidate",
@@ -299,9 +299,9 @@
     },
     {
       "id": "orkut",
-      "path": "integration/orkut",
+      "path": "examples/orkut",
       "layer": "integration",
-      "ring": "anchors-and-adapters",
+      "ring": "surfaces-and-labs",
       "status": "local-candidate",
       "authority": false
     },
@@ -340,7 +340,7 @@
     },
     {
       "id": "arkhe-ethercat-types",
-      "path": "integration/arkhe-ethercat-types",
+      "path": "integrations/arkhe-ethercat-types",
       "layer": "integration",
       "ring": "anchors-and-adapters",
       "status": "active-contract",
@@ -348,7 +348,7 @@
     },
     {
       "id": "arkhe-ethercat-bus",
-      "path": "integration/arkhe-ethercat-bus",
+      "path": "integrations/arkhe-ethercat-bus",
       "layer": "integration",
       "ring": "anchors-and-adapters",
       "status": "active-adapter",
@@ -372,7 +372,7 @@
     },
     {
       "id": "arkhe-shmup",
-      "path": "apps/arkhe-shmup",
+      "path": "examples/arkhe-shmup",
       "layer": "application",
       "ring": "surfaces-and-labs",
       "status": "local-prototype",
@@ -380,7 +380,7 @@
     },
     {
       "id": "arkhe-shmup-unity",
-      "path": "apps/arkhe-shmup-unity",
+      "path": "examples/arkhe-shmup-unity",
       "layer": "application",
       "ring": "surfaces-and-labs",
       "status": "local-prototype",
@@ -636,6 +636,14 @@
         "same_ring_layers": [
           "surfaces-and-labs:cognition"
         ]
+      },
+      "surfaces-and-labs:integration": {
+        "inner_layers": [
+          "anchors-and-adapters:integration",
+          "tcb-core:governance",
+          "tcb-core:kernel"
+        ],
+        "same_ring_layers": []
       },
       "surfaces-and-labs:python": {
         "inner_layers": [
@@ -907,13 +915,13 @@
         "reason": "Pre-existing brownfield inversion (tcb-core -> anchors-and-adapters) frozen under Frente 1 ratchet; no new inversions permitted."
       },
       {
-        "from": "integration/arkhe-bugbounty",
+        "from": "integrations/arkhe-bugbounty",
         "to": "arkhe-cognition-sdk",
         "group": "dependencies",
         "reason": "Pre-existing brownfield inversion (anchors-and-adapters -> surfaces-and-labs) frozen under Frente 1 ratchet; no new inversions permitted."
       },
       {
-        "from": "integration/arkhe-ollama",
+        "from": "integrations/arkhe-ollama",
         "to": "arkhe-cognition-sdk",
         "group": "dependencies",
         "reason": "Pre-existing brownfield inversion (anchors-and-adapters -> surfaces-and-labs) frozen under Frente 1 ratchet; no new inversions permitted."
@@ -1453,5 +1461,76 @@
       "reason": "Workspace Cargo dedicado para os 7 contratos CosmWasm (Juno) isolado do workspace raiz devido à dependência transitiva crypto-bigint 0.5.5 (RUSTSEC-2026-0387)."
     }
   ],
+  "root_topology": {
+    "canonical_root_dirs": [
+      "apps",
+      "archive",
+      "arkhe-verify-self-demo",
+      "artifacts",
+      "audits",
+      "barrier",
+      "browser",
+      "circuits",
+      "cognition",
+      "config",
+      "contracts",
+      "deploy",
+      "design",
+      "docs",
+      "environment_files",
+      "eval",
+      "evidence",
+      "examples",
+      "firmware",
+      "fixtures",
+      "formal",
+      "fuzz",
+      "governance",
+      "i18n",
+      "integrations",
+      "kernel",
+      "mobile",
+      "models",
+      "nixpkgs-arkhe",
+      "ocioso-posix-repro-task203",
+      "ontology",
+      "ops",
+      "orchestration",
+      "os",
+      "p2p",
+      "packages",
+      "packaging",
+      "plugins",
+      "probes",
+      "prover",
+      "python",
+      "rattle-agi-m1a",
+      "schemas",
+      "scripts",
+      "specs",
+      "state",
+      "storage",
+      "templates",
+      "testnet",
+      "tests",
+      "tools",
+      "vendor",
+      "verification",
+      "work"
+    ],
+    "forbidden_root_dirs": [
+      "integration",
+      "test",
+      "arkhe-enterprise",
+      "custodia"
+    ],
+    "forbidden_root_prefixes": [
+      "stitch_arkhe_"
+    ],
+    "forbidden_legacy_paths": [
+      "apps/arkhe-shmup",
+      "apps/arkhe-shmup-unity"
+    ]
+  },
   "boundary_waivers": []
 }

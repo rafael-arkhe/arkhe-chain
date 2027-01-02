@@ -1111,7 +1111,7 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
         (
             (
                 "rafael-arkhe/arkhe-chain",
-                "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+                "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
             ),
             (
                 "rafael-arkhe/arkhe",
@@ -1129,7 +1129,7 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
         required_symbols=(
             (
                 "rafael-arkhe/arkhe-chain",
-                "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+                "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
                 ("WorkloadIdentityBinding",),
             ),
             (

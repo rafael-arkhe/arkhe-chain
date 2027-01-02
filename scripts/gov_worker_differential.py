@@ -127,8 +127,8 @@ def main():
             f: hashlib.sha256((ROOT / f).read_bytes()).hexdigest()
             for f in [
                 "scripts/gov_worker_differential.py",
-                "integration/arkhe-bugbounty/examples/worker_differential.rs",
-                "integration/arkhe-bugbounty/src/provenance.rs",
+                "integrations/arkhe-bugbounty/examples/worker_differential.rs",
+                "integrations/arkhe-bugbounty/src/provenance.rs",
             ]
         },
         "corpusSha256": hashlib.sha256(corpus.read_bytes()).hexdigest(),

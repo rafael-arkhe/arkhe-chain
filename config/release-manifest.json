@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "1dd052464f50f67466c194e96495e5fb590bd21cd959ca574199a5f06916d871"
+    "manifest_content_sha256": "9811e13f1d678314eeeb904922550ca11e68fcc6d7418557c8d2feeb5b5d5755"
   },
   "interfaces": [
     {
@@ -21,7 +21,7 @@
       "build_paths": [
         "verification/crates/arkhe-verify-cli/Cargo.toml",
         "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
-        "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+        "integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
         "packaging/e01/cli.mjs"
       ],
       "artifacts": [
@@ -41,7 +41,7 @@
         },
         {
           "id": "arkhe-pix-cli-manifest",
-          "path": "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+          "path": "integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
           "kind": "cargo-manifest",
           "sha256": "fb40f6bc3fb09937779c950e2277e5a2ef9f289c9f6e3c7d992aa47987d790ba",
           "size_bytes": 935
@@ -60,7 +60,7 @@
         "checked_targets": [
           "verification/crates/arkhe-verify-cli/Cargo.toml",
           "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
-          "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+          "integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
           "packaging/e01/cli.mjs"
         ]
       }
@@ -243,7 +243,7 @@
         "apps/arkhe-ask/openapi.json",
         "apps/arkhe-custody/openapi.json",
         "integrations/arkhe-python-runtime/openapi.json",
-        "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+        "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
       ],
       "artifacts": [
         {
@@ -276,7 +276,7 @@
         },
         {
           "id": "federation-grpc-proto",
-          "path": "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+          "path": "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
           "kind": "protobuf-grpc-contract",
           "sha256": "35e6bf42c1d61591369532db5e761262cd9ec474a5bc38ecc920f3b7156bf810",
           "size_bytes": 14480
@@ -290,7 +290,7 @@
           "apps/arkhe-ask/openapi.json",
           "apps/arkhe-custody/openapi.json",
           "integrations/arkhe-python-runtime/openapi.json",
-          "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+          "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
         ]
       }
     },

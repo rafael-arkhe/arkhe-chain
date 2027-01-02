@@ -38,7 +38,7 @@ jobs:
             cognition/arkhe-world-model/Cargo.toml
             cognition/arkhe-learning/Cargo.toml
             cognition/arkhe-metacognition/Cargo.toml
-            integration/arkhe-federation-proto/Cargo.toml
+            integrations/arkhe-federation-proto/Cargo.toml
             verification/crates/arkhe-verify-core/Cargo.toml
             orchestration/arkhe-runtime/Cargo.toml
           extra-paths: |
@@ -46,7 +46,7 @@ jobs:
             scripts/verify_federation_contract.py
             scripts/verify_*.py
             scripts/tests/test_verify_federation_contract.py
-            integration/arkhe-federation-proto/buf.yaml
+            integrations/arkhe-federation-proto/buf.yaml
             .github/workflows/cognition-lean-ffi.yml
 
   cognition-lean-ffi-tests:

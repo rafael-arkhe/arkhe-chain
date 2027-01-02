@@ -30,7 +30,7 @@ jobs:
         with:
           manifests: |
             orchestration/arkhe-runtime/Cargo.toml
-            integration/arkhe-bugbounty/Cargo.toml
+            integrations/arkhe-bugbounty/Cargo.toml
             kernel/arkhe-core/Cargo.toml
             kernel/arkhe-kernel/Cargo.toml
             storage/sql/crates/arkhe-sql/Cargo.toml

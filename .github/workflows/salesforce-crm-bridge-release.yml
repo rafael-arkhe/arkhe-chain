@@ -51,9 +51,9 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
         with:
           manifests: |
-            integration/arkhe-crm-bridge/Cargo.toml
+            integrations/arkhe-crm-bridge/Cargo.toml
           extra-paths: |
-            integration/arkhe-crm-bridge/salesforce/**
+            integrations/arkhe-crm-bridge/salesforce/**
             .github/workflows/salesforce-crm-bridge-release.yml
 
   offline:
@@ -69,7 +69,7 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: integration/arkhe-crm-bridge/salesforce/package-lock.json
+          cache-dependency-path: integrations/arkhe-crm-bridge/salesforce/package-lock.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -79,16 +79,16 @@ jobs:
           components: "rustfmt, clippy"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Apex syntax parser dependencies
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: npm ci --ignore-scripts
       - name: Check Apex syntax offline
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: npm run check:syntax
       - name: Check Salesforce metadata XML structure
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: python scripts/check_metadata.py
       - name: Run Salesforce bridge Python unit tests
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: python -m unittest discover -s scripts -p "test_*.py" -v
       - name: Check Rust formatting for arkhe-crm-bridge-cli
         run: cargo fmt -p arkhe-crm-bridge-cli -- --check
@@ -99,7 +99,7 @@ jobs:
       - name: Build arkhe-crm-bridge-cli
         run: cargo build -p arkhe-crm-bridge-cli --locked
       - name: Run simulated end-to-end Rust CLI -> Salesforce bridge test
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: python scripts/e2e_bridge.py --binary "$GITHUB_WORKSPACE/target/debug/arkhe-crm-bridge-cli"
 
   sandbox:
@@ -169,7 +169,7 @@ jobs:
                       f"(missing: {missing_str}). Live org validation cannot be skipped on "
                       "release tags, release-train gates, scheduled checks, or manual validation runs. "
                       "Configure validation-qa secrets/vars and verify with "
-                      "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
+                      "`python integrations/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
                   )
                   print(f"::error::{msg}")
                   if step_summary:
@@ -186,7 +186,7 @@ jobs:
                   "BLOCKED_GATE: Salesforce validation-qa org secrets/vars are unprovisioned "
                   f"(missing: {missing_str}). Live org validation remains OPEN. "
                   "Configure validation-qa secrets/vars and verify with "
-                  "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
+                  "`python integrations/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
               )
               print(f"::notice::{msg}")
               if step_summary:
@@ -212,7 +212,7 @@ jobs:
         run: npm install --global @salesforce/cli@2.155.7
       - name: Authenticate dedicated validation principal
         if: steps.creds.outputs.configured == 'true'
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         env:
           SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
           SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
@@ -221,7 +221,7 @@ jobs:
         run: python scripts/login_jwt.py --alias validate-sandbox
       - name: Check-only deployment and regression tests
         if: steps.creds.outputs.configured == 'true'
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
       - name: Install Cosign for signing Salesforce sandbox validation evidence
         if: steps.creds.outputs.configured == 'true'
@@ -230,7 +230,7 @@ jobs:
           cosign-release: "v2.4.1"
       - name: Sign evidence/validation.json and emit verified Salesforce ledger bundle via keyless Cosign OIDC
         if: steps.creds.outputs.configured == 'true'
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: |
           set -euo pipefail
           test -s evidence/validation.json
@@ -257,14 +257,14 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
-            integration/arkhe-crm-bridge/salesforce/evidence/validation.json
-            integration/arkhe-crm-bridge/salesforce/evidence/salesforce-ledger-bundle.json
+            integrations/arkhe-crm-bridge/salesforce/evidence/validation.json
+            integrations/arkhe-crm-bridge/salesforce/evidence/salesforce-ledger-bundle.json
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.creds.outputs.configured == 'true'
         with:
           name: sandbox-validation-${{ github.sha }}
-          path: integration/arkhe-crm-bridge/salesforce/evidence/
+          path: integrations/arkhe-crm-bridge/salesforce/evidence/
           if-no-files-found: error
           retention-days: 14
       - name: Remove session
@@ -296,7 +296,7 @@ jobs:
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli@2.155.7
       - name: Authenticate issuer principal
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         env:
           SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
           SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
@@ -304,10 +304,10 @@ jobs:
           SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
         run: python scripts/login_jwt.py --alias probe-issuer
       - name: Run concurrent race probe in separate window
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: python scripts/race-sandbox.py --org probe-issuer --evidence evidence/probes/race.json
       - name: Run API security probe when unprivileged principal is configured
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         env:
           SF_JWT_KEY: ${{ secrets.SF_UNPRIVILEGED_JWT_KEY }}
           SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
@@ -324,7 +324,7 @@ jobs:
           python scripts/security-probe.py --issuer-org probe-issuer --unprivileged-org probe-unprivileged --lead-id "$LEAD_ID" --approval-id "$APPROVAL_ID" --evidence evidence/probes/security.json
       - name: Export recent Apex debug logs for correlation
         if: always()
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
         run: |
           mkdir -p evidence/probes/apex-logs
           sf apex list log --target-org probe-issuer --json > evidence/probes/apex-logs/index.json || true
@@ -333,7 +333,7 @@ jobs:
         if: always()
         with:
           name: sandbox-probes-${{ github.sha }}-${{ github.run_attempt }}
-          path: integration/arkhe-crm-bridge/salesforce/evidence/probes/
+          path: integrations/arkhe-crm-bridge/salesforce/evidence/probes/
           if-no-files-found: warn
           retention-days: 14
       - name: Remove sessions

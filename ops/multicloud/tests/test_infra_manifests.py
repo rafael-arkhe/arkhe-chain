@@ -55,7 +55,7 @@ ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql-pool/src/lib.rs"
 CUSTODY_MAIN_RS = ROOT / "apps/arkhe-custody/src/main.rs"
-BUGBOUNTY_POSTGRES_RS = ROOT / "integration/arkhe-bugbounty/src/postgres.rs"
+BUGBOUNTY_POSTGRES_RS = ROOT / "integrations/arkhe-bugbounty/src/postgres.rs"
 ASK_MIGRATIONS_DIR = ROOT / "apps/arkhe-ask/migrations"
 
 COMPOSE_FILES = (
@@ -1451,12 +1451,12 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn(
             "arkhe_sql::pool::PgPoolConfig",
             bugbounty_pg_src,
-            "integration/arkhe-bugbounty/src/postgres.rs deve usar arkhe_sql::pool::PgPoolConfig (statement_cache_capacity=0)",
+            "integrations/arkhe-bugbounty/src/postgres.rs deve usar arkhe_sql::pool::PgPoolConfig (statement_cache_capacity=0)",
         )
         self.assertNotIn(
             "PgPoolOptions::new()",
             bugbounty_pg_src,
-            "integration/arkhe-bugbounty/src/postgres.rs não deve usar PgPoolOptions::new() direto; usar arkhe_sql::pool::PgPoolConfig",
+            "integrations/arkhe-bugbounty/src/postgres.rs não deve usar PgPoolOptions::new() direto; usar arkhe_sql::pool::PgPoolConfig",
         )
 
         # 10. Índice B-Tree CONCURRENTLY em ask_kafka_quarantine (expires_at) e purga em lotes (LIMIT 1000 / ctid)

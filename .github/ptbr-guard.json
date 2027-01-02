@@ -24,7 +24,7 @@
     "examples/sde-publication/golden-set/models/**",
     "examples/sde-publication/golden-set/sources/**/README.upstream.md",
     "governance/establishment/*.en.md",
-    "integration/arkhe-kya/identity/UPSTREAM-NOTICE.md",
+    "integrations/arkhe-kya/identity/UPSTREAM-NOTICE.md",
     "integrations/cosign/test/fixtures/**",
     "integrations/near-agent-market/LISTING.md",
     "nixpkgs-arkhe/checks/fixtures/**",

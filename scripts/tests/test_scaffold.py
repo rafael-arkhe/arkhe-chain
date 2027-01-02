@@ -48,7 +48,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             result = scaffold_register.register_rust_crate(
                 repo_root=repo,
                 crate_name="arkhe-sample-bridge",
-                canonical_path="integration/arkhe-sample-bridge",
+                canonical_path="integrations/arkhe-sample-bridge",
                 description="Ponte de exemplo gerada via cargo-generate",
                 layer="integration",
                 registry_section="domain_crates",
@@ -64,10 +64,10 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             self.assertEqual(result.registry_section, "domain_crates")
 
             cargo_data = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))
-            self.assertIn("integration/arkhe-sample-bridge", cargo_data["workspace"]["members"])
+            self.assertIn("integrations/arkhe-sample-bridge", cargo_data["workspace"]["members"])
             self.assertEqual(
                 cargo_data["workspace"]["dependencies"]["arkhe-sample-bridge"],
-                {"path": "integration/arkhe-sample-bridge"},
+                {"path": "integrations/arkhe-sample-bridge"},
             )
             arch_data = json.loads(
                 (repo / "config" / "architecture.json").read_text(encoding="utf-8")
@@ -80,7 +80,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             )
             entry = reg_data["domain_crates"]["arkhe-sample-bridge"]
             self.assertEqual(entry["owner_repo"], "rafael-arkhe/arkhe-chain")
-            self.assertEqual(entry["canonical_path"], "integration/arkhe-sample-bridge")
+            self.assertEqual(entry["canonical_path"], "integrations/arkhe-sample-bridge")
             self.assertEqual(entry["min_rev"], FAKE_SHA)
 
     def test_register_rust_crate_fails_closed_on_duplicate_or_traversal(self) -> None:
@@ -132,7 +132,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             result = scaffold_register.register_rust_crate(
                 repo_root=repo,
                 crate_name="arkhe-dry-crate",
-                canonical_path="integration/arkhe-dry-crate",
+                canonical_path="integrations/arkhe-dry-crate",
                 description="Teste dry-run",
                 min_rev=FAKE_SHA,
                 dry_run=True,
@@ -169,7 +169,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             result = scaffold_register.register_rust_crate(
                 repo_root=repo,
                 crate_name="arkhe-sync-sample",
-                canonical_path="integration/arkhe-sync-sample",
+                canonical_path="integrations/arkhe-sync-sample",
                 description="Crate de teste para paridade com architecture-registry.toml",
                 layer="integration",
                 registry_section="domain_crates",
@@ -191,7 +191,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
                 before_arch,
             )
             derived = check_architecture.derive_rust_members(repo)
-            self.assertIn("integration/arkhe-sync-sample", derived)
+            self.assertIn("integrations/arkhe-sync-sample", derived)
             self.assertEqual(cargo_data["workspace"]["members"], derived)
             self.assertEqual(check_architecture.check_rust_members_against_registry(repo), [])
 
@@ -208,7 +208,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
                 scaffold_register.register_rust_crate(
                     repo_root=repo,
                     crate_name="arkhe-bad-toml",
-                    canonical_path="integration/arkhe-bad-toml",
+                    canonical_path="integrations/arkhe-bad-toml",
                     description="Deve falhar fechado com TOML corrompido",
                     layer="integration",
                     min_rev=FAKE_SHA,
